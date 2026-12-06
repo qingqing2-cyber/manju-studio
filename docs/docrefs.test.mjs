@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..')
 const DOCS = [
+  'docs/开发手册.md',
   'docs/插件开发指南.md',
   'docs/使用手册-角色一致性与任务中心.md',
 ]

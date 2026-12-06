@@ -271,10 +271,11 @@ export async function renderDocsSite({ docsDir, siteDir }) {
   } catch {
     throw new Error(`读不到文档目录：${docsDir}`)
   }
-  // 排列：插件指南在最前（链接就摆在插件市场里），使用手册其次，其余按中文拼音。
-  // 不做这个的话「Pagekin移植方案」会因为首字母排序跑到最前面，进来先看到一份移植草稿。
+  // 排列：开发手册打头（先给结论和地图），插件指南其次（链接就摆在插件市场里），
+  // 使用手册第三，其余按中文拼音。不做这个的话「记忆与压缩与配乐」这类专题
+  // 会因为首字母排序跑到最前面，进来先看到一份专题而不是全景。
   const rank = (n) =>
-    n.startsWith('插件开发指南') ? 0 : n.startsWith('使用手册') ? 1 : 2
+    n.startsWith('开发手册') ? 0 : n.startsWith('插件开发指南') ? 1 : n.startsWith('使用手册') ? 2 : 3
   const names = entries
     .filter((d) => d.isFile() && /\.md$/i.test(d.name) && !d.name.startsWith('_'))
     .map((d) => d.name)
