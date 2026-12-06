@@ -1015,7 +1015,18 @@ async function wireUpdater() {
     updaterSet({ phase: 'unsupported', message: '更新组件缺失，请重新下载安装包' })
     return false
   }
-  const { autoUpdater } = mod
+  // electron-updater 是 CommonJS 包，而这里是 ESM 的 `import()`。
+  // cjs-module-lexer 认不出它是怎么把 autoUpdater 挂上去的（`Object.defineProperty`
+  // 形式的再导出），所以 `mod.autoUpdater` 是 undefined —— 而 `mod.default` 才是
+  // 那个 module.exports。2026-12-06 实测：打包版一启动就报
+  // 「Cannot set properties of undefined (setting 'autoDownload')」，
+  // 更新功能整个是死的，但只在 stderr 里一行，界面上完全看不出来。
+  const autoUpdater = mod?.autoUpdater || mod?.default?.autoUpdater || null
+  if (!autoUpdater) {
+    console.warn('[updater] electron-updater 导进来是空的（CJS 转 ESM 的命名导出丢了）')
+    updaterSet({ phase: 'unsupported', message: '更新组件没拿到底层对象，请重新下载安装包' })
+    return false
+  }
   _autoUpdater = autoUpdater
   updaterWired = true
 
