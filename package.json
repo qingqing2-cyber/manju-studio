@@ -151,12 +151,12 @@
       ],
       "icon": "build/icon.ico",
       "signtoolOptions": {
+        "publisherName": "Wishloom Studio 许愿台",
         "rfc3161TimeStampServer": "http://timestamp.digicert.com",
         "signingHashAlgorithms": [
           "sha256"
         ]
-      },
-      "publisherName": "Wishloom Studio 许愿台"
+      }
     },
     "publish": {
       "provider": "github",
