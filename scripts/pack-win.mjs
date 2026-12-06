@@ -70,12 +70,18 @@ const onlyCheck = args.includes('--check')
 const onlyDir = args.includes('--dir')
 const onlyPortable = args.includes('--portable')
 const onlyInstaller = args.includes('--installer')
+// --publish：打完直接传 GitHub Release。
+// 为什么要这一条：装上去的人靠 latest.yml 判断有没有新版本，而 latest.yml 只有
+// electron-builder 自己发的时候才会生成并一起传上去 —— 手动往 Release 里拖 exe
+// 是没用的，客户端永远看不到。要 GH_TOKEN（classic token，repo 权限）。
+const doPublish = args.includes('--publish')
 
 let targetArgs
 if (onlyDir) targetArgs = ['--dir']
 else if (onlyPortable) targetArgs = ['--win', 'portable']
 else if (onlyInstaller) targetArgs = ['--win', 'nsis']
 else targetArgs = ['--win', 'nsis', 'portable']
+if (doPublish) targetArgs.push('--publish', 'always')
 
 // ── 找证书 ────────────────────────────────────────────────────────────────
 const pfxCandidates = [
