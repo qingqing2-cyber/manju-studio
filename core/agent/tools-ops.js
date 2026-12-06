@@ -27,7 +27,7 @@ import {
   writeProject,
   patchProject,
   createProject,
-  deleteProject,
+  trashProject,
   projectFile,
   projectsRoot,
   getProjectRoot,
@@ -258,11 +258,11 @@ export const OPS_TOOLS = [
   {
     name: 'delete_project',
     kind: 'write',
-    label: '删掉一个项目',
-    desc: '把一个项目连同它的整个文件夹删掉（不可恢复）。软件会拒绝两种危险情况：这个「项目」其实是书库根本身；或者它那个文件夹里还躺着别的书。**动手前先跟用户确认删的是哪一本**。',
+    label: '把项目挪进回收站',
+    desc: '把一个项目挪进书架的回收站（还能还原，不是真删）。软件会拒绝两种危险情况：这个「项目」其实是书库根本身；或者它那个文件夹里还躺着别的书。**动手前先跟用户确认删的是哪一本**。',
     params: { project: '项目 id 或标题', confirm: '必须写 true，表示你确实要删' },
     run: async (ctx, a) => {
-      if (a?.confirm !== true) return bad('要删项目必须传 confirm: true —— 这一步不可恢复，先跟用户确认过再传。')
+      if (a?.confirm !== true) return bad('要删项目必须传 confirm: true —— 先跟用户确认过再传。')
       const key = String(a?.project ?? '').trim()
       if (!key) return bad('要给 project（id 或标题）')
       const all = listProjects()
@@ -270,8 +270,9 @@ export const OPS_TOOLS = [
       if (!hit) return bad(`没有这个项目：${key}`)
       if (hit.id === ctx?.projectId) return bad('不能删你正在干活的那个项目 —— 让用户先切到别的项目再删。')
       try {
-        deleteProject(hit.id)
-        return ok(`已删「${hit.title}」（${hit.id}）`)
+        const r = trashProject(hit.id)
+        if (!r?.ok) return bad(`挪不进回收站：${r?.error || '未知原因'}`)
+        return ok(`已把「${hit.title}」（${hit.id}）挪进回收站，需要时能从书架左栏的回收站还原`)
       } catch (e) {
         return bad(`删不了：${e?.message || e}`)
       }

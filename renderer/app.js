@@ -76,6 +76,8 @@ const state = {
    * （一本书几十上百章，全展开等于把左栏撑爆），所以存「开着的那些」更省。
    */
   treeOpen: new Set(),
+  /** 章节导航整块是否已经做过「默认收起」（每次启动只做一次，之后听用户的）。 */
+  treePanelInit: false,
   /**
    * 「默认展开当前章」这件事是不是已经做过了。
    *
@@ -516,27 +518,29 @@ function ago(ts) {
 function renderShelf() {
   const grid = $('#shelf-grid')
   if (!grid) return
+  // 回收站占用同一个网格：这时候别用书架数据把它覆盖掉。
+  if (shelfView === 'trash') return
   grid.innerHTML = ''
   const list = state.projects || []
+  // 勾选里可能留着已经删掉的 id：每画一次都跟当前列表对一遍
+  const ids = new Set(list.map((p) => String(p.id)))
+  for (const k of [...shelfPicked]) if (!ids.has(k)) shelfPicked.delete(k)
+
   if (!list.length) {
-    // 空态把三个动作都摆出来：新项目 / 导入 / 回主页。与小说模式同语义。
+    // 空态只留一句话。原来这里还摆「新建项目」「导入 TXT」两个按钮，
+    // 2026-12-06 用户 m31910 指着它们说「这两条不要了」—— 左栏已经有同样的入口，
+    // 中间再放一遍是重复的，而且那条绿色主按钮比左栏还显眼，看着像另一套导航。
     const d = el('div', 'shelf-empty')
     d.appendChild(el('p', 're-title', '还没有项目'))
-    d.appendChild(el('p', 're-sub', '新建一个，或导入一本 TXT 小说'))
-    const row = el('div', 're-actions')
-    const b1 = el('button', 'btn primary re-btn', '新建项目')
-    b1.onclick = () => openNewProjectModal()
-    const b2 = el('button', 'btn ghost re-btn', '导入 TXT')
-    b2.onclick = () => importNovel()
-    row.appendChild(b1)
-    row.appendChild(b2)
-    d.appendChild(row)
+    d.appendChild(el('p', 're-sub', '用左边的「新建项目」或「导入 TXT」开一本'))
     grid.appendChild(d)
+    paintShelfControls()
     return
   }
   for (const p of list) {
     const card = el('button', 'book-card')
     card.type = 'button'
+    card.dataset.id = p.id
     card.appendChild(el('div', 'book-card-title', p.title || p.id))
     card.appendChild(el('div', 'book-card-author', p.id))
     card.appendChild(el('div', 'book-card-stats',
@@ -548,10 +552,390 @@ function renderShelf() {
     del.onclick = (e) => { e.stopPropagation(); deleteProjectConfirm(p) }
     foot.appendChild(del)
     card.appendChild(foot)
-    card.onclick = () => enterFromShelf(p.id)
+    card.onclick = () => {
+      // 选择模式下点卡片是「勾上」，不然就是打开这本书
+      if (shelfPicking) toggleShelfCardPick(p.id)
+      else enterFromShelf(p.id)
+    }
     grid.appendChild(card)
     // 2026-12-04 用户要求：书架卡片不放图片（小说模式书架也是纯文字卡片）。
   }
+  paintShelfControls()
+}
+
+/**
+ * 书架上勾中的项目 id（短剧模式这一份；小说模式在 novel-mode.js 里有自己的一份）。
+ *
+ * 2026-12-06 用户 m32057 要批量删；m32164 指出「不要加在卡片下面，加在我框起来的地方，
+ * 上面是全选、取消全选，下面是删除，把卡片上的去掉」——
+ * 所以三个动作全在左栏（#btn-shelf-all / #btn-shelf-none / #btn-shelf-del），
+ * 卡片上不再挂任何勾标；`shelfPicked` 只由「全选 / 取消全选」改写。
+ */
+const shelfPicked = new Set()
+
+/**
+ * 「单选」模式（2026-12-06 用户 m32501：书架平时点卡片是打开，没法只挑一张）。
+ *
+ * 打开之后点卡片 = 勾/取消勾，左栏那个按钮从「单选」变成「退出」；
+ * 退出时清空勾选 —— 免得下次进来还留着上次勾的书。
+ */
+let shelfPicking = false
+
+function setShelfPicking(on) {
+  shelfPicking = !!on
+  if (!shelfPicking) shelfPicked.clear()
+  const shelf = $('#shelf')
+  if (shelf) shelf.classList.toggle('picking', shelfPicking)
+  paintShelfControls()
+}
+
+function toggleShelfCardPick(id) {
+  const k = String(id)
+  if (shelfPicked.has(k)) shelfPicked.delete(k)
+  else shelfPicked.add(k)
+  paintShelfControls()
+}
+
+function shelfSelectAll() {
+  // 不先进选择模式也能点全选（用户 m32544）：点了就顺手进模式，免得勾上了却看不出来
+  if (!shelfPicking) setShelfPicking(true)
+  for (const c of document.querySelectorAll('#shelf-grid .book-card')) {
+    shelfPicked.add(String(c.dataset.id))
+  }
+  paintShelfControls()
+}
+
+function shelfSelectNone() {
+  shelfPicked.clear()
+  paintShelfControls()
+}
+
+/**
+ * 重画左栏三个批量按钮 + 卡片上的选中描边。
+ *
+ * 按钮只在书架页存在（novel-mode.html / index.html 各一份）；找不到就什么都不做，
+ * 这样同一个函数在两个页面都能直接用。
+ */
+function paintShelfControls() {
+  const grid = $('#shelf-grid')
+  if (!grid) return
+  for (const card of grid.querySelectorAll('.book-card')) {
+    card.classList.toggle('picked', shelfPicked.has(String(card.dataset.id)))
+  }
+  const total = grid.querySelectorAll('.book-card').length
+  const n = shelfPicked.size
+
+  const all = $('#btn-shelf-all')
+  const none = $('#btn-shelf-none')
+  const del = $('#btn-shelf-del')
+  const label = $('#btn-shelf-del-label')
+  const pick = $('#btn-shelf-pick')
+  if (pick) {
+    // 全选 / 取消全选 / 删除 这三样只在选择模式下才有意义，平时置灰
+    if (!pick.dataset.bound) {
+      pick.dataset.bound = '1'
+      pick.onclick = () => setShelfPicking(!shelfPicking)
+    }
+    const pl = $('#btn-shelf-pick-label')
+    if (pl) pl.textContent = shelfPicking ? '退出' : '单选'
+    pick.classList.toggle('on', shelfPicking)
+  }
+  if (all) {
+    all.disabled = total === 0 || n >= total
+    if (!all.dataset.bound) {
+      all.dataset.bound = '1'
+      all.onclick = () => shelfSelectAll()
+    }
+  }
+  if (none) {
+    none.disabled = n === 0
+    if (!none.dataset.bound) {
+      none.dataset.bound = '1'
+      none.onclick = () => shelfSelectNone()
+    }
+  }
+  if (del) {
+    del.disabled = n === 0
+    if (!del.dataset.bound) {
+      del.dataset.bound = '1'
+      del.onclick = () => deleteShelfPicked()
+    }
+  }
+  if (label) label.textContent = n ? `删除选中（${n}）` : '删除选中'
+}
+
+/** 批量删项目。一个个删，删不掉的单独报出来，不因为一个失败就全停。 */
+async function deleteShelfPicked() {
+  const ids = [...shelfPicked]
+  if (!ids.length) return
+  const list = state.projects || []
+  const nameOf = (id) => list.find((p) => String(p.id) === String(id))?.title || id
+  const ok = await askConfirm({
+    title: ids.length === 1 ? `删掉项目「${nameOf(ids[0])}」？` : `删掉这 ${ids.length} 个项目？`,
+    desc: `${ids.slice(0, 6).map(nameOf).join('、')}${ids.length > 6 ? ` 等 ${ids.length} 个` : ''}\n`
+      + '会一起挪进回收站，想找回就在书架左栏的回收站里还原。',
+    okText: ids.length === 1 ? '挪进回收站' : `挪进回收站 ${ids.length} 个`,
+    danger: true,
+  })
+  if (!ok) return
+
+  const wasOpen = ids.some((id) => String(state.project?.id) === String(id))
+  const fails = []
+  let done = 0
+  for (const id of ids) {
+    try {
+      const r = await api.deleteProject(id)
+      if (r?.ok === false) fails.push(`${nameOf(id)}：${r.error || '删不掉'}`)
+      else done += 1
+    } catch (e) {
+      fails.push(`${nameOf(id)}：${e.message || e}`)
+    }
+  }
+  shelfPicked.clear()
+  await refreshProjects()
+  if (wasOpen) {
+    state.project = null
+    state.sel.clear()
+    state.selChar.clear()
+    state.chapterId = ''
+    showShelf()
+    renderHeader()
+    renderMessages()
+    renderTabs()
+    renderToolbar()
+    renderCards()
+  }
+  renderShelf()
+  if (fails.length) toast(`删了 ${done} 个，${fails.length} 个没删掉：${fails[0]}`, 'error')
+  else toast(done > 1 ? `删掉了 ${done} 个项目` : `删掉了「${nameOf(ids[0])}」`)
+}
+
+/* ------------------------------------------------------------------ 回收站 */
+
+/**
+ * 回收站（2026-12-06，用户 m32307）。
+ *
+ * 「删掉的项目都先进回收站，从回收站清除才是真删」——所以书架上所有删除
+ * （单张卡片的「删掉」、批量「删除选中」）现在都只挪进 `.trash/`，
+ * 这里才提供「还原 / 彻底清除」。两种模式各有一份，布局与书架同款。
+ */
+let shelfView = 'shelf'
+const trashPicked = new Set()
+let trashItems = []
+
+/** 字节 → 人能读的大小。 */
+function fmtBytes(n) {
+  const v = Number(n) || 0
+  if (v < 1024) return `${v} B`
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(0)} KB`
+  if (v < 1024 * 1024 * 1024) return `${(v / 1024 / 1024).toFixed(1)} MB`
+  return `${(v / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+/** 左栏按「书架 / 回收站」两套动作切换显隐。 */
+function applyShelfChrome() {
+  const trash = shelfView === 'trash'
+  const shelf = $('#shelf')
+  if (shelf) shelf.classList.toggle('in-trash', trash)
+  for (const sel of ['#btn-shelf-new', '#btn-shelf-import', '#btn-shelf-recognize', '#btn-shelf-trash']) {
+    const n = $(sel)
+    if (n) n.hidden = trash
+  }
+  const bulk = document.querySelector('#shelf .rail-bulk')
+  if (bulk) bulk.hidden = trash
+  const tnav = $('#rail-trash-nav')
+  if (tnav) tnav.hidden = !trash
+  const head = $('#trash-head')
+  if (head) head.hidden = !trash
+}
+
+async function openShelfTrash() {
+  shelfView = 'trash'
+  trashPicked.clear()
+  applyShelfChrome()
+  await refreshTrash()
+}
+
+function closeShelfTrash() {
+  shelfView = 'shelf'
+  trashPicked.clear()
+  applyShelfChrome()
+  renderShelf()
+}
+
+async function refreshTrash() {
+  const grid = $('#shelf-grid')
+  let items = []
+  let size = 0
+  try {
+    // IPC 回的是 { ok, data }（preload 的 call 不拆壳），两种形状都认
+    const raw = await api.trashList()
+    const d = raw?.data ?? raw ?? {}
+    items = d.items || []
+    size = d.size || 0
+  } catch (e) {
+    toast(`读不到回收站：${e.message || e}`, 'error')
+  }
+  trashItems = items
+  const alive = new Set(items.map((x) => x.entry))
+  for (const k of [...trashPicked]) if (!alive.has(k)) trashPicked.delete(k)
+  if (grid) {
+    grid.innerHTML = ''
+    if (!items.length) {
+      const d = el('div', 'shelf-empty')
+      d.appendChild(el('p', 're-title', '回收站是空的'))
+      d.appendChild(el('p', 're-sub', '书架上删掉的项目会先放到这里，随时能还原'))
+      grid.appendChild(d)
+    } else {
+      for (const it of items) {
+        const card = el('button', 'book-card trash-card')
+        card.type = 'button'
+        card.dataset.entry = it.entry
+        card.appendChild(el('div', 'book-card-title', it.title || it.id))
+        card.appendChild(el('div', 'book-card-author', it.id))
+        const stats = it.mode === 'novel'
+          ? `${it.chapterCount} 章${it.words ? ` · ${(it.words / 10000).toFixed(1)} 万字` : ''}`
+          : `${it.shotCount} 镜`
+        card.appendChild(el('div', 'book-card-stats', stats))
+        const foot = el('div', 'book-card-foot')
+        foot.appendChild(el('span', '', it.broken ? '文件不完整' : `删于 ${ago(it.trashedAt)}`))
+        card.appendChild(foot)
+        card.onclick = () => {
+          const k = String(it.entry)
+          if (trashPicked.has(k)) trashPicked.delete(k)
+          else trashPicked.add(k)
+          paintTrashControls()
+        }
+        grid.appendChild(card)
+      }
+    }
+  }
+  const head = $('#trash-head')
+  if (head) {
+    head.textContent = items.length
+      ? `回收站 · ${items.length} 个项目 · ${fmtBytes(size)}　（勾上要处理的，再用左边按钮）`
+      : ''
+  }
+  paintTrashControls()
+}
+
+function paintTrashControls() {
+  const grid = $('#shelf-grid')
+  if (grid && shelfView === 'trash') {
+    for (const card of grid.querySelectorAll('.book-card')) {
+      card.classList.toggle('picked', trashPicked.has(String(card.dataset.entry)))
+    }
+  }
+  const total = trashItems.length
+  const n = trashPicked.size
+  const all = $('#btn-trash-all')
+  const none = $('#btn-trash-none')
+  const back = $('#btn-trash-back')
+  const restore = $('#btn-trash-restore')
+  const purge = $('#btn-trash-purge')
+  if (all) {
+    all.disabled = total === 0 || n >= total
+    if (!all.dataset.bound) {
+      all.dataset.bound = '1'
+      all.onclick = () => {
+        for (const it of trashItems) trashPicked.add(String(it.entry))
+        paintTrashControls()
+      }
+    }
+  }
+  if (none) {
+    none.disabled = n === 0
+    if (!none.dataset.bound) {
+      none.dataset.bound = '1'
+      none.onclick = () => {
+        trashPicked.clear()
+        paintTrashControls()
+      }
+    }
+  }
+  if (back) {
+    if (!back.dataset.bound) {
+      back.dataset.bound = '1'
+      back.onclick = () => closeShelfTrash()
+    }
+  }
+  if (restore) {
+    restore.disabled = n === 0
+    if (!restore.dataset.bound) {
+      restore.dataset.bound = '1'
+      restore.onclick = () => restoreTrashPicked()
+    }
+    const l = $('#btn-trash-restore-label')
+    if (l) l.textContent = n ? `还原（${n}）` : '还原'
+  }
+  if (purge) {
+    purge.disabled = n === 0
+    if (!purge.dataset.bound) {
+      purge.dataset.bound = '1'
+      purge.onclick = () => purgeTrashPicked()
+    }
+    const l = $('#btn-trash-purge-label')
+    if (l) l.textContent = n ? `彻底清除（${n}）` : '彻底清除'
+  }
+}
+
+/** 还原：勾中的项目搬回书架（id 撞了就自动换一个，不覆盖）。
+ *  update: 输入框宽度  */
+async function restoreTrashPicked() {
+  const entries = [...trashPicked]
+  if (!entries.length) return
+  const nameOf = (e) => trashItems.find((x) => String(x.entry) === String(e))?.title || e
+  const ok = await askConfirm({
+    title: entries.length === 1 ? `还原「${nameOf(entries[0])}」？` : `还原这 ${entries.length} 个项目？`,
+    desc: `${entries.slice(0, 6).map(nameOf).join('、')}${entries.length > 6 ? ' 等' : ''}\n会原样回到书架，进度、图、视频都在。`,
+    okText: '还原',
+  })
+  if (!ok) return
+  let done = 0
+  const fails = []
+  for (const e of entries) {
+    try {
+      const r = await api.trashRestore(e)
+      if (r?.ok === false) fails.push(`${nameOf(e)}：${r.error || '还原失败'}`)
+      else done += 1
+    } catch (err) {
+      fails.push(`${nameOf(e)}：${err.message || err}`)
+    }
+  }
+  trashPicked.clear()
+  await refreshProjects()
+  await refreshTrash()
+  if (done) toast(done > 1 ? `还原了 ${done} 个项目` : `还原了「${nameOf(entries[0])}」`)
+  if (fails.length) toast(`${fails.length} 个没还原：${fails[0]}`, 'error')
+}
+
+/** 彻底清除：真删。确认框里把「删了就没了」说在明面上。 */
+async function purgeTrashPicked() {
+  const entries = [...trashPicked]
+  if (!entries.length) return
+  const nameOf = (e) => trashItems.find((x) => String(x.entry) === String(e))?.title || e
+  const ok = await askConfirm({
+    title: entries.length === 1 ? `彻底清除「${nameOf(entries[0])}」？` : `彻底清除这 ${entries.length} 个项目？`,
+    desc: `${entries.slice(0, 6).map(nameOf).join('、')}${entries.length > 6 ? ' 等' : ''}\n`
+      + '这一步之后图、视频、音频、原文就真的没了，回收站里也找不回来。',
+    okText: entries.length === 1 ? '彻底清除' : `彻底清除 ${entries.length} 个`,
+    danger: true,
+  })
+  if (!ok) return
+  let done = 0
+  const fails = []
+  for (const e of entries) {
+    try {
+      await api.trashPurge(e)
+      done += 1
+    } catch (err) {
+      fails.push(`${nameOf(e)}：${err.message || err}`)
+    }
+  }
+  trashPicked.clear()
+  await refreshTrash()
+  if (done) toast(done > 1 ? `清除了 ${done} 个项目` : '已彻底清除')
+  if (fails.length) toast(`${fails.length} 个没清掉：${fails[0]}`, 'error')
 }
 
 /** 书架 ⇄ 创作区 的切换。书架是 fixed 覆盖层，hidden 一个开关就够。 */
@@ -637,6 +1021,18 @@ function renderChapterTree() {
     return
   }
   wrap.hidden = false
+  // 默认收起（用户 m32265）：一进「章节」标签只看见一条 18px 的「章节导航 + 」，
+  // 想看树再点。原来默认铺开，108 章的时候左栏被这条导航吃掉半截。
+  // 只做一次：用户自己点开之后再 render 不许又收回去。
+  if (!state.treePanelInit) {
+    state.treePanelInit = true
+    wrap.classList.add('collapsed')
+    const tg = $('#btn-toggle-tree')
+    if (tg) {
+      tg.textContent = '+'
+      tg.title = '展开章节树'
+    }
+  }
   holdScroll(box)
   box.innerHTML = ''
 
@@ -733,10 +1129,11 @@ async function renameProject(p) {
 async function deleteProjectConfirm(p) {
   const ok = await askConfirm({
     title: `删掉项目「${p.title || p.id}」？`,
-    desc: '它的图、视频、音频、原文都会一起删掉，找不回来。\n'
+    desc: '它的图、视频、音频、原文会一起挪进回收站（书架左栏进去就能还原）。\n'
+      + '回收站里点「彻底清除」才是真删。\n'
       + '（如果这个项目放在你自己选的文件夹里、那文件夹还装着别的东西，'
-      + '那只会删掉软件自己建的那些，你自己的文件一个都不动。）',
-    okText: '删掉这个项目',
+      + '那只会动软件自己建的那些，你自己的文件一个都不动。）',
+    okText: '挪进回收站',
     danger: true,
   })
   if (!ok) return
@@ -11434,6 +11831,9 @@ function bindEvents() {
   if (shelfRec) shelfRec.onclick = () => shelfRecognize()
   const shelfHome = $('#btn-shelf-home')
   if (shelfHome) shelfHome.onclick = () => location.replace('home.html')
+  const shelfTrash = $('#btn-shelf-trash')
+  if (shelfTrash) shelfTrash.onclick = () => openShelfTrash()
+  applyShelfChrome()
   const shelfRecCancel = $('#shelf-rec-cancel')
   if (shelfRecCancel) shelfRecCancel.onclick = () => $('#modal-shelf-rec').classList.remove('show')
 
@@ -13317,6 +13717,13 @@ async function populateFlowActions() {
   for (const a of list) {
     const c = a.category || '其它'
     if (!order.includes(c)) order.push(c)
+  }
+
+  // 条数别写死在标题里 —— 之前写「38 个」，实际长期是 32 个（用户 m32759 指出）。
+  // 每次按真实清单重算，增删动作都不用再改文案。
+  const capBtn = $('#btn-open-flow-abilities')
+  if (capBtn) {
+    capBtn.title = `${list.length} 个本地动作：分镜检查、身份库、生成账、轨迹、Skill 包、图池、风格、情绪配音`
   }
 
   box.textContent = ''

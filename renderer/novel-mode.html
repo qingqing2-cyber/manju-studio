@@ -546,13 +546,49 @@
         <span class="rail-ico">↧</span><span>导入已有小说</span>
       </button>
     </nav>
+    <nav class="rail-nav rail-bulk">
+      <button id="btn-shelf-pick" class="rail-item" type="button" title="进入选择模式：点卡片是勾选，不再直接打开">
+        <span class="rail-ico">◉</span><span id="btn-shelf-pick-label">单选</span>
+      </button>
+      <button id="btn-shelf-all" class="rail-item" type="button">
+        <span class="rail-ico">☑</span><span>全选</span>
+      </button>
+      <button id="btn-shelf-none" class="rail-item" type="button">
+        <span class="rail-ico">☐</span><span>取消全选</span>
+      </button>
+      <button id="btn-shelf-del" class="rail-item danger" type="button">
+        <span class="rail-ico">✕</span><span id="btn-shelf-del-label">删除选中</span>
+      </button>
+    </nav>
+    <!-- 回收站里用的一套动作（2026-12-06 用户 m32307），与短剧模式同名同行为。 -->
+    <nav class="rail-nav rail-trash" id="rail-trash-nav" hidden>
+      <button id="btn-trash-all" class="rail-item" type="button">
+        <span class="rail-ico">☑</span><span>全选</span>
+      </button>
+      <button id="btn-trash-none" class="rail-item" type="button">
+        <span class="rail-ico">☐</span><span>取消全选</span>
+      </button>
+      <button id="btn-trash-restore" class="rail-item" type="button">
+        <span class="rail-ico">↩</span><span id="btn-trash-restore-label">还原</span>
+      </button>
+      <button id="btn-trash-purge" class="rail-item danger" type="button">
+        <span class="rail-ico">✕</span><span id="btn-trash-purge-label">彻底清除</span>
+      </button>
+      <button id="btn-trash-back" class="rail-item" type="button">
+        <span class="rail-ico">‹</span><span>回书架</span>
+      </button>
+    </nav>
     <div class="rail-foot">
+      <button id="btn-shelf-trash" class="rail-item" type="button" title="删掉的书先进这里，能还原">
+        <span class="rail-ico">🗑</span><span id="btn-shelf-trash-label">回收站</span>
+      </button>
       <button id="btn-rail-home" class="rail-item" type="button">
         <span class="rail-ico">‹</span><span>回主页</span>
       </button>
     </div>
   </aside>
   <div class="shelf-main">
+    <div class="shelf-head" id="trash-head" hidden></div>
     <div class="shelf-grid" id="shelf-grid"></div>
   </div>
 </div>

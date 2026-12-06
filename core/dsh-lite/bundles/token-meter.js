@@ -262,9 +262,20 @@ registerBundle({
       return { total, ...u.totals, cached, hitRate, topProjects: top(u.byProject, 3) }
     },
     /** 分组头徽标用的短串：不点开也能看到「用了多少」。 */
-    badge() {
+    /**
+     * 传了项目 id 就只算这一本的量（2026-12-06 用户 m32585：新项目不该显示
+     * 别的书花掉的量）。不传还是全库总量（书架/设置页要那个数）。
+     */
+    badge(projectId) {
       const u = readUsage(dataRoot())
-      const total = u.totals.prompt + u.totals.completion
+      const id = String(projectId || '')
+      const v = id ? u.byProject?.[id] : null
+      // 指定了项目但它还没花过钱 → 「未用量」，别退回全库总量（那正是新项目
+      // 显示成 2210 的原因，用户 m32585）
+      if (id && !v) return '未用量'
+      const prompt = v ? Number(v.prompt ?? 0) || 0 : u.totals.prompt
+      const completion = v ? Number(v.completion ?? 0) || 0 : u.totals.completion
+      const total = prompt + completion
       if (!total) return '未用量'
       return fmt(total)
     },

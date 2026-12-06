@@ -1862,7 +1862,11 @@ handle('project:list', async () => store.listProjects())
 handle('project:create', async (opts) => store.createProject(opts))
 handle('project:read', async (id) => store.readProject(id))
 handle('project:patch', async (id, patch) => store.patchProject(id, patch))
-handle('project:delete', async (id) => store.deleteProject(id))
+// 删除 = 挪进回收站（2026-12-06，用户 m32307）。真删只走 trash:purge。
+handle('project:delete', async (id) => store.trashProject(id))
+handle('trash:list', async () => ({ items: store.listTrash(), size: store.trashSize() }))
+handle('trash:restore', async (entry) => store.restoreTrash(entry))
+handle('trash:purge', async (entry) => store.purgeTrash(entry))
 
 /**
  * 切某一镜的版本（Backlot 的「渲染版本名」那个下拉）。

@@ -1159,15 +1159,24 @@ const NOVEL_TOOLS = [
       const p = await readProject(ctx.projectId)
       const ch = pickChapter(p, a.chapter)
       if (!ch) return bad(`找不到这一章：${a.chapter}`)
-      const patch = {}
-      // 八格可能在顶层，也可能被包进 fields / blueprint / data —— 顶层优先，容器兜底
-      for (const f of blueprint.BLUEPRINT_FIELDS) {
-        const v = a[f.key] !== undefined
-          ? a[f.key]
-          : a.fields?.[f.key] ?? a.blueprint?.[f.key] ?? a.data?.[f.key]
-        if (v !== undefined && v !== null && String(v).trim() !== '') patch[f.key] = String(v)
+      // 八格可能在顶层，也可能被包进 fields / blueprint / data —— 顶层优先，容器兜底。
+      // 键名先过一遍别名表（key_events / endState / openingHook 这些也认），
+      // 认不出来的键要报回去：以前静默丢掉，界面上就是空格，人以为没存上。
+      const raw = {}
+      for (const f of blueprint.BLUEPRINT_FIELDS) if (a[f.key] !== undefined) raw[f.key] = a[f.key]
+      for (const box of [a.fields, a.blueprint, a.data]) {
+        if (!box || typeof box !== 'object') continue
+        for (const [k, v] of Object.entries(box)) if (raw[k] === undefined) raw[k] = v
       }
-      if (!Object.keys(patch).length) return bad('八格一个都没给：用法 {"chapter":"第二章","hook":"…","keyEvents":"…"}')
+      const { bp: canon, dropped } = blueprint.canonicalBlueprint(raw)
+      const patch = {}
+      for (const [k, v] of Object.entries(canon)) {
+        if (v !== null && String(v).trim() !== '') patch[k] = String(v)
+      }
+      const missHint = dropped.length ? `（这几个键没认出来，已忽略：${dropped.join('、')}；八格是 ${blueprint.BLUEPRINT_FIELDS.map((f) => f.key).join(' / ')}）` : ''
+      if (!Object.keys(patch).length) {
+        return bad(`八格一个都没给：用法 {"chapter":"第二章","hook":"…","keyEvents":"…"}${missHint}`)
+      }
       const cur = blueprint.readBlueprints(ctx.projectId).byId[ch.id] || {}
       const miss = blueprint.missingRequired({ ...cur, ...patch })
       if (miss.length) {
@@ -1190,9 +1199,10 @@ const NOVEL_TOOLS = [
         })
       }
       const r = blueprint.patchBlueprint(ctx.projectId, ch.id, patch)
-      return ok(`「${ch.name}」的蓝图已写（${Object.keys(patch).length} 格）`, {
+      return ok(`「${ch.name}」的蓝图已写（${Object.keys(patch).length} 格）${missHint}`, {
         chapter: { id: ch.id, name: ch.name },
         missing: blueprint.missingRequired(r.blueprint),
+        ...(dropped.length ? { ignored: dropped } : {}),
       })
     },
   },

@@ -192,6 +192,9 @@ const api = {
   /** 切某一镜的版本（只改 current，不删旧版本）。kind: image/video/videoHq/audio */
   shotSetVersion: (id, shotId, kind, n) => call('shot:setVersion', id, shotId, kind, n),
   deleteProject: (id) => call('project:delete', id),
+  trashList: () => call('trash:list'),
+  trashRestore: (entry) => call('trash:restore', entry),
+  trashPurge: (entry) => call('trash:purge', entry),
   /** 选一个文件夹当项目根。只返回路径，不落盘。→ { canceled, dir } */
   pickProjectRoot: (payload) => call('project:pickRoot', payload),
   /** 把已有项目的资产整体搬到新文件夹。→ { ok, root, moved, from } */

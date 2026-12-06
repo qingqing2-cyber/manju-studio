@@ -112,7 +112,7 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
     // 换人重跑的那本例外 —— 它就是它的工作区，删了下一轮就没地方接着做。
     if (!reuseProject) {
       try {
-        deleteProject(id)
+        deleteProject(id, { permanent: true })
       } catch (e) {
         console.warn('[isolate] 临时项目没删掉：', id, e?.message || e)
       }

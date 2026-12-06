@@ -240,3 +240,6 @@ desktop.ini
 # ComyFlash 的内部融合交付说明（写着本机模型盘布局），不进公开仓库
 /ComyFlash/融合交付说明.md
 /ComyFlash/PROVENANCE.md
+
+# 音频工具（anyaudio）产生的临时工程，不进仓库
+.anyaudio/

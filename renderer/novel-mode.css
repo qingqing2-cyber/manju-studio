@@ -1,4 +1,4 @@
-/* 小说模式 —— 只写这一屏独有的东西。
+﻿/* 小说模式 —— 只写这一屏独有的东西。
  *
  * 原则：
  *   · 颜色一律用 style.css 里的变量，深色模式自动跟随，不在这里写死色值；
@@ -95,9 +95,15 @@ body.nm-body {
   font-size: 13.5px;
   color: var(--fg);
   cursor: pointer;
-  transition: background .12s, border-color .12s;
+  transition: background .12s, border-color .12s, transform .12s, color .12s;
 }
-.rail-item:hover { background: var(--bg-3); border-color: var(--line); }
+.rail-item:hover { background: var(--bg-2); border-color: var(--accent-line); transform: translateX(2px); }
+/* 按下去要有反应（用户 m32544） */
+.rail-item:active { background: var(--bg-3); transform: translateX(0) scale(.985); }
+.rail-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* 「单选」开着 = 选择模式，按钮本身显示选中态 */
+.rail-item.on { background: var(--bg-3); border-color: var(--accent); color: var(--accent); }
+.rail-item.on .rail-ico { color: var(--accent); }
 .rail-ico { width: 14px; flex: none; text-align: center; color: var(--fg-3); font-size: 13px; }
 .rail-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
 
@@ -175,6 +181,35 @@ body.nm-body {
 }
 .book-card:hover .book-card-del { opacity: 1; }
 .book-card-del:hover { color: var(--err); border-color: var(--err); }
+
+/* ── 书架批量操作（2026-12-06 用户 m32057 要批量删，m32164 定位置）──────────
+   三个动作在左栏：全选 / 取消全选 / 删除选中；卡片上不挂勾标。 */
+.rail-bulk {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+/* 回收站那一组（2026-12-06 m32307）：整组替换掉书架动作，同样一条分隔线。 */
+.rail-trash {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.shelf-head {
+  padding: 2px 2px 12px;
+  font-size: 12px;
+  color: var(--dim);
+  letter-spacing: .01em;
+}
+.trash-card .book-card-foot { color: var(--dim); }
+.rail-item.danger { color: var(--err); }
+.rail-item.danger .rail-ico { color: var(--err); }
+.rail-item.danger:hover:not(:disabled) { background: var(--bg-3); border-color: var(--err); }
+.rail-item:disabled { opacity: .42; cursor: default; }
+.book-card.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+/* 选择模式（2026-12-06 m32501）：卡片从「打开」变成「勾选」 */
+.shelf.picking .book-card { cursor: pointer; }
+.shelf.picking .book-card:hover { border-color: var(--accent); }
 .shelf-empty {
   /* 空态是一条提示，不该占一格；跨满整行 */
   grid-column: 1 / -1;

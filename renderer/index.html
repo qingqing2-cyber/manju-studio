@@ -215,13 +215,50 @@
           <span class="rail-ico">◈</span><span>识别小说</span>
         </button>
       </nav>
+      <nav class="rail-nav rail-bulk">
+        <button id="btn-shelf-pick" class="rail-item" type="button" title="进入选择模式：点卡片是勾选，不再直接打开">
+          <span class="rail-ico">◉</span><span id="btn-shelf-pick-label">单选</span>
+        </button>
+        <button id="btn-shelf-all" class="rail-item" type="button">
+          <span class="rail-ico">☑</span><span>全选</span>
+        </button>
+        <button id="btn-shelf-none" class="rail-item" type="button">
+          <span class="rail-ico">☐</span><span>取消全选</span>
+        </button>
+        <button id="btn-shelf-del" class="rail-item danger" type="button">
+          <span class="rail-ico">✕</span><span id="btn-shelf-del-label">删除选中</span>
+        </button>
+      </nav>
+      <!-- 回收站里用的一套动作（2026-12-06 用户 m32307）：进了回收站，
+           左栏的「新建 / 导入 / 识别 / 删除」整组换成这组，再点「回书架」出来。 -->
+      <nav class="rail-nav rail-trash" id="rail-trash-nav" hidden>
+        <button id="btn-trash-all" class="rail-item" type="button">
+          <span class="rail-ico">☑</span><span>全选</span>
+        </button>
+        <button id="btn-trash-none" class="rail-item" type="button">
+          <span class="rail-ico">☐</span><span>取消全选</span>
+        </button>
+        <button id="btn-trash-restore" class="rail-item" type="button">
+          <span class="rail-ico">↩</span><span id="btn-trash-restore-label">还原</span>
+        </button>
+        <button id="btn-trash-purge" class="rail-item danger" type="button">
+          <span class="rail-ico">✕</span><span id="btn-trash-purge-label">彻底清除</span>
+        </button>
+        <button id="btn-trash-back" class="rail-item" type="button">
+          <span class="rail-ico">‹</span><span>回书架</span>
+        </button>
+      </nav>
       <div class="rail-foot">
+        <button id="btn-shelf-trash" class="rail-item" type="button" title="删掉的项目先进这里，能还原">
+          <span class="rail-ico">🗑</span><span id="btn-shelf-trash-label">回收站</span>
+        </button>
         <button id="btn-shelf-home" class="rail-item" type="button">
           <span class="rail-ico">‹</span><span>回主页</span>
         </button>
       </div>
     </aside>
     <div class="shelf-main">
+      <div class="shelf-head" id="trash-head" hidden></div>
       <div class="shelf-grid" id="shelf-grid"></div>
     </div>
   </div>
@@ -427,7 +464,7 @@
           <span id="status" class="status"></span>
           <button id="btn-open-quote" class="btn ghost accent-fill" title="引用某张卡（章节 / 角色 / 分镜 / 台词 / 图 / 视频 / 成片）：选好插进输入框，不替你发出去">引用</button>
           <button id="btn-open-task-center" class="btn ghost accent-fill" title="看阶段断点：哪些阶段做完了、断了从哪续、删掉不要的记录">任务中心</button>
-          <button id="btn-open-flow-abilities" class="btn ghost accent-fill" title="38 个本地动作：分镜检查、身份库、生成账、轨迹、Skill 包、图池、风格、情绪配音">能力清单</button>
+          <button id="btn-open-flow-abilities" class="btn ghost accent-fill" title="本地动作：分镜检查、身份库、生成账、轨迹、Skill 包、图池、风格、情绪配音">能力清单</button>
           <button id="btn-clear-chat" class="btn ghost accent-fill" title="删掉这个项目的对话记录（Agent 记过什么、聊过什么）。会先问一次，删了找不回来；分镜、图、视频都不动">删记录</button>
           <!-- 暂停：只在 Agent 真的在跑的时候出现（平时藏起来，免得占着位置让人以为随时能点）。
                它掐的是「正在等的那次模型请求」和「还没开始的下一步」，已经做完的事一概不动 -->
@@ -1282,16 +1319,6 @@
         <div class="sw-row">
           <div class="sw-text"><b>更新说明</b><span>看这一版改了什么。</span></div>
           <button id="btn-show-changelog" class="btn ghost mini" type="button">查看更新说明</button>
-        </div>
-
-        <div class="sw-row">
-          <div class="sw-text"><b>供应商开发工具</b><span>新建一个自定义供应商通道（协议 / 地址 / Key）。</span></div>
-          <button id="btn-dev-provider" class="btn ghost mini" type="button">开发供应商</button>
-        </div>
-
-        <div class="sw-row">
-          <div class="sw-text"><b>Agent 系统提示词</b><span>看并改制作 Agent 的默认系统提示。</span></div>
-          <button id="btn-dev-agent-prompt" class="btn ghost mini" type="button">编辑提示词</button>
         </div>
 
         <h3 style="margin-top:20px">自定义更新源</h3>

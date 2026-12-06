@@ -35,6 +35,56 @@ export const BLUEPRINT_FIELDS = Object.freeze([
 
 const KEYS = BLUEPRINT_FIELDS.map((f) => f.key)
 
+/**
+ * 八格的别名表。
+ *
+ * 2026-12-06 修：以前只认 key 的原样拼写，模型/脚本写 `key_events`、`endState`、
+ * `openingHook` 这类近义键时，`normalizeBlueprint` 会把它们**静默丢掉** ——
+ * 界面上那一格就是空的，既没报错也没提示，人以为没存上。现在先按别名归一，
+ * 归一不了的键由调用方明确报出来（见 `canonicalBlueprint().dropped`）。
+ */
+const ALIASES = Object.freeze({
+  role: ['type', 'function', 'kind', 'position', '作用', '类型'],
+  purpose: ['goal', 'why', 'aim', 'intent', 'purpose_text', '目的', '目标'],
+  keyEvents: ['key_events', 'keyevents', 'events', 'plot', 'beats', 'majorEvents', '关键事件', '事件'],
+  characters: ['cast', 'people', 'who', 'appearances', '出场人物', '人物'],
+  relationships: ['relationship', 'relations', 'rel', 'relationshipChanges', 'relationship_changes', '关系变化', '关系'],
+  hook: ['ending', 'endHook', 'end_hook', 'openingHook', 'opening_hook', 'cliffhanger', 'cliffHanger', '结尾钩子', '钩子'],
+  state: ['endState', 'end_state', 'endingState', 'ending_state', 'finalState', 'final_state', 'status', '章末状态', '结尾状态'],
+  threads: ['thread', 'foreshadow', 'foreshadowing', 'payoff', 'payoffs', 'hooks', 'lines', 'setups', '要回收的伏笔', '伏笔'],
+})
+
+const LOOKUP = (() => {
+  const m = new Map()
+  for (const [key, list] of Object.entries(ALIASES)) {
+    m.set(key.toLowerCase(), key)
+    for (const a of list) m.set(String(a).toLowerCase(), key)
+  }
+  return m
+})()
+
+/**
+ * 把任意对象归一成八格。返回 `{ bp, dropped }`：
+ * - `bp` 只含标准 key；
+ * - `dropped` 是「有内容但认不出来」的键名 —— 调用方要把它们报给用户/模型，
+ *   别再演一遍「存了但界面空格」。
+ */
+export function canonicalBlueprint(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const bp = {}
+  const dropped = []
+  for (const [k, v] of Object.entries(src)) {
+    const canon = LOOKUP.get(String(k).toLowerCase())
+    if (!canon) {
+      if (String(v ?? '').trim()) dropped.push(k)
+      continue
+    }
+    // 同一个 key 的多种写法（keyEvents + key_events）以前面的为准，别互相覆盖
+    if (bp[canon] === undefined) bp[canon] = v
+  }
+  return { bp, dropped }
+}
+
 function limit(v, max = 4000) {
   return String(v ?? '').slice(0, max)
 }
@@ -45,11 +95,11 @@ export function emptyBlueprint() {
   return o
 }
 
-/** 洗一遍：只认八格，字符串截断，其余字段丢掉（蓝图不该长别的东西）。 */
+/** 洗一遍：先按别名归一，只认八格，字符串截断，其余字段丢掉（蓝图不该长别的东西）。 */
 export function normalizeBlueprint(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {}
+  const { bp } = canonicalBlueprint(raw)
   const o = emptyBlueprint()
-  for (const k of KEYS) o[k] = limit(src[k])
+  for (const k of KEYS) o[k] = limit(bp[k])
   return o
 }
 
@@ -112,10 +162,13 @@ export function writeBlueprints(projectId, all) {
 export function patchBlueprint(projectId, chapterId, patch = {}) {
   const all = readBlueprints(projectId)
   const cur = all.byId[chapterId] || emptyBlueprint()
-  const next = normalizeBlueprint({ ...cur, ...patch })
+  // 先归一，再合并 —— 否则别名键会被 spread 带进去、随后被 normalize 丢掉（静默空白）
+  const { bp: canon, dropped } = canonicalBlueprint(patch)
+  const next = normalizeBlueprint({ ...cur, ...canon })
   if (isFilled(next)) all.byId[chapterId] = next
   else delete all.byId[chapterId]
-  return { all: writeBlueprints(projectId, all), blueprint: next }
+  // dropped 交回给调用方：写走的是别名以外的键，得让人知道哪几格其实没落上
+  return { all: writeBlueprints(projectId, all), blueprint: next, dropped }
 }
 
 export function removeBlueprint(projectId, chapterId) {

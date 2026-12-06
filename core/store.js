@@ -13,7 +13,7 @@
 import { normalizeProject } from './cards.js'
 import { normalizeMode, DEFAULT_MODE } from './modes.js'
 import * as novelFs from './novel-fs.js'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync, chmodSync, copyFileSync, renameSync, unlinkSync, appendFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync, chmodSync, copyFileSync, cpSync, renameSync, unlinkSync, appendFileSync } from 'node:fs'
 import { join, dirname, extname, resolve as pathResolve, relative as pathRelative, sep as sepLocal } from 'node:path'
 import { homedir } from 'node:os'
 import { LLM_PROVIDERS } from './llm-providers.js'
@@ -2930,6 +2930,8 @@ export function listProjects() {
   // 只看 projectsRoot() 会让它从列表里消失。
   const ids = new Set()
   for (const n of readdirSync(projectsRoot())) {
+    // `.trash` 是回收站，不是一本书；其它点开头的目录同理（系统/tmp 之类）。
+    if (String(n).startsWith('.')) continue
     try {
       if (statSync(join(projectsRoot(), n)).isDirectory()) ids.add(n)
     } catch {
@@ -2970,7 +2972,45 @@ export function listProjects() {
     .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
 }
 
-export function deleteProject(id) {
+/**
+ * 谁在什么时候删了哪个项目 —— 追加一行到 `<dataRoot>/deleted-log.jsonl`。
+ *
+ * 2026-12-06 两次丢项目（一次是我误操作、一次原因至今没查清）之后加的：
+ * 没有这份流水，只能靠猜。带上调用栈前几帧，能直接看出是界面、Agent 还是
+ * 某个脚本触发的。写日志失败绝不影响删除本身。
+ */
+function logDelete(kind, id, extra = {}) {
+  try {
+    const stack = String(new Error().stack || '')
+      .split('\n')
+      .slice(2, 6)
+      .map((s) => s.trim())
+      .join(' | ')
+    appendFileSync(
+      join(dataRoot(), 'deleted-log.jsonl'),
+      `${JSON.stringify({ at: new Date().toISOString(), kind, id: String(id || ''), stack, ...extra })}\n`,
+      'utf8',
+    )
+  } catch {
+    /* 记不上就算了，别让日志把删除本身搞挂 */
+  }
+}
+
+/**
+ * 删项目（真删）。
+ *
+ * 2026-12-06 起界面上的删除都走 `trashProject`，这个函数只剩两种用途：
+ *   ① `trashProject` 需要真删时不走它 —— 回收站用 `purgeTrash`；
+ *   ② Agent 的临时项目（`core/agent/isolate.js`）跑完要真清掉，别塞满回收站。
+ * 每次调用都往 `<dataRoot>/deleted-log.jsonl` 记一行（时间、id、调用栈前几帧），
+ * 出事之后能查到是谁删的 —— 12-06 丢过两次项目，全靠这份日志才能复盘。
+ */
+export function deleteProject(id, { permanent = false } = {}) {
+  // 默认不真删 —— 走回收站，人还能还原。只有「本来就不该出现在书库里」的临时项目
+  // （core/agent/isolate.js 的子任务隔离书）才传 permanent:true 直接清掉。
+  // 2026-12-06 一天之内丢了两次项目，都是从这条路上溜走的，这里加一道闸。
+  if (!permanent) return trashProject(id)
+  logDelete('deleteProject', id)
   const dir = projectPath(id)
   /**
    * 删之前先确认「这个目录只装着这一本书」。
@@ -3025,6 +3065,203 @@ export function deleteProject(id) {
   // 索引也要清：留着一条指向已删目录的记录，下次建同名 id 会莫名继承旧根。
   if (getProjectRoot(id)) setProjectRoot(id, '')
   return true
+}
+
+/* ------------------------------------------------------------------ 回收站 */
+
+/**
+ * 回收站（2026-12-06，用户 m32307）。
+ *
+ * 规则：书架上**所有**删除动作都只是把项目挪进 `.trash/`，从这里「彻底清除」
+ * 才是真删。之前 deleteProject 一句 rmSync 就没了 —— 删错没有任何退路
+ * （2026-12-06 我自己就误删过一次真实项目）。
+ *
+ * 位置放在书库根下的 `.trash/`：和项目同一块盘，挪动是一次 rename，
+ * 5.9GB 的项目也是瞬间完成；跨盘的（项目放在自定义文件夹）才退回复制。
+ */
+export function trashRoot() {
+  return join(projectsRoot(), '.trash')
+}
+
+/** 回收站条目的目录名：`<id>__<时间>`。时间用文件名安全格式，能直接排序。 */
+function trashEntryName(id) {
+  const at = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  return `${id}__${at}`
+}
+
+/** 跨盘时 rename 会抛 EXDEV —— 退回复制，再删源。 */
+function moveDir(src, dest) {
+  ensureDir(dirname(dest))
+  try {
+    renameSync(src, dest)
+  } catch (e) {
+    if (e?.code !== 'EXDEV') throw e
+    cpSync(src, dest, { recursive: true })
+    rmSync(src, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 把项目挪进回收站（不是删除）。
+ *
+ * 同时写下 `trash.json` 小票：还原时要靠它知道「原来叫什么、在哪个文件夹」。
+ * 那张小票会让项目文件夹多一个外来文件 —— 故意不管，它只在 .trash 里存在。
+ */
+export function trashProject(id) {
+  logDelete('trashProject', id)
+  const target = projectPath(id)
+  if (!existsSync(target)) return { ok: false, error: '这个项目已经不在磁盘上了（可能被手动删过）' }
+  const p = readProject(id)
+  const at = new Date().toISOString()
+  const entry = trashEntryName(id)
+  const dest = join(trashRoot(), entry)
+  moveDir(target, dest)
+  try {
+    writeTextAtomic(
+      join(dest, 'trash.json'),
+      JSON.stringify({ id, title: p?.title || '', mode: p?.mode || '', origin: target, trashedAt: at }, null, 2),
+    )
+  } catch (e) {
+    console.warn('[trash] 小票没写进去（不影响还原）', e?.message || e)
+  }
+  if (getProjectRoot(id)) setProjectRoot(id, '')
+  return { ok: true, entry, id, title: p?.title || '' }
+}
+
+/** 回收站里的东西，按进站时间倒序。读不到 project.json 的也列出来（标 broken）。 */
+export function listTrash() {
+  const root = trashRoot()
+  if (!existsSync(root)) return []
+  const out = []
+  for (const n of readdirSync(root)) {
+    const dir = join(root, n)
+    try {
+      if (!statSync(dir).isDirectory()) continue
+    } catch {
+      continue
+    }
+    let meta = {}
+    try {
+      meta = JSON.parse(readFileSync(join(dir, 'trash.json'), 'utf8')) || {}
+    } catch {
+      /* 老条目没有小票，靠 project.json 兜 */
+    }
+    let p = null
+    try {
+      p = JSON.parse(readFileSync(join(dir, 'project.json'), 'utf8'))
+    } catch {
+      /* 坏掉的也列出来，好歹能彻底清除 */
+    }
+    const chapters = Array.isArray(p?.chapters) ? p.chapters : []
+    let mtime = at0()
+    try {
+      mtime = statSync(dir).mtime.toISOString()
+    } catch {
+      /* 忽略 */
+    }
+    out.push({
+      entry: n,
+      id: meta.id || p?.id || String(n).split('__')[0],
+      title: p?.title || meta.title || '(打不开的项目)',
+      author: p?.author || '',
+      mode: p?.mode || meta.mode || DEFAULT_MODE,
+      words: chapters.reduce((s, c) => s + (Number(c?.chars) || 0), 0),
+      shotCount: p?.shots?.length || 0,
+      chapterCount: chapters.length,
+      trashedAt: meta.trashedAt || mtime,
+      broken: !p,
+    })
+  }
+  return out.sort((a, b) => String(b.trashedAt).localeCompare(String(a.trashedAt)))
+}
+
+function at0() {
+  return new Date(0).toISOString()
+}
+
+/**
+ * 从回收站还原到书架。
+ *
+ * 原来那个 id 已经被新项目占了的话，换一个 id（`<id>-r<短时间>`）——
+ * 宁可名字变一下，也不能把人家新写的书盖掉。
+ */
+export function restoreTrash(entry) {
+  const src = join(trashRoot(), String(entry || ''))
+  if (!existsSync(src)) throw new Error('回收站里已经没有这一份了（可能刚被彻底清除）')
+  let meta = {}
+  try {
+    meta = JSON.parse(readFileSync(join(src, 'trash.json'), 'utf8')) || {}
+  } catch {
+    /* 老条目没有小票：按目录名前半段猜 id */
+  }
+  const oldId = String(meta.id || String(entry).split('__')[0])
+  const origin = meta.origin ? pathResolve(String(meta.origin)) : ''
+  const rootAbs = pathResolve(projectsRoot())
+  /** 原来的位置还在书库内就用它；否则回默认书库。 */
+  const originOk = origin && origin !== rootAbs && origin.startsWith(rootAbs + sepLocal)
+  let id = oldId
+  let dest = originOk ? origin : join(projectsRoot(), oldId)
+  if (existsSync(dest)) {
+    id = `${oldId}-r${Date.now().toString(36).slice(-5)}`
+    dest = originOk ? join(dirname(origin), id) : join(projectsRoot(), id)
+  }
+  moveDir(src, dest)
+  // project.json 里也记着 id，不同步的话读出来会跟目录名对不上
+  try {
+    const pf = join(dest, 'project.json')
+    const p = JSON.parse(readFileSync(pf, 'utf8'))
+    if (p?.id !== id) {
+      p.id = id
+      p.updatedAt = new Date().toISOString()
+      writeTextAtomic(pf, JSON.stringify(p, null, 2))
+    }
+  } catch (e) {
+    console.warn('[trash] 还原时改 id 失败', e?.message || e)
+  }
+  const backToDefault = pathResolve(dest) === pathResolve(join(projectsRoot(), id))
+  if (getProjectRoot(id)) setProjectRoot(id, '')
+  if (!backToDefault) setProjectRoot(id, dest)
+  return { ok: true, id, title: meta.title || '', dir: dest, renamed: id !== oldId }
+}
+
+/** 彻底清除：回收站里这一份连同文件夹真删掉。 */
+export function purgeTrash(entry) {
+  logDelete('purgeTrash', entry)
+  const target = join(trashRoot(), String(entry || ''))
+  const rootAbs = pathResolve(trashRoot())
+  const abs = pathResolve(target)
+  if (!abs.startsWith(rootAbs + sepLocal)) throw new Error('路径越界，拒绝删除')
+  if (!existsSync(abs)) return { ok: true, gone: true }
+  rmSync(abs, { recursive: true, force: true })
+  return { ok: true, gone: true }
+}
+
+/** 回收站占了多少字节（界面上写「N 个项目 · X MB」用）。 */
+export function trashSize() {
+  const root = trashRoot()
+  if (!existsSync(root)) return 0
+  let total = 0
+  const walk = (d) => {
+    let items = []
+    try {
+      items = readdirSync(d, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const it of items) {
+      const p = join(d, it.name)
+      if (it.isDirectory()) walk(p)
+      else {
+        try {
+          total += statSync(p).size
+        } catch {
+          /* 竞态，忽略 */
+        }
+      }
+    }
+  }
+  walk(root)
+  return total
 }
 
 /**

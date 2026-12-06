@@ -471,15 +471,22 @@ function shelfOf() {
 function renderShelf() {
   const grid = $('#shelf-grid')
   if (!grid) return
+  // 回收站占用同一个网格：这时候别用书架数据把它覆盖掉。
+  if (shelfView === 'trash') return
   holdScroll(grid)
   grid.innerHTML = ''
   const all = state.allBooks || []
+  // 勾选里可能留着已经删掉的书：每画一次都跟当前列表对一遍
+  const ids = new Set(all.map((b) => String(b.id)))
+  for (const k of [...shelfPicked]) if (!ids.has(k)) shelfPicked.delete(k)
+
   if (!all.length) {
     const empty = el('div', 'shelf-empty')
     empty.appendChild(document.createTextNode('还没有书。'))
     empty.appendChild(document.createElement('br'))
     empty.appendChild(document.createTextNode('左边「新开一本小说」起个名字就能开始写；已经有稿子的，点「导入已有小说」。'))
     grid.appendChild(empty)
+    paintShelfControls()
     return
   }
   for (const b of all) {
@@ -513,9 +520,372 @@ function renderShelf() {
     foot.appendChild(del)
     card.appendChild(foot)
 
-    card.onclick = () => enterBook(b.id)
+    card.onclick = () => {
+      // 选择模式下点卡片是「勾上」，不然就是打开这本书
+      if (shelfPicking) toggleShelfCardPick(b.id)
+      else enterBook(b.id)
+    }
     grid.appendChild(card)
   }
+  paintShelfControls()
+}
+
+/**
+ * 书架上勾中的书 id（小说模式这一份；短剧模式在 app.js 里有自己的 shelfPicked）。
+ * 2026-12-06 m32057 要批量删；m32164 定下来：按钮全在左栏
+ * （全选 / 取消全选 / 删除），卡片上不挂勾标。
+ */
+const shelfPicked = new Set()
+
+/**
+ * 「单选」模式（2026-12-06 用户 m32501）。行为与短剧模式那一份完全一致：
+ * 打开后点卡片是勾选，按钮文案从「单选」变「退出」，退出清空勾选。
+ */
+let shelfPicking = false
+
+function setShelfPicking(on) {
+  shelfPicking = !!on
+  if (!shelfPicking) shelfPicked.clear()
+  const shelf = $('#shelf')
+  if (shelf) shelf.classList.toggle('picking', shelfPicking)
+  paintShelfControls()
+}
+
+function toggleShelfCardPick(id) {
+  const k = String(id)
+  if (shelfPicked.has(k)) shelfPicked.delete(k)
+  else shelfPicked.add(k)
+  paintShelfControls()
+}
+
+function shelfSelectAll() {
+  // 不先进选择模式也能点全选（用户 m32544）
+  if (!shelfPicking) setShelfPicking(true)
+  for (const c of document.querySelectorAll('#shelf-grid .book-card')) {
+    shelfPicked.add(String(c.dataset.id))
+  }
+  paintShelfControls()
+}
+
+function shelfSelectNone() {
+  shelfPicked.clear()
+  paintShelfControls()
+}
+
+/** 重画左栏三个批量按钮 + 卡片上的选中描边。按钮不存在就什么都不做。 */
+function paintShelfControls() {
+  const grid = $('#shelf-grid')
+  if (!grid) return
+  for (const card of grid.querySelectorAll('.book-card')) {
+    card.classList.toggle('picked', shelfPicked.has(String(card.dataset.id)))
+  }
+  const total = grid.querySelectorAll('.book-card').length
+  const n = shelfPicked.size
+
+  const all = $('#btn-shelf-all')
+  const none = $('#btn-shelf-none')
+  const del = $('#btn-shelf-del')
+  const label = $('#btn-shelf-del-label')
+  const pick = $('#btn-shelf-pick')
+  if (pick) {
+    if (!pick.dataset.bound) {
+      pick.dataset.bound = '1'
+      pick.onclick = () => setShelfPicking(!shelfPicking)
+    }
+    const pl = $('#btn-shelf-pick-label')
+    if (pl) pl.textContent = shelfPicking ? '退出' : '单选'
+    pick.classList.toggle('on', shelfPicking)
+  }
+  if (all) {
+    all.disabled = total === 0 || n >= total
+    if (!all.dataset.bound) {
+      all.dataset.bound = '1'
+      all.onclick = () => shelfSelectAll()
+    }
+  }
+  if (none) {
+    none.disabled = n === 0
+    if (!none.dataset.bound) {
+      none.dataset.bound = '1'
+      none.onclick = () => shelfSelectNone()
+    }
+  }
+  if (del) {
+    del.disabled = n === 0
+    if (!del.dataset.bound) {
+      del.dataset.bound = '1'
+      del.onclick = () => deleteShelfPicked()
+    }
+  }
+  if (label) label.textContent = n ? `删除选中（${n}）` : '删除选中'
+}
+
+/** 批量删书。一本一本删，删不掉的单独报，不因为一本失败就全停。 */
+async function deleteShelfPicked() {
+  const ids = [...shelfPicked]
+  if (!ids.length) return
+  const books = state.allBooks || []
+  const nameOf = (id) => books.find((b) => String(b.id) === String(id))?.title || '（没有书名）'
+  const ok = await askConfirm({
+    title: ids.length === 1 ? `删掉《${nameOf(ids[0])}》？` : `删掉这 ${ids.length} 本书？`,
+    body: `${ids.slice(0, 6).map((id) => `《${nameOf(id)}》`).join('、')}${ids.length > 6 ? ` 等 ${ids.length} 本` : ''}\n`
+      + '章节、正文文件、大纲设定、角色会一起挪进回收站，左栏的回收站里能还原。',
+    okText: ids.length === 1 ? '挪进回收站' : `挪进回收站 ${ids.length} 本`,
+    danger: true,
+  })
+  if (!ok) return
+
+  const wasOpen = ids.some((id) => String(state.projectId) === String(id))
+  const fails = []
+  let done = 0
+  for (const id of ids) {
+    try {
+      const r = await api.deleteProject(id)
+      // 主进程回的是 { ok, error }；有的地方回 { data }，两种都认
+      if (r && r.ok === false) fails.push(`${nameOf(id)}：${r.error || '删不掉'}`)
+      else done += 1
+    } catch (e) {
+      fails.push(`${nameOf(id)}：${e.message || e}`)
+    }
+  }
+  shelfPicked.clear()
+  if (wasOpen) {
+    state.projectId = ''
+    state.project = null
+    state.chapters = []
+    state.chapterId = ''
+    $('#ch-list').innerHTML = ''
+    $('#ch-text').value = ''
+    $('#ch-name').value = ''
+    $('#nm-messages').innerHTML = ''
+    paintBookHead()
+  }
+  await loadBooks()
+  renderShelf()
+  if (fails.length) toast(`删了 ${done} 本，${fails.length} 本没删掉：${fails[0]}`, 'error')
+  else toast(done > 1 ? `删掉了 ${done} 本书` : `删掉了《${nameOf(ids[0])}》`)
+}
+
+/* ------------------------------------------------------------------ 回收站 */
+
+/**
+ * 回收站（2026-12-06，用户 m32307）—— 小说模式这一份。
+ *
+ * 行为与短剧模式一致：删书只是挪进 `.trash/`，这里才是「还原 / 彻底清除」。
+ * 布局照抄书架（同一个 #shelf-grid），左栏换一套动作。
+ */
+let shelfView = 'shelf'
+const trashPicked = new Set()
+let trashItems = []
+
+function fmtBytes(n) {
+  const v = Number(n) || 0
+  if (v < 1024) return `${v} B`
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(0)} KB`
+  if (v < 1024 * 1024 * 1024) return `${(v / 1024 / 1024).toFixed(1)} MB`
+  return `${(v / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+function applyShelfChrome() {
+  const trash = shelfView === 'trash'
+  const shelf = $('#shelf')
+  if (shelf) shelf.classList.toggle('in-trash', trash)
+  for (const sel of ['#btn-rail-new', '#btn-rail-import', '#btn-shelf-trash']) {
+    const n = $(sel)
+    if (n) n.hidden = trash
+  }
+  const bulk = document.querySelector('#shelf .rail-bulk')
+  if (bulk) bulk.hidden = trash
+  const tnav = $('#rail-trash-nav')
+  if (tnav) tnav.hidden = !trash
+  const head = $('#trash-head')
+  if (head) head.hidden = !trash
+}
+
+async function openShelfTrash() {
+  shelfView = 'trash'
+  trashPicked.clear()
+  applyShelfChrome()
+  await refreshTrash()
+}
+
+function closeShelfTrash() {
+  shelfView = 'shelf'
+  trashPicked.clear()
+  applyShelfChrome()
+  renderShelf()
+}
+
+async function refreshTrash() {
+  const grid = $('#shelf-grid')
+  let items = []
+  let size = 0
+  try {
+    // IPC 回的是 { ok, data }，unwrap 负责拆壳
+    const d = unwrap(await api.trashList()) || {}
+    items = d.items || []
+    size = d.size || 0
+  } catch (e) {
+    toast(`读不到回收站：${e.message || e}`, 'error')
+  }
+  trashItems = items
+  const alive = new Set(items.map((x) => x.entry))
+  for (const k of [...trashPicked]) if (!alive.has(k)) trashPicked.delete(k)
+  if (grid) {
+    holdScroll(grid)
+    grid.innerHTML = ''
+    if (!items.length) {
+      const empty = el('div', 'shelf-empty')
+      empty.appendChild(document.createTextNode('回收站是空的。'))
+      empty.appendChild(document.createElement('br'))
+      empty.appendChild(document.createTextNode('书架上删掉的书会先放到这里，随时能还原。'))
+      grid.appendChild(empty)
+    } else {
+      for (const it of items) {
+        const card = el('button', 'book-card trash-card')
+        card.type = 'button'
+        card.dataset.entry = it.entry
+        card.appendChild(el('div', 'book-card-title', it.title || '（没有书名）'))
+        card.appendChild(el('div', 'book-card-author', it.id))
+        const stats = el('div', 'book-card-stats')
+        stats.appendChild(el('span', null, it.chapterCount ? `${it.chapterCount} 章` : '还没分章'))
+        if (it.words > 0) {
+          stats.appendChild(el('span', null, it.words >= 10000 ? `${(it.words / 10000).toFixed(1)} 万字` : `${it.words} 字`))
+        }
+        card.appendChild(stats)
+        const foot = el('div', 'book-card-foot')
+        foot.appendChild(el('span', null, it.broken ? '文件不完整' : `删于 ${ago(it.trashedAt)}`))
+        card.appendChild(foot)
+        card.onclick = () => {
+          const k = String(it.entry)
+          if (trashPicked.has(k)) trashPicked.delete(k)
+          else trashPicked.add(k)
+          paintTrashControls()
+        }
+        grid.appendChild(card)
+      }
+    }
+  }
+  const head = $('#trash-head')
+  if (head) {
+    head.textContent = items.length
+      ? `回收站 · ${items.length} 本书 · ${fmtBytes(size)}　（勾上要处理的，再用左边按钮）`
+      : ''
+  }
+  paintTrashControls()
+}
+
+function paintTrashControls() {
+  const grid = $('#shelf-grid')
+  if (grid && shelfView === 'trash') {
+    for (const card of grid.querySelectorAll('.book-card')) {
+      card.classList.toggle('picked', trashPicked.has(String(card.dataset.entry)))
+    }
+  }
+  const total = trashItems.length
+  const n = trashPicked.size
+  const all = $('#btn-trash-all')
+  const none = $('#btn-trash-none')
+  const back = $('#btn-trash-back')
+  const restore = $('#btn-trash-restore')
+  const purge = $('#btn-trash-purge')
+  if (all) {
+    all.disabled = total === 0 || n >= total
+    if (!all.dataset.bound) {
+      all.dataset.bound = '1'
+      all.onclick = () => {
+        for (const it of trashItems) trashPicked.add(String(it.entry))
+        paintTrashControls()
+      }
+    }
+  }
+  if (none) {
+    none.disabled = n === 0
+    if (!none.dataset.bound) {
+      none.dataset.bound = '1'
+      none.onclick = () => {
+        trashPicked.clear()
+        paintTrashControls()
+      }
+    }
+  }
+  if (back && !back.dataset.bound) {
+    back.dataset.bound = '1'
+    back.onclick = () => closeShelfTrash()
+  }
+  if (restore) {
+    restore.disabled = n === 0
+    if (!restore.dataset.bound) {
+      restore.dataset.bound = '1'
+      restore.onclick = () => restoreTrashPicked()
+    }
+    const l = $('#btn-trash-restore-label')
+    if (l) l.textContent = n ? `还原（${n}）` : '还原'
+  }
+  if (purge) {
+    purge.disabled = n === 0
+    if (!purge.dataset.bound) {
+      purge.dataset.bound = '1'
+      purge.onclick = () => purgeTrashPicked()
+    }
+    const l = $('#btn-trash-purge-label')
+    if (l) l.textContent = n ? `彻底清除（${n}）` : '彻底清除'
+  }
+}
+
+async function restoreTrashPicked() {
+  const entries = [...trashPicked]
+  if (!entries.length) return
+  const nameOf = (e) => trashItems.find((x) => String(x.entry) === String(e))?.title || '（没有书名）'
+  const ok = await askConfirm({
+    title: entries.length === 1 ? `还原《${nameOf(entries[0])}》？` : `还原这 ${entries.length} 本书？`,
+    body: `${entries.slice(0, 6).map((e) => `《${nameOf(e)}》`).join('、')}${entries.length > 6 ? ' 等' : ''}\n回到书架，正文、大纲、角色都还在。`,
+    okText: '还原',
+  })
+  if (!ok) return
+  let done = 0
+  const fails = []
+  for (const e of entries) {
+    try {
+      unwrap(await api.trashRestore(e))
+      done += 1
+    } catch (err) {
+      fails.push(`${nameOf(e)}：${err.message || err}`)
+    }
+  }
+  trashPicked.clear()
+  await loadBooks()
+  await refreshTrash()
+  if (done) toast(done > 1 ? `还原了 ${done} 本` : `还原了《${nameOf(entries[0])}》`)
+  if (fails.length) toast(`${fails.length} 本没还原：${fails[0]}`, 'error')
+}
+
+async function purgeTrashPicked() {
+  const entries = [...trashPicked]
+  if (!entries.length) return
+  const nameOf = (e) => trashItems.find((x) => String(x.entry) === String(e))?.title || '（没有书名）'
+  const ok = await askConfirm({
+    title: entries.length === 1 ? `彻底清除《${nameOf(entries[0])}》？` : `彻底清除这 ${entries.length} 本书？`,
+    body: `${entries.slice(0, 6).map((e) => `《${nameOf(e)}》`).join('、')}${entries.length > 6 ? ' 等' : ''}\n`
+      + '这一步之后正文、大纲、角色就真的没了，回收站里也找不回来。',
+    okText: entries.length === 1 ? '彻底清除' : `彻底清除 ${entries.length} 本`,
+    danger: true,
+  })
+  if (!ok) return
+  let done = 0
+  const fails = []
+  for (const e of entries) {
+    try {
+      await api.trashPurge(e)
+      done += 1
+    } catch (err) {
+      fails.push(`${nameOf(e)}：${err.message || err}`)
+    }
+  }
+  trashPicked.clear()
+  await refreshTrash()
+  if (done) toast(done > 1 ? `清除了 ${done} 本` : '已彻底清除')
+  if (fails.length) toast(`${fails.length} 本没清掉：${fails[0]}`, 'error')
 }
 
 /** 相对时间。书架上看的是「哪本最近动过」，精确到分钟没意义。 */
@@ -569,8 +939,8 @@ function openShelf() {
 async function deleteBookFromShelf(b) {
   const ok = await askConfirm({
     title: `删掉《${b.title}》？`,
-    body: '这本书的章节、正文文件、大纲设定、角色，全部一起删。删了找不回来。',
-    okText: '删掉',
+    body: '这本书的章节、正文文件、大纲设定、角色会一起挪进回收站（左栏回收站里能还原）。',
+    okText: '挪进回收站',
     danger: true,
   })
   if (!ok) return
@@ -4019,6 +4389,9 @@ function bind() {
 // 右侧只留书卡。id 从 btn-shelf-new / btn-shelf-home 改名，别处没有引用。
   $('#btn-rail-new').onclick = newBook
   $('#btn-rail-import').onclick = openImportHint
+  const trashBtn = $('#btn-shelf-trash')
+  if (trashBtn) trashBtn.onclick = () => openShelfTrash()
+  applyShelfChrome()
   $('#btn-rail-home').onclick = async () => {
     await flushAll()
     location.replace('home.html')

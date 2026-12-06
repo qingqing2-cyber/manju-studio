@@ -506,6 +506,134 @@ route('POST', '/auth/pen', async ({ body, req }) => {
   return { ok: true, user: publicUser({ ...u, pen }) }
 })
 
+// ------------------------------------------------------------------ 下载官网（静态站）
+
+/**
+ * 静态站根目录。由环境变量 SITE_ROOT 指定，面板部署时是 /home/container/site；
+ * 本机不设就没有站，账号 API 照常跑。
+ */
+const SITE_ROOT = process.env.SITE_ROOT
+  ? path.resolve(process.env.SITE_ROOT)
+  : (fs.existsSync(path.join(HERE, 'site')) ? path.join(HERE, 'site') : null)
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.exe': 'application/octet-stream',
+  '.zip': 'application/zip',
+}
+
+// 下载埋点落这里（同目录 data/stats.json，跟 auth.db 一个家）
+const STATS_FILE = path.join(DATA_DIR, 'stats.json')
+
+function bumpDownload(file) {
+  try {
+    const now = Date.now()
+    const today = new Date(now).toISOString().slice(0, 10)
+    let s = { total: 0, byFile: {}, byDay: {} }
+    try { s = { ...s, ...JSON.parse(fs.readFileSync(STATS_FILE, 'utf8')) } } catch { /* 还没有 */ }
+    s.total = Number(s.total) + 1
+    s.byFile = s.byFile || {}
+    s.byFile[file] = Number(s.byFile[file] || 0) + 1
+    s.byDay = s.byDay || {}
+    s.byDay[today] = Number(s.byDay[today] || 0) + 1
+    if (Object.keys(s.byDay).length > 90) {
+      s.byDay = Object.fromEntries(Object.entries(s.byDay).sort().slice(-90))
+    }
+    fs.mkdirSync(path.dirname(STATS_FILE), { recursive: true })
+    const tmp = STATS_FILE + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2), 'utf8')
+    fs.renameSync(tmp, STATS_FILE)
+  } catch (e) {
+    console.warn('[下载埋点] 写入失败（不影响下载本身）：', String(e?.message || e))
+  }
+}
+
+/** sendBeacon 发的 body 是纯文本，这里顺手解析 */
+async function readBeaconBody(req) {
+  const chunks = []
+  for await (const c of req) chunks.push(c)
+  const raw = Buffer.concat(chunks).toString('utf8')
+  if (!raw) return {}
+  try { return JSON.parse(raw) } catch { return { event: raw } }
+}
+
+/**
+ * 静态文件 + 404 页 + 下载埋点。
+ * 埋点路径 POST /api/track-download（页面里 navigator.sendBeacon 默认就是 POST）。
+ */
+async function serveStatic(req, res, url) {
+  const p = url.pathname
+
+  // ---- 下载埋点 ----
+  if (p === '/api/track-download') {
+    if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'POST only' })
+    const b = await readBeaconBody(req)
+    const file = String(b.file || b.event || '').replace(/^.*[\\/]/, '').slice(0, 120)
+    if (file) bumpDownload(file)
+    res.writeHead(204)
+    res.end()
+    return
+  }
+
+  // ---- 文件路径（防目录穿越） ----
+  let rel = p === '/' ? '/index.html' : p
+  let file = path.join(SITE_ROOT, path.normalize(rel).replace(/^([/\\])+/, ''))
+  if (!file.startsWith(SITE_ROOT)) return send404(res)
+
+  const isDownload = rel.startsWith('/downloads/')
+  let stat = null
+  try { stat = fs.statSync(file) } catch { /* 不存在 */ }
+  if (stat && stat.isDirectory()) {
+    file = path.join(file, 'index.html')
+    try { stat = fs.statSync(file) } catch { stat = null }
+  }
+  if (!stat) {
+    const gz = null // 不启用预压缩：egg 反代行为不可控，省得返回错类型
+    return send404(res)
+  }
+
+  const ext = path.extname(file).toLowerCase()
+  const type = MIME[ext] || 'application/octet-stream'
+  res.setHeader('content-type', type)
+  res.setHeader('accept-ranges', 'none')
+  res.setHeader('x-content-type-options', 'nosniff')
+  // 安装包不缓存，保证统计与版本切换即时生效
+  res.setHeader('cache-control', isDownload ? 'no-store' : 'public, max-age=3600')
+
+  if (isDownload) bumpDownload(path.basename(file))
+
+  // 只支持 GET/HEAD
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405)
+    res.end('Method Not Allowed')
+    return
+  }
+
+  res.writeHead(200, { 'content-length': stat.size })
+  if (req.method === 'HEAD') { res.end(); return }
+  fs.createReadStream(file).pipe(res)
+}
+
+function send404(res) {
+  const f = path.join(SITE_ROOT, '404.html')
+  let html = '<h1>404 Not Found</h1>'
+  try { html = fs.readFileSync(f, 'utf8') } catch { /* 没有自定义 404 页 */ }
+  res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' })
+  res.end(html)
+}
+
 // ------------------------------------------------------------------ 起服务
 
 const server = http.createServer(async (req, res) => {
@@ -528,16 +656,21 @@ const server = http.createServer(async (req, res) => {
 
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
   const hitRoute = routes.find((r) => r.method === req.method && r.p === url.pathname)
-  if (!hitRoute) return json(res, 404, { ok: false, error: '没有这个接口' })
-
-  try {
-    const body = req.method === 'POST' ? await readBody(req) : {}
-    const out = await hitRoute.fn({ body, req, url })
-    json(res, 200, out)
-  } catch (e) {
-    const status = Number(e?.status) || 400
-    json(res, status, { ok: false, error: String(e?.message || e) })
+  if (hitRoute) {
+    try {
+      const body = req.method === 'POST' ? await readBody(req) : {}
+      const out = await hitRoute.fn({ body, req, url })
+      json(res, 200, out)
+    } catch (e) {
+      const status = Number(e?.status) || 400
+      json(res, status, { ok: false, error: String(e?.message || e) })
+    }
+    return
   }
+
+  // 从这里往下是「下载官网」：静态文件、404 页、下载埋点。没配 SITE_ROOT 就没有站。
+  if (SITE_ROOT) return serveStatic(req, res, url)
+  return json(res, 404, { ok: false, error: '没有这个接口' })
 })
 
 const LISTEN_HOST = CFG.host || '127.0.0.1'
@@ -548,6 +681,11 @@ server.listen(LISTEN_PORT, LISTEN_HOST, () => {
   console.log(`许愿台账号服务已启动  http://${shown}`)
   console.log(`  数据：${path.join(DATA_DIR, 'auth.db')}`)
   console.log(`  发信：${via}`)
+  if (SITE_ROOT) {
+    console.log(`  官网：${SITE_ROOT}（/ 和 /downloads/* 都是静态站）`)
+  } else {
+    console.log('  官网：未配置 SITE_ROOT，只提供账号接口')
+  }
   if (via === '控制台（没配 SMTP）') {
     console.log('  提示：验证码会打印在这里。要真发邮件，配 SMTP_HOST/SMTP_USER/SMTP_PASS 环境变量，或改 server/config.json。')
   }

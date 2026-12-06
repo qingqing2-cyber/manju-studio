@@ -1,4 +1,4 @@
-/* 许愿台 —— 界面样式（卡牌流 · 暖心浅色） */
+﻿/* 许愿台 —— 界面样式（卡牌流 · 暖心浅色） */
 
 :root {
   /* 底色：奶油米 / 浅咖 / 暖白 */
@@ -6865,9 +6865,15 @@ select.mp-native {
   border: 1px solid transparent; border-radius: 8px;
   background: none; text-align: left; font: inherit; font-size: 13.5px;
   color: var(--fg); cursor: pointer;
-  transition: background .12s, border-color .12s;
+  transition: background .12s, border-color .12s, transform .12s, color .12s;
 }
-.shelf .rail-item:hover { background: var(--bg-3); border-color: var(--line); }
+.shelf .rail-item:hover { background: var(--bg-2); border-color: var(--accent-line); transform: translateX(2px); }
+/* 按下去要有反应（用户 m32544）：hover 只换底色太轻，点下去得看得见 */
+.shelf .rail-item:active { background: var(--bg-3); transform: translateX(0) scale(.985); }
+.shelf .rail-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* 「单选」开着的时候按钮本身是选中态，一眼看出现在是选择模式 */
+.shelf .rail-item.on { background: var(--bg-3); border-color: var(--accent); color: var(--accent); }
+.shelf .rail-item.on .rail-ico { color: var(--accent); }
 .rail-ico { width: 14px; flex: none; text-align: center; color: var(--fg-3); font-size: 13px; }
 .rail-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
 .shelf-main { overflow-y: auto; padding: 26px 28px 40px; }
@@ -6899,6 +6905,33 @@ select.mp-native {
 .book-card:hover .book-card-del { opacity: 1; }
 .book-card-del:hover { color: var(--err); border-color: var(--err); }
 .shelf-empty { grid-column: 1 / -1; padding: 56px 0 0; font-size: 13.5px; color: var(--fg-3); line-height: 1.9; }
+
+/* ── 书架批量操作（2026-12-06 用户 m32057 要批量删，m32164 定位置）──────────
+   三个动作在左栏：全选 / 取消全选 / 删除选中；卡片上不挂勾标，
+   选中只体现在卡片描边（描边本身不是控件，不会挡字）。 */
+.rail-bulk { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+/* 回收站那一组（2026-12-06 m32307）：和批量组同样一条分隔线，但它是整组替换，不是叠加。 */
+.rail-trash { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+/* 回收站页顶部那一行说明（几个项目、占多大），不占卡片区。 */
+.shelf-head {
+  padding: 2px 2px 12px;
+  font-size: 12px;
+  color: var(--dim);
+  letter-spacing: .01em;
+}
+/* 回收站卡片与书架同款，只把「删于 …」那一行调淡，避免和书名抢眼。 */
+.trash-card .book-card-foot { color: var(--dim); }
+.rail-item.danger { color: var(--err); }
+.rail-item.danger .rail-ico { color: var(--err); }
+.rail-item.danger:hover:not(:disabled) { background: var(--bg-3); border-color: var(--err); }
+.rail-item:disabled { opacity: .42; cursor: default; }
+/* 置灰的按钮不该有 hover/active 的位移，否则看着还像能点 */
+.shelf .rail-item:disabled:hover,
+.shelf .rail-item:disabled:active { background: none; border-color: transparent; transform: none; }
+.book-card.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+/* 选择模式（2026-12-06 m32501）：卡片从「打开」变成「勾选」，鼠标给个提示 */
+.shelf.picking .book-card { cursor: pointer; }
+.shelf.picking .book-card:hover { border-color: var(--accent); }
 .shelf-rec-list { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: auto; }
 .shelf-rec-item {
   display: flex; align-items: center; gap: 10px;

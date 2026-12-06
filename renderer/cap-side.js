@@ -242,20 +242,39 @@ export function mountCapSide(ctx) {
       return
     }
 
+    const cur = pid()
     const [g, rl, sub, td, rec, badge] = await Promise.all([
       call('goal', 'current').catch(() => null),
       call('ralph', 'status').catch(() => null),
       call('subagent', 'list').catch(() => null),
-      pid() ? call('tool-todo', 'read', pid()).catch(() => null) : null,
+      cur ? call('tool-todo', 'read', cur).catch(() => null) : null,
       pobj() ? call('recommendations', 'analyse', pobj()).catch(() => null) : null,
-      call('token-meter', 'badge').catch(() => null),
+      // 用量只算这一本：不传 id 就是全库总量，新项目会显示别的书花掉的数
+      call('token-meter', 'badge', cur).catch(() => null),
     ])
 
     const nodes = []
-    if (g && g.objective) nodes.push(goalCard(g))
+    /**
+     * 只画「本项目自己的」东西（2026-12-06 用户 m32585：新开的项目里凭空出现
+     * 「把前 20 章拆完」和一个早就跑完的子任务，明明什么都没做）。
+     *
+     * 目标 / 子任务本来是全局状态，界面却挂在每个项目的侧栏上 —— 所以这里按
+     * projectId 过滤：本项目的照旧显示；没记 projectId 的老数据算「不归属」，
+     * 开项目时不画，只留还在跑的（那是当前真的在干的活）。
+     */
+    const goalMine = g && g.objective && (cur ? String(g.projectId || '') === cur : !g.projectId)
+    if (goalMine) nodes.push(goalCard(g))
     const rc = ralphCard(rl)
-    if (rc) nodes.push(rc)
-    const sc = subCard(sub)
+    // 换人重跑同样是全局状态：开项目时只认本项目的那一次
+    if (rc && (!cur || String(rl?.projectId || '') === cur)) nodes.push(rc)
+    const mineSub = Array.isArray(sub)
+      ? sub.filter((t) => {
+          if (!cur) return true
+          if (t.projectId) return String(t.projectId) === cur
+          return t.state === 'running' || t.state === 'queued'
+        })
+      : sub
+    const sc = subCard(mineSub)
     if (sc) nodes.push(sc)
     const tc = todoCard(td)
     if (tc) nodes.push(tc)

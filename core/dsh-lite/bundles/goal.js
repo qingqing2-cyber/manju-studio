@@ -26,6 +26,15 @@ function cfg() {
   const c = readState(dataRoot()).bundles?.goal?.config ?? {}
   return {
     objective: String(c.objective ?? ''),
+    /**
+     * 这个目标是在哪个项目里设的（2026-12-06 用户 m32585）。
+     *
+     * 目标本身是「跟人走」的（跨项目的长期事），但界面把它画在每个项目的
+     * Agent 侧栏上，于是新项目一打开就看见上个项目留下的「把前 20 章拆完」，
+     * 看着像它自己冒出来的。带上 projectId，侧栏才能只给本项目的项目看。
+     * 老记录没有这个字段 → 视为「不归任何项目」，只在书架（没开项目）时显示。
+     */
+    projectId: String(c.projectId ?? ''),
     state: ['active', 'paused', 'done', 'blocked'].includes(c.state) ? c.state : 'idle',
     rounds: Number(c.rounds ?? 0) || 0,
     maxRounds: Math.max(1, Math.min(200, Number(c.maxRounds ?? MAX_ROUNDS) || MAX_ROUNDS)),
@@ -91,6 +100,8 @@ registerBundle({
         if (!objective) return bad('objective 必填：什么算做完？')
         const g = save({
           objective,
+          // 记下是在哪本里设的，侧栏才不会把它画到别的书上
+          projectId: String(_ctx?.projectId || ''),
           state: 'active',
           rounds: 0,
           startedAt: new Date().toISOString(),
