@@ -1,0 +1,300 @@
+/**
+ * Agent 续跑 / 一句话进度 —— 把「24 步到顶」改成「接着往下做，别重头再来」。
+ *
+ * 用户 m04167 贴图原文：「上一轮 24 步到顶了。接着往下做，别重头再来；
+ * 能一句话说清进度继续说。」m04169 追问「我软件里这个 Agent 为什么一次只能做 24 步，
+ * 可以解决吗」。旧代码 core/agent/index.js 把 MAX_STEPS 写死成常量，到顶就丢一句
+ * 「先歇一下等人来说接着来」—— 人说了，它又从原项目上下文重新推一遍，像重头再来。
+ *
+ * 这里全是纯函数，不读项目、不写盘、不调模型，专门给 index.js 组装：
+ *   - normalizeLimits()     步数/自动续跑参数，设置页优先、环境变量兜底、默认 200 步 + 续跑开。
+ *   - parseAgentAction()    兼容模型随手回的 progress / set_progress，不再把它当未知工具。
+ *   - summarizeProgress()   到顶时基于**同一份 history** 写一句人话进度。
+ *   - shouldAutoContinue()  只在「步数到顶」时接上；need-confirm / stuck / done 都不续。
+ *   - continuationPrompt()  下一轮提示词明确带进度，禁止重头再来。
+ *   - progressTextForStatus() 状态栏只占一行。
+ *
+ * 零模型、零网络、零余额。写进 project.agent.progress 的动作由 index.js 做，
+ * 本模块只产数据。
+ */
+
+const s = (v) => (v == null ? '' : String(v))
+const clip = (v, n = 80) => {
+  const t = s(v).replace(/\s+/g, ' ').trim()
+  return t.length > n ? `${t.slice(0, n)}…` : t
+}
+const int = (v, fallback) => {
+  const n = Number(v)
+  return Number.isFinite(n) ? Math.trunc(n) : fallback
+}
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v))
+const bool = (v, fallback) => {
+  if (v == null || v === '') return fallback
+  if (typeof v === 'string') {
+    const t = v.trim().toLowerCase()
+    if (['0', 'false', 'off', 'no', 'n', '关', '否'].includes(t)) return false
+    if (['1', 'true', 'on', 'yes', 'y', '开', '是'].includes(t)) return true
+    return fallback
+  }
+  return Boolean(v)
+}
+
+/**
+ * 步数上限的语义：**0 = 不限**（用户 m16609 明确要求「把 200 步上限关了，改成无限的」）。
+ *
+ * 为什么用 0 而不是 Infinity：这个值会落进 userdata/config.json，JSON 存不下 Infinity
+ * （会变成 null）。所以配置里一律存数字，0 当哨兵，运行时再换成 Infinity —— 见
+ * core/agent/index.js 的 runOneLoop。
+ *
+ * 真正的刹车不是步数，是 runOneLoop 里那两个计数器（noOk 连续失败、sameKey 原地打转）
+ * 和每步的模型预算。步数上限本来就只是保险丝，现在把保险丝摘了。
+ */
+export const DEFAULT_LIMITS = Object.freeze({
+  maxSteps: 0,
+  autoContinue: true,
+  autoContinueRounds: 2,
+})
+
+/**
+ * 配置优先于环境变量；环境变量只当应急覆盖。
+ * cfg 形如 loadConfig() 的返回：{ agent: { maxSteps, autoContinue, autoContinueRounds } }。
+ */
+export function normalizeLimits(cfg, env = process.env) {
+  const a = cfg && typeof cfg === 'object' && cfg.agent && typeof cfg.agent === 'object' ? cfg.agent : {}
+  const e = env && typeof env === 'object' ? env : {}
+  const pick = (key, envKey, fallback) => {
+    if (a[key] !== undefined && a[key] !== null && a[key] !== '') return a[key]
+    if (e[envKey] !== undefined && e[envKey] !== null && e[envKey] !== '') return e[envKey]
+    return fallback
+  }
+  // maxSteps：0 或负数 = 不限（原样保留，不夹到下限 8）；正数才夹 8..2000。
+  // 旧行为把 0 也夹成 8，等于「想关掉上限反而变成最少步数」，这里必须分开处理。
+  const rawSteps = int(pick('maxSteps', 'MANJU_AGENT_MAX_STEPS', DEFAULT_LIMITS.maxSteps), DEFAULT_LIMITS.maxSteps)
+  return {
+    maxSteps: rawSteps <= 0 ? 0 : clamp(rawSteps, 8, 2000),
+    autoContinue: bool(pick('autoContinue', 'MANJU_AGENT_AUTO_CONTINUE', DEFAULT_LIMITS.autoContinue), DEFAULT_LIMITS.autoContinue),
+    autoContinueRounds: clamp(int(pick('autoContinueRounds', 'MANJU_AGENT_AUTO_CONTINUE_ROUNDS', DEFAULT_LIMITS.autoContinueRounds), DEFAULT_LIMITS.autoContinueRounds), 0, 10),
+  }
+}
+
+/** 容忍 ```json 围栏、前后废话；抠不出来返回 null。 */
+function looseJson(text) {
+  let raw = s(text).trim()
+  if (!raw) return null
+  const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  if (fence) raw = fence[1].trim()
+  try { return JSON.parse(raw) } catch { /* 接着剥壳 */ }
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(raw.slice(start, end + 1)) } catch { /* 不是 JSON */ }
+  }
+  return null
+}
+
+/**
+ * 截断但**不压空白**。
+ *
+ * clip() 会把连续空白压成一个空格，那是给「一行摘要」用的。选项文字不一样：
+ * 它是要当成用户下一句话发出去的，压掉换行就等于替人改了话。
+ */
+const cut = (v, n) => {
+  const t = s(v)
+  return t.length > n ? `${t.slice(0, n)}…` : t
+}
+
+/** 选项上限。超过六个人根本不会读完，反而更难选。 */
+const MAX_OPTIONS = 6
+
+/**
+ * 把模型给的 options 规整成界面能直接画的样子。
+ *
+ * 为什么要在协议里加这个字段：模型本来就爱在回复里写「A. 这样做 / B. 那样做，
+ * 你说 A 还是 B」。用户只能自己敲「A」回过去 —— 看着像能选，其实不能。
+ * 真做成按钮，得让它**说出选项和对应的话**，而不是让前端去正则猜哪几行是选项
+ * （猜错一次就把正文当成了按钮）。
+ *
+ * 三种写法都收：
+ *   "改A"                                  → 纯字符串，label 和 text 都是它
+ *   {label:"A. 挪到前面", text:"按 A 改"}   → 标准形状
+ *   {name:"A", detail:"只调语序"}           → 名字/说明的别名
+ */
+function normalizeOptions(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const it of raw.slice(0, MAX_OPTIONS)) {
+    if (it == null) continue
+    if (typeof it === 'string') {
+      const t = cut(it, 80).trim()
+      if (t) out.push({ label: t, text: t, detail: '' })
+      continue
+    }
+    if (typeof it !== 'object' || Array.isArray(it)) continue
+    const label = cut(it.label ?? it.name ?? it.title ?? it.text, 80).trim()
+    // text 是点下去要发出去的那句话。没给就用 label —— 大多数时候它们本来就一样。
+    const text = cut(it.text ?? it.value ?? it.say ?? it.label ?? it.name ?? it.title, 600).trim()
+    if (!label || !text) continue
+    out.push({ label, text, detail: cut(it.detail ?? it.note ?? it.why ?? '', 240).trim() })
+  }
+  return out
+}
+
+/**
+ * 解析模型动作。比旧 parseAction 多三件事：
+ *   ① 保留 progress 字段（字符串或对象都行）
+ *   ② set_progress / progress 这类内部动作转成「只记进度」，不喂给 toolByName
+ *   ③ 保留 options —— 要人做选择时，把选项一起给出来，界面上就能真点
+ */
+export function parseAgentAction(text) {
+  const obj = looseJson(text)
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+  let tool = obj.tool ? s(obj.tool).trim() : ''
+  const reply = typeof obj.reply === 'string' ? obj.reply : ''
+  const thought = typeof obj.thought === 'string' ? obj.thought : ''
+  const done = Boolean(obj.done)
+  let progress = obj.progress != null ? obj.progress : null
+  const options = normalizeOptions(obj.options)
+
+  if (['set_progress', 'progress', 'record_progress'].includes(tool)) {
+    if (obj.args && typeof obj.args === 'object' && !Array.isArray(obj.args)) progress = { ...obj.args }
+    tool = ''
+  }
+  // 只有选项、没有话，也算一次有效回复：界面会照着画按钮。
+  if (!tool && !reply && progress == null && !options.length) return null
+  return {
+    tool,
+    args: obj.args && typeof obj.args === 'object' && !Array.isArray(obj.args) ? obj.args : {},
+    reply,
+    thought,
+    done,
+    progress,
+    options,
+  }
+}
+
+function firstUserTask(st) {
+  const h = Array.isArray(st?.history) ? st.history : []
+  const u = h.find((x) => x && x.role === 'user' && s(x.text).trim())
+  return clip(u ? u.text : '继续这一章', 80)
+}
+
+function lastSuccessNote(st) {
+  const h = Array.isArray(st?.history) ? st.history : []
+  for (let i = h.length - 1; i >= 0; i--) {
+    const x = h[i]
+    if (x && x.role === 'tool' && x.ok !== false && s(x.text).trim()) return clip(x.text, 90)
+  }
+  return '还没记下具体做到哪一镜'
+}
+
+function successCount(st) {
+  const h = Array.isArray(st?.history) ? st.history : []
+  return h.filter((x) => x && x.role === 'tool' && x.ok !== false).length
+}
+
+/** 模型/界面主动给的一条进度 → 标准进度对象。 */
+export function progressOfAction(act, st, info = {}) {
+  const raw = act?.progress
+  const fromRaw = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? { note: s(raw.note || raw.text || ''), count: Number(raw.count) || 0 }
+    : { note: s(raw || ''), count: 0 }
+  const fallback = summarizeProgress(st, info)
+  const task = firstUserTask(st)
+  const note = clip(fromRaw.note || fallback.note, 70)
+  const count = fromRaw.count || fallback.count
+  const round = Number(info.round) || 1
+  const roundsUsed = Number(info.roundsUsed) || 0
+  const text = `【进度】${clip(task, 48)}：${note}。接着往下做，别重头再来。`
+  return {
+    task,
+    note,
+    count,
+    round,
+    roundsUsed,
+    reason: s(info.reason || 'limit'),
+    limits: info.limits || DEFAULT_LIMITS,
+    text: clip(text, 140),
+    updatedAt: Date.now(),
+  }
+}
+
+/** 到顶时从同一份 history 自动写一句话，不靠模型再总结一次。 */
+export function summarizeProgress(st, info = {}) {
+  const task = firstUserTask(st)
+  const note = lastSuccessNote(st)
+  const count = successCount(st)
+  const round = Number(info.round) || 1
+  const roundsUsed = Number(info.roundsUsed) || 0
+  const text = `【进度】第 ${round} 轮｜${clip(task, 48)}：${note}（成功 ${count} 步）。接着往下做，别重头再来。`
+  return {
+    task,
+    note,
+    count,
+    round,
+    roundsUsed,
+    reason: s(info.reason || 'limit'),
+    limits: info.limits || DEFAULT_LIMITS,
+    text: clip(text, 180),
+    updatedAt: Date.now(),
+  }
+}
+
+/** 只在「步数到顶」且设置页开着续跑、轮数没用完时接上。 */
+export function shouldAutoContinue(limits, info = {}) {
+  const l = limits && typeof limits === 'object' ? limits : DEFAULT_LIMITS
+  if (s(info.reason || 'limit') !== 'limit') return false
+  if (!l.autoContinue) return false
+  const used = Math.max(0, Number(info.roundsUsed) || 0)
+  const cap = Math.max(0, Number(l.autoContinueRounds) || 0)
+  return used < cap
+}
+
+/**
+ * 这一轮要不要接着跑，以及凭什么接着跑。
+ *
+ * 两个来源必须分开，混在一起会互相顶掉：
+ *   limit —— 「步数到顶」。判据是设置页的 autoContinue / autoContinueRounds。
+ *   goal  —— 「这件大事还没做完」。判据是目标自己的 rounds/maxRounds。
+ *
+ * 为什么 goal 只认 done 和 limit：
+ *   need-confirm 是在等人点头，续跑等于替他点头；stuck 是卡住了，再跑一遍还是卡。
+ *   只有「模型自己说做完了」和「步数用光」这两种情况，才该问一句「目标真做完了吗」。
+ *   少了这道判断，模型每说完一句都会被拽回去再跑一轮，用户看到的就是死循环。
+ *
+ * 返回 roundsUsed：limit 续跑要占自动续跑的额度（防止无限接），goal 续跑不占 ——
+ *   它有自己的轮数上限，两套预算混着扣会让「目标 40 轮」实际只跑到 2 轮就停。
+ */
+export function decideContinue(limits, info = {}) {
+  const used = Math.max(0, Number(info.roundsUsed) || 0)
+  const reason = s(info.reason)
+  const action = s(info.action)
+  if (reason === 'limit' && shouldAutoContinue(limits, { reason: 'limit', roundsUsed: used })) {
+    return { go: true, by: 'limit', roundsUsed: used + 1, why: '' }
+  }
+  const g = info.goal && typeof info.goal === 'object' ? info.goal : null
+  const canLook = action === 'done' || reason === 'limit'
+  if (g && g.go === true && canLook) {
+    return { go: true, by: 'goal', roundsUsed: used, why: s(g.why) }
+  }
+  if (g && g.go === true) {
+    return { go: false, by: '', roundsUsed: used, why: `这一步在等人（${action || reason || '未知'}），不续跑` }
+  }
+  if (g && g.why) return { go: false, by: '', roundsUsed: used, why: s(g.why) }
+  return { go: false, by: '', roundsUsed: used, why: '' }
+}
+
+/** 下一轮 askModel 注入的进度行。 */
+export function continuationPrompt(p) {
+  const prog = p && typeof p === 'object' ? p : {}
+  return `【进度】${clip(prog.task || '继续这一章', 48)}｜${clip(prog.note || '还没记下具体做到哪一镜', 90)}｜第 ${Number(prog.round) || 1} 轮 —— 这是你上次自己记的，接着往下做，别重头再来。`
+}
+
+/** 状态栏单行；不换行、不刷屏。 */
+export function progressTextForStatus(p) {
+  const prog = p && typeof p === 'object' ? p : {}
+  const steps = prog.limits?.maxSteps ?? DEFAULT_LIMITS.maxSteps
+  const stepWord = Number(steps) > 0 ? `${steps} 步` : '不限步数'
+  const rounds = prog.limits?.autoContinueRounds ?? DEFAULT_LIMITS.autoContinueRounds
+  const round = Number(prog.round) || 1
+  return clip(`${clip(prog.task || '继续这一章', 36)}：${clip(prog.note || '还没记下具体做到哪一镜', 70)}｜第 ${round}/${rounds} 轮｜单轮 ${stepWord}｜接着往下做`, 160).replace(/\n/g, ' ')
+}

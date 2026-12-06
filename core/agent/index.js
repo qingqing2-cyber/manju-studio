@@ -1,0 +1,1441 @@
+/**
+ * 漫剧 Agent —— 主循环。
+ *
+ * 一句话：让模型拿着工具表，一步一步把活儿干完，每干完一步停下来给人看。
+ *
+ * 一轮对话长这样：
+ *   人说话 → 模型挑一个工具 → （要问人吗？）→ 执行 → 把结果喂回去 → 它接着挑下一个
+ *                                                       ↑ 直到它说要回答人、或者干完了
+ *
+ * 三种工具分三档停法（这一档是用户定的：默认每一步都停）：
+ *   read  不问，直接跑（看一眼、查一下，没有副作用）
+ *   text  停下问（改的是卡里的字，虽然能回滚，但人要看一眼）
+ *   gen   停下问，并且要说清"这一步要跑模型、大概多久"（出图出视频花钱花时间）
+ * auto 模式下 text 也自动跑，只剩 gen 会停 —— 那就是"全自动"。
+ *
+ * 状态存在 project.agent 里，跟项目一起走：关软件、断电，下次打开接着来。
+ */
+import { readProject, writeProject, loadConfig, resolveLlm, dataRoot, APP_ROOT, listProjectRoots, projectPath } from '../store.js'
+import { chat, getCompressProxy, biliConversationId } from '../llm.js'
+import * as bili from '../bili.js'
+import { overlay } from '../prompt-loader.js'
+import { promptFileForRunner, activeFlavor } from '../agent-presets.js'
+import { normalizeMode } from '../modes.js'
+import * as cowrite from '../cowrite.js'
+import * as memory from '../memory.js'
+import * as routing from '../routing.js'
+import * as styleProfile from '../style-profile.js'
+import * as compact from '../compact.js'
+import * as toolOutput from '../tool-output.js'
+import { budgetChars, growthChars } from '../context-window.js'
+import { toolByName, toolCatalog, toolsForMode, suggestTools, TOOLS } from './tools.js'
+import { shouldAsk, normalizeLevel, describeLevel } from './policy.js'
+import { isWriteTool } from './policy.js'
+import { checkPaths, explain } from './sandbox.js'
+import { nativeTools, nativeToAction, nativeToolsEnabled } from './protocol.js'
+import os from 'node:os'
+// hooks.js 是「一堆具名函数」，没有聚合导出 —— 必须整模块导入再点。
+// 写成 `import { hooks as capHooks }` 会让整个 agent 模块在加载期就抛
+// SyntaxError（does not provide an export named 'hooks'），主进程起来就是一片空白。
+import * as capHooks from '../dsh-lite/hooks.js'
+import * as capIndex from '../dsh-lite/index.js'
+import { append as capLog } from '../dsh-lite/log.js'
+import { getBundle, isOn } from '../dsh-lite/registry.js'
+import {
+  DEFAULT_LIMITS,
+  normalizeLimits,
+  parseAgentAction,
+  progressOfAction,
+  summarizeProgress,
+  decideContinue,
+  continuationPrompt,
+  progressTextForStatus,
+} from './continuation.js'
+import { protocolBlock, hasProtocol } from './protocol.js'
+
+/**
+ * 一轮最多跑多少步、到顶后要不要自动接着做 —— 全部从设置页读，不再写死 24。
+ *
+ * 用户 m04167 原文：「上一轮 24 步到顶了。接着往下做，别重头再来；
+ * 能一句话说清进度继续说。」所以这里是：
+ *   ① 默认 200 步（设置页可改），应急环境变量 MANJU_AGENT_MAX_STEPS 兜底；
+ *   ② 到顶时把同一份 history 压成一句进度写进 project.agent.progress；
+ *   ③ 自动续跑保留 history，不重发开场白、不从头拆章，轮数有上限。
+ * 真正的刹车仍是「有没有在推进」：连续没成功 / 同一参数反复重试。
+ */
+function agentLimits() {
+  try {
+    return normalizeLimits(loadConfig(), process.env)
+  } catch {
+    return { ...DEFAULT_LIMITS }
+  }
+}
+
+/**
+ * 目标能力现在怎么说 —— 该不该再跑一轮。
+ *
+ * 为什么要过 isOn 而不是直接调 api：
+ *   目标是**默认关**的能力包。关着的时候它的状态文件里可能还留着上次的
+ *   objective（用户开过一次又关掉），直接读 api 会让「关掉目标」变成
+ *   「悄悄继续按老目标续跑」—— 用户关开关的意思是别再管它了。
+ *
+ * 整段包 try：目标读坏了只该让续跑退回按步数那套，不该把这一轮弄崩。
+ */
+function goalGate() {
+  try {
+    if (!isOn(dataRoot(), 'goal')) return null
+    const api = getBundle('goal')?.api
+    if (typeof api?.shouldContinue !== 'function') return null
+    return api.shouldContinue()
+  } catch {
+    return null
+  }
+}
+
+/** 续跑时插进提示词的那一句（没目标/已关就返回空串）。 */
+function goalPromptLine() {
+  try {
+    if (!isOn(dataRoot(), 'goal')) return ''
+    const api = getBundle('goal')?.api
+    return typeof api?.promptLine === 'function' ? String(api.promptLine() || '') : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 记一轮（目标开了才记）。 */
+function goalBump() {
+  try {
+    if (!isOn(dataRoot(), 'goal')) return null
+    const api = getBundle('goal')?.api
+    return typeof api?.bump === 'function' ? api.bump() : null
+  } catch {
+    return null
+  }
+}
+/** 连续这么多步都没成功过一次 → 判定卡住。 */
+const STUCK_NO_PROGRESS = 8
+/** 同一个「工具+参数」第几次出现就直接拦（循环守卫在下面还有一道）。 */
+const STUCK_REPEAT = 3
+/** 只留最近这么多条历史 —— project.json 已经很大了，别让对话把它撑爆。 */
+const HISTORY_KEEP = 60
+/**
+ * 「搜索类」工具：它们的参数每次都不一样（换个词再搜），argsKey 认不出是同一件事。
+ * 维护者最容易在这里打转 —— 每搜一次都能拿到结果，于是以为「再搜一次就找到了」。
+ * 单轮里这类工具调超过 SEARCH_BUDGET 次就刹车。
+ */
+const SEARCH_TOOLS = new Set(['web_search', 'find_skill', 'find_mcp_server', 'github_find', 'find_package', 'dsh_session_search'])
+const SEARCH_BUDGET = 5
+
+/**
+ * draftTarget：写正文时是「直接落库」还是「只出候选」。
+ * commit = 老行为，工具直接写进 project.json；candidate = 只把文字回给界面，等人点「采用」。
+ * 和 mode（step/auto/full，管的是「要不要停下来问人」）是两件事：
+ * 一个是「写不写」，一个是「问不问」，可以组合（比如候选 + 全自动 = 一路写草稿、一份都不落库）。
+ */
+const EMPTY = { history: [], pending: null, queue: [], mode: 'step', draftTarget: 'commit', turns: 0, providerId: '', progress: null }
+
+// ------------------------------------------------------------------ 状态
+
+export async function readAgentState(projectId) {
+  const p = await readProject(projectId)
+  return { ...EMPTY, ...(p.agent ?? {}) }
+}
+
+async function saveAgentState(projectId, state) {
+  const p = await readProject(projectId)
+  p.agent = {
+    ...state,
+    history: (state.history ?? []).slice(-HISTORY_KEEP),
+    updatedAt: Date.now(),
+  }
+  await writeProject(p)
+  return p.agent
+}
+
+/** 一键清空这个项目的 Agent 记录（对话 + 待确认动作），项目和产物一概不动。 */
+export async function agentReset(projectId) {
+  const p = await readProject(projectId)
+  p.agent = { ...EMPTY }
+  await writeProject(p)
+  return p.agent
+}
+
+/** 面板打开时先读一次：历史、有没有卡住的待确认动作、当前模式。 */
+export async function agentState(projectId) {
+  const st = await readAgentState(projectId)
+  const limits = agentLimits()
+  const prog = st.progress ? { ...st.progress, limits } : null
+  // 工具清单也按项目模式给：界面上的「能力」列表不该在小说项目里显示一堆出图工具。
+  let mode = 'drama'
+  let toolMode = 'drama'
+  try {
+    mode = runnerOfProject(await readProject(projectId))
+    toolMode = await toolModeFor(projectId, mode)
+  } catch {
+    /* 项目读不到就按短剧给 */
+  }
+  return {
+    mode: st.mode,
+    // draftTarget 是「写正文落不落库」：'commit' / 'candidate'。和 st.mode 正交。
+    draftTarget: st.draftTarget === 'candidate' ? 'candidate' : 'commit',
+    // agentMode 是「项目属于哪个模式」（'drama' / 'novel'），跟上面的 st.mode（step/auto/full 审批模式）不是一回事
+    agentMode: mode,
+    providerId: st.providerId || '',
+    turns: st.turns ?? 0,
+    pending: st.pending ?? null,
+    progress: prog,
+    progressText: prog ? progressTextForStatus(prog) : '',
+    limits,
+    history: (st.history ?? []).map((m) => ({
+      role: m.role, text: m.text ?? '', at: m.at, tool: m.tool ?? '',
+      kind: m.kind ?? '', ok: m.ok, media: m.media ?? null,
+      // 界面上「点开看这一步」要用的三样：它为什么这么做、做了什么、干的是不是同一件事
+      thought: m.thought ?? '', args: m.args ?? null, key: m.key ?? '',
+      // 它当时给过的选项。重开界面时照着画按钮，不用模型再说一遍。
+      options: Array.isArray(m.options) ? m.options : [],
+      // 候选正文：没落库的那份字，重开窗口还要能「采用」
+      candidate: m.candidate ?? null,
+    })),
+    tools: toolsForMode(toolMode).map((t) => ({ name: t.name, kind: t.kind, label: t.label })),
+    flavor: toolMode === 'maintain' ? 'maintain' : '',
+    mode: st.mode,
+    agentMode: mode,
+  }
+}
+
+/**
+ * 这个项目现在该用哪张工具表。
+ *
+ * 平时就等于 runner（'maker' / 'novel'）；当前选中的预设是「维护者」时变成
+ * 'maintain'。两处都要用它 —— 人设组装和工具执行 —— 否则会出现最坏的情况：
+ * 说明书里列着 web_search，真去调却被拦下说「没这个工具」。
+ */
+async function toolModeFor(projectId, runner) {
+  try {
+    const p = await readProject(projectId)
+    const f = activeFlavor(dataRoot(), runnerOfProject(p))
+    return f === 'maintain' ? 'maintain' : runner
+  } catch {
+    return runner
+  }
+}
+
+// ------------------------------------------------------------------ 主循环
+
+/**
+ * 人说了句话。跑到需要人拍板的地方就停下。
+ *
+ * 返回 { action, ... }：
+ *   'need-confirm'  有个动作等着你点头（pending 里是它）
+ *   'reply'         模型就是回了句话，没有要动手的
+ *   'done'          它说这一轮干完了
+ *   'error'         出错了（错误文本也回了它，让它自己想办法）
+ */
+export async function agentSend(projectId, userText, { providerId, onEvent, signal, depth = 0 } = {}) {
+  const st = await readAgentState(projectId)
+  const text = String(userText ?? '').trim()
+  if (text) st.history.push({ role: 'user', text, at: Date.now() })
+  if (providerId) st.providerId = providerId
+  st.pending = null
+  st.turns = (st.turns ?? 0) + 1
+  await saveAgentState(projectId, st)
+  // depth 只在「隔离子任务」这条路上非 0：子任务里再 spawn 子任务时，
+  // 层级要接着往下数，否则 maxDepth 永远拦不住递归。
+  return runLoop(projectId, { providerId, onEvent, signal, depth })
+}
+
+/**
+ * 人点了「继续 / 确认」。把 pending 那个动作执行掉，然后接着往下跑。
+ */
+export async function agentApprove(projectId, { providerId, onEvent, signal } = {}) {
+  const st = await readAgentState(projectId)
+  const pend = st.pending
+  if (!pend) return runLoop(projectId, { providerId, onEvent, signal })
+  st.pending = null
+  await saveAgentState(projectId, st)
+  const res = await execTool(projectId, pend.tool, pend.args, { providerId, onEvent, signal })
+  const st2 = await readAgentState(projectId)
+  st2.history.push({
+    role: 'tool', tool: pend.tool, kind: pend.kind, text: res.summary, feed: res.feed || res.summary,
+    ok: res.ok, media: res.media ?? null, at: Date.now(),
+    thought: pend.thought ?? '', // 当初为什么想这么做，点开这一步还看得到
+    key: argsKey(pend.tool, pend.args),
+    args: clipArgs(pend.args),
+    candidate: res.candidate ?? null,
+  })
+  await saveAgentState(projectId, st2)
+  onEvent?.({ type: 'tool-done', tool: pend.tool, ok: res.ok, summary: res.summary, media: res.media ?? null, candidate: res.candidate ?? null })
+  return runLoop(projectId, { providerId, onEvent, signal })
+}
+
+/**
+ * 人点了「跳过」。把那个动作记成"人不要"，让模型换个办法。
+ */
+/**
+ * 把一次「人否决了」记进能力流水。
+ *
+ * 抽成独立函数而不是写在 agentSkip 里，是为了能被测试直接调用 ——
+ * 走 agentSkip 会接着跑 runLoop，那就得准备一个假模型，测起来又慢又脆。
+ */
+export function logDenied(projectId, pending, note = '') {
+  try {
+    capLog(dataRoot(), 'denied', {
+      tool: String(pending?.tool ?? ''),
+      toolKind: String(pending?.kind ?? ''),
+      project: String(projectId ?? ''),
+      reason: String(pending?.reason ?? ''),
+      review: String(pending?.review ?? ''),
+      note: String(note ?? ''),
+    })
+    return true
+  } catch {
+    /* 记流水是旁路，写不进去不许拦住「跳过」这件事本身 */
+    return false
+  }
+}
+
+export async function agentSkip(projectId, { providerId, onEvent, signal, note = '用户跳过了这个动作' } = {}) {
+  const st = await readAgentState(projectId)
+  if (!st.pending) return runLoop(projectId, { providerId, onEvent, signal })
+  st.history.push({
+    role: 'tool', tool: st.pending.tool, kind: st.pending.kind,
+    text: `（用户跳过了，没有执行）${note}`, ok: false, at: Date.now(),
+  })
+  // 否决也要留痕。
+  //
+  // 只写项目历史的话，事后想回答「这个工具最近被人拒过几次」得把每个项目的
+  // agent.json 翻一遍 —— 那正是「审批补强是不是太吵」的唯一证据，翻不动就没人查。
+  // 所以能力流水里也记一笔，设置页的「清空流水」能把两处一起清掉。
+  logDenied(projectId, st.pending, note)
+  st.pending = null
+  await saveAgentState(projectId, st)
+  return runLoop(projectId, { providerId, onEvent, signal })
+}
+
+/** 切模式：step = 每一步都停；auto = 只有要跑模型的才停。 */
+export async function agentSetMode(projectId, mode) {
+  const st = await readAgentState(projectId)
+  st.mode = ['step', 'auto', 'full'].includes(mode) ? mode : 'step'
+  await saveAgentState(projectId, st)
+  return st.mode
+}
+
+/**
+ * 切「写正文是落库还是只出候选」。
+ *
+ * candidate 时不落盘：工具把要写的字原样回给界面，作者点「采用」才写。
+ * 这样试写一段不满意，正文文件里一个字都没动过 —— 不用去翻历史版本。
+ */
+export async function agentSetDraftTarget(projectId, target) {
+  const st = await readAgentState(projectId)
+  st.draftTarget = ['commit', 'candidate'].includes(target) ? target : 'commit'
+  await saveAgentState(projectId, st)
+  return st.draftTarget
+}
+
+/**
+ * 真正的循环。
+ *
+ * 每一步：组装提示词 → 问模型 → 解析出动作 → 判断要不要停下来问人 → 要么执行、要么挂在 pending 上返回。
+ */
+async function runLoop(projectId, { providerId, onEvent, signal, depth = 0 } = {}) {
+  const limits = agentLimits()
+  let roundsUsed = 0
+  // 能力层（auto-review）上一轮给的自查提醒，带到下一轮的提示词里。
+  // 不带的话它就只在日志里，模型下一轮照样犯同一个错。
+  let carry = ''
+  // 质量门拦了几次。上限 2：修不掉说明模型真的不会，再逼只会把上下文烧光。
+  let gateRounds = 0
+  for (;;) {
+    if (signal?.aborted) return await markPaused(projectId, onEvent)
+    const round = roundsUsed + 1
+    const res = await runOneLoop(projectId, { providerId, onEvent, signal, limits, round, roundsUsed, carry, depth })
+    if (res?.action === 'aborted') return res
+    // 一轮收尾：让能力层看一眼刚才那几步，返回的提醒进下一轮。
+    // 放在「判断续跑」之前 —— 这一轮就算不续跑，提醒也已经记进日志了。
+    try {
+      // steps 与 history 是必须给的：auto-review 靠 steps 决定「这一轮要不要审」
+      // （every=8 就是每 8 步审一次），靠 history 才看得出哪里出错。
+      // 只给 round 的话它算出来的 steps 是 0，第一行 `if (!steps) return ''` 直接返回 ——
+      // 自查永远不触发，用户开了开关也什么都看不到。
+      const stForReview = await readAgentState(projectId)
+      carry = (await capHooks.postRound(dataRoot(), {
+        projectId,
+        round,
+        roundsUsed,
+        steps: Math.max(1, stForReview?.history?.length ?? 0),
+        history: stForReview?.history ?? [],
+        reason: res?.reason,
+        action: res?.action,
+      })) || ''
+    } catch {
+      carry = ''
+    }
+    // 这一轮跑完了，接着跑吗？
+    //
+    // 两个来源分开判（continuation.decideContinue）：
+    //   ① 步数到顶 + 设置页开了自动续跑 → 接上，占一轮自动续跑额度。
+    //   ② 目标还没做完（且这一步是「模型说做完了」或「步数用光」）→ 也接上，
+    //      但不占自动续跑额度 —— 目标有自己的轮数上限，两套预算混着扣会让
+    //      「目标 40 轮」实际只跑到 2 轮就停。
+    // need-confirm / stuck 一律不接：前者在等人点头，替他点头就等于绕过审批；
+    // 后者再跑一遍还是卡在同一处，只会把上下文越堆越长。
+    // 自查报了问题就不许收工。
+    //
+    // 这一行是「提醒」和「质量门」的分界：没有它，自查只是一段插进提示词的文字，
+    // 模型说「做完了」照样收工，等于自己给自己判卷。有了它，done 会被拦下，
+    // 多跑一轮去修 —— 修不掉也不会无限拦（gateRounds 上限 2）。
+    const gated = String(carry || '').startsWith('【不算完】')
+    if (gated && res?.action === 'done' && gateRounds < 2) {
+      gateRounds += 1
+      roundsUsed += 1
+      onEvent?.({
+        type: 'progress',
+        text: `【质量门】自查报了问题，先修完再收工（第 ${gateRounds} 次拦下）`,
+        round,
+        roundsUsed,
+        limits,
+      })
+      continue
+    }
+    const verdict = decideContinue(limits, {
+      reason: res?.reason,
+      action: res?.action,
+      roundsUsed,
+      goal: goalGate(),
+    })
+    if (!verdict.go) {
+      // 「为什么停」要说出来。静悄悄停住的话，用户只看到「它不动了」，
+      // 会以为软件坏了；写清是目标做完了、还是轮数用光、还是在等人。
+      if (verdict.why) {
+        onEvent?.({ type: 'progress', text: `【续跑停下】${verdict.why}`, round, roundsUsed, limits })
+      }
+      // 这一轮到此为止。让能力层收个尾（现在没人接，接了也不许改结果）。
+      // 放在 return 之前而不是 postRound 里：postRound 是「还没决定续不续」，
+      // onDone 是「真的收工了」—— 两者对能力层是不同的事件。
+      try {
+        await capHooks.onDone(dataRoot(), { projectId, round, roundsUsed, reason: res?.reason, action: res?.action })
+      } catch {
+        /* 收尾钩子出错不影响这一轮的结果 */
+      }
+      return res
+    }
+    if (verdict.by === 'goal') goalBump()
+    roundsUsed = verdict.roundsUsed
+    const why = verdict.by === 'goal' ? '目标还没做完' : '步数到顶'
+    onEvent?.({
+      type: 'progress',
+      text: `【续跑】第 ${roundsUsed + 1} 轮（${why}）：${res.progressText || '接着往下做，别重头再来'}`,
+      round: roundsUsed + 1,
+      roundsUsed,
+      limits,
+    })
+  }
+}
+
+/**
+ * 人点了暂停。
+ *
+ * 停在这一步，但**不撤销任何已经发生的事**：写进 project.json 的章节、出好的图、
+ * 已经执行过的工具全都留着。理由很实在 —— 人喊停是因为「别再往下走了」，
+ * 不是「把我刚才看到的东西都还回去」；真回滚等于让他白等那几分钟。
+ *
+ * 记一笔「（被暂停）」进历史，下次接着说话时模型知道自己是停在哪的，
+ * 不会以为自己上一句没说出口。
+ */
+async function markPaused(projectId, onEvent) {
+  const st = await readAgentState(projectId)
+  st.history.push({ role: 'tool', text: '（人按了暂停，这一轮停在这里）', ok: false, at: Date.now() })
+  await saveAgentState(projectId, st)
+  onEvent?.({ type: 'aborted', text: '已暂停' })
+  return { action: 'aborted', text: '已暂停' }
+}
+
+/**
+ * 单轮循环。到顶不再把人踢回来喊「接着做」：
+ * 先把同一份 history 压成一句进度写进 project.agent.progress，再交给 runLoop 决定续跑。
+ */
+async function runOneLoop(projectId, { providerId, onEvent, signal, limits, round = 1, roundsUsed = 0, carry = '', depth = 0 } = {}) {
+  const L = limits || agentLimits()
+  // 0 / 负数 = 不限（用户 m16609 要求关掉 200 步上限）。正数才当步数。
+  // Infinity 会让 for 循环永远成立，真正停下靠下面的 noOk / sameKey 计数器。
+  const rawSteps = Number(L?.maxSteps)
+  const maxSteps = rawSteps > 0 ? Math.max(8, rawSteps) : Infinity
+  // 这个项目该按哪套跑：'novel' 或 'maker'。工具表、人设、skill 目录全都由它决定。
+  // 判据是**项目自己的 mode**，不是界面在哪个模式 —— 在小说模式里开短剧项目也不能串。
+  let runMode = 'drama'
+  try {
+    runMode = runnerOfProject(await readProject(projectId))
+  } catch {
+    /* 项目读不到就按短剧跑，跟以前的行为一致 */
+  }
+  // 维护者借用 maker 的循环，但工具表是另一张 —— 循环里每一步都要按这张表查，
+  // 否则人设里列着 web_search，真去调却被 toolByName 拦下，白跑一轮。
+  const toolMode = await toolModeFor(projectId, runMode)
+  // 审批档位：能力层（审批补强）设了具体档位就全局覆盖，'inherit' 时跟项目自己的。
+  // 一轮读一次就够 —— 它是「这台机器现在怎么问」，跑到一半改它属于人的自由，
+  // 但一轮之内变来变去只会让模型分不清哪一步该停。
+  let capLevel = 'inherit'
+  try {
+    capLevel = String(getBundle('approval')?.api?.level?.() ?? 'inherit')
+  } catch {
+    capLevel = 'inherit'
+  }
+  // 「有没有在推进」的两个计数器 —— 它们才是真正的刹车，步数上限只是保险丝。
+  let noOk = 0 // 连续几步没成功过
+  let lastKey = '' // 上一步调的什么（同一件事反复做就停）
+  let sameKey = 0
+  // 搜东西的预算：同一轮里反复搜同一个主题是维护者最容易犯的毛病 ——
+  // 它每次都能拿到 6 条结果，于是以为「再搜一次就找到了」，一直搜下去。
+  // 步数上限拦不住（每步都成功），所以单独记一笔。
+  let searchCalls = 0
+  // 能力层在**每一轮开头**给的话（方案模式的约束、上一轮的自查提醒）。
+  // 一轮只取一次：它不随步数变化，每步重取只是白读文件。
+  let capNote = ''
+  try {
+    capNote = (await capHooks.preRound(dataRoot(), { projectId, round, roundsUsed, toolMode })) || ''
+  } catch {
+    capNote = ''
+  }
+  if (carry) capNote = capNote ? `${capNote}\n\n${carry}` : carry
+  // 目标：每轮都带上「这件大事做到什么程度算完、现在第几轮」。
+  // 不带的话模型只看得见眼前这一步，跑到第 5 轮就开始做别的了。
+  const goalLine = goalPromptLine()
+  if (goalLine) capNote = capNote ? `${capNote}\n\n${goalLine}` : goalLine
+  for (let i = 0; i < maxSteps; i++) {
+    const st = await readAgentState(projectId)
+    const mode = capLevel !== 'inherit' ? capLevel : st.mode || 'step'
+    onEvent?.({ type: 'thinking', step: i + 1, round, roundsUsed, maxSteps })
+
+    let raw = ''
+    let act = null
+    // 同一轮里的第 2、3 个原生调用：上一圈已经排进 st.queue，这里直接取，
+    // 不再问一次模型 —— 那正是「并行调用省一次往返」的意义。
+    const queue = Array.isArray(st.queue) ? st.queue.slice() : []
+    if (queue.length) {
+      act = queue.shift()
+      st.queue = queue
+      await saveAgentState(projectId, st)
+    }
+    if (!act) {
+      try {
+        raw = await askModel(projectId, st, providerId, signal, capNote)
+      } catch (e) {
+        // 人按了暂停：模型请求是被我们自己掐断的，别把它记成「这一轮没跑起来」，
+        // 否则下次它会以为通道坏了，白白重试一遍。
+        if (signal?.aborted) return await markPaused(projectId, onEvent)
+        const msg = String(e?.message || e)
+        // 模型答不上来不算"坏了"：把错误记进历史，说清是哪一步断的
+        const st2 = await readAgentState(projectId)
+        st2.history.push({ role: 'tool', text: `（我这一轮没跑起来：${msg}）`, ok: false, at: Date.now() })
+        await saveAgentState(projectId, st2)
+        onEvent?.({ type: 'error', message: msg })
+        return { action: 'error', message: msg }
+      }
+      // 模型答完了但人在等结果时按了暂停：这一段结论就不要再往下执行了
+      // （否则会出现「点了暂停，它还在出图」）。
+      if (signal?.aborted) return await markPaused(projectId, onEvent)
+
+      act = parseAction(raw)
+      if (!act) {
+        // 模型没给合法 JSON：把它原话当回复显示出来，顺便记一笔，免得下次它以为没说
+        const st2 = await readAgentState(projectId)
+        st2.history.push({ role: 'assistant', text: clipText(raw, 1200), at: Date.now() })
+        await saveAgentState(projectId, st2)
+        onEvent?.({ type: 'reply', text: clipText(raw, 1200) })
+        return { action: 'reply', text: clipText(raw, 1200) }
+      }
+    }
+
+    // —— 随手记一句进度：不打断工具执行，也不当成未知工具 ——
+    if (act.progress != null) {
+      await writeActionProgress(projectId, act, { round, roundsUsed, limits: L }, onEvent)
+      if (!act.tool && !act.reply && !act.done) continue
+    }
+
+    // —— 它就是想说句话 ——
+    if (!act.tool) {
+      // 它可能顺带给了一组选项（「你要哪种，选一个」）。选项要跟着回复一起存下来：
+      // 只发给界面不存盘的话，关掉软件再打开，那组按钮就没了 —— 而人恰恰是
+      // 关掉软件想了半小时回来才要点的。
+      const options = Array.isArray(act.options) ? act.options : []
+      const st2 = await readAgentState(projectId)
+      st2.history.push({
+        role: 'assistant', text: act.reply || '', thought: act.thought ?? '', at: Date.now(),
+        options,
+      })
+      await saveAgentState(projectId, st2)
+      onEvent?.({ type: 'reply', text: act.reply || '', thought: act.thought || '', options })
+      return { action: act.done ? 'done' : 'reply', text: act.reply || '', options }
+    }
+
+    // —— 它要动手 ——
+    // 工具必须按这个项目的模式解析：小说模式调分镜/出图那批要在这里被拦下来。
+    // toolMode 平时等于 runMode，当前预设是维护者时换成维护那张表。
+    const tool = toolByName(act.tool, toolMode)
+    if (!tool) {
+      const near = suggestTools(act.tool, toolMode)
+      const hint = near.length ? `你是不是想用 ${near.join(' / ')}？` : ''
+      const st2 = await readAgentState(projectId)
+      st2.history.push({
+        role: 'tool', tool: act.tool,
+        text: `（没有这个工具：${act.tool}。${hint}这个模式下能用的只有这些：${toolsForMode(toolMode).map((t) => t.name).join('、')}）`,
+        ok: false, at: Date.now(),
+      })
+      await saveAgentState(projectId, st2)
+      continue // 让它自己改
+    }
+
+    // 到这里模型已经决定了下一步。人在这之前按了暂停就别动手了 ——
+    // 「点了暂停它还在出图」是最让人恼火的一种。
+    if (signal?.aborted) return await markPaused(projectId, onEvent)
+
+    onEvent?.({ type: 'tool-pick', tool: tool.name, label: tool.label, kind: tool.kind, args: act.args, thought: act.thought, round, roundsUsed })
+
+    // 要不要停下来问人？三档判定现在只有一份（core/agent/policy.js）：
+    //   step = 改字、出片都停（默认，一镜一镜看）
+    //   auto = 改字自动跑，出片仍然停（钱和时间的活还是要点一下）
+    //   never（旧名 full）= 全自动，一路做到底
+    // 之前这段是写死在这里的三元表达式，和方案模式各判一套；两份判据迟早会漂。
+    const baseMustAsk = shouldAsk(mode, tool)
+
+    // 能力层补一道：硬拦（方案模式、审批 deny）和加问（危险参数）。
+    // 硬拦发生在 mustAsk 之前 —— 被拦下的动作连问都不该问，问了就等于默认它能做。
+    const gate = await capHooks.preTool(dataRoot(), {
+      tool, args: act.args ?? {}, mustAsk: baseMustAsk, mode, projectId,
+    })
+
+    if (gate?.block) {
+      const st2 = await readAgentState(projectId)
+      st2.history.push({
+        role: 'tool', tool: tool.name, kind: tool.kind,
+        text: `（被能力拦下）${gate.reason}`, ok: false, at: Date.now(),
+        thought: act.thought ?? '',
+      })
+      await saveAgentState(projectId, st2)
+      onEvent?.({ type: 'reply', text: gate.reason })
+      return { action: 'reply', text: gate.reason }
+    }
+
+    // —— 循环守卫：同一件事做到第三次就停手问人 ——
+    // 反复重试同一个调用，通常不是「再试一次就好了」，而是上一次为什么失败没读懂。
+    // 这里不硬拦，只是把它拽回人面前；人点头还能接着做。
+    if (tool.kind !== 'read') {
+      const k = argsKey(tool.name, act.args)
+      const st0 = await readAgentState(projectId)
+      const hits = (st0.history ?? []).filter((h) => h.role === 'tool' && h.key === k).length
+      if (hits >= 2) {
+        const msg =
+          `「${tool.label}」这个动作（参数一模一样）已经做过 ${hits} 次了，先停下。` +
+          `要么前几次没成、失败原因还没找到；要么这是重复劳动、其实已经做完了。` +
+          `跟人说清卡在哪，或者换个做法。`
+        const st2 = await readAgentState(projectId)
+        // reason/review 也要带上：守卫是「同一件事做了三次」这个理由，
+        // 但审批补强可能同时给了「参数里有危险片段」—— 同一张卡不该因为
+        // 走了哪条分支就少两行，人得同时看到两个理由。
+        const pending = {
+          tool: tool.name, args: act.args ?? {}, label: tool.label, kind: tool.kind,
+          thought: act.thought ?? '', at: Date.now(),
+          cost: costHint(tool.name, act.args), guard: msg,
+          reason: gate?.reason ?? '',
+          review: gate?.review ?? '',
+        }
+        st2.pending = pending
+        st2.history.push({ role: 'assistant', text: msg, tool: tool.name, kind: tool.kind, thought: act.thought ?? '', at: Date.now() })
+        await saveAgentState(projectId, st2)
+        onEvent?.({ type: 'need-confirm', pending, guard: msg })
+        return { action: 'need-confirm', pending }
+      }
+    }
+
+    const mustAsk = baseMustAsk || gate?.ask === true
+    if (mustAsk) {
+      const pending = {
+        tool: tool.name, args: act.args ?? {}, label: tool.label, kind: tool.kind,
+        thought: act.thought ?? '', at: Date.now(),
+        cost: costHint(tool.name, act.args),
+        reason: gate?.reason ?? '',
+        review: gate?.review ?? '',
+      }
+      const st2 = await readAgentState(projectId)
+      st2.pending = pending
+      st2.history.push({
+        role: 'assistant',
+        text: act.thought || `我要${tool.label}`,
+        thought: act.thought ?? '',
+        tool: tool.name, kind: tool.kind, at: Date.now(),
+      })
+      await saveAgentState(projectId, st2)
+      onEvent?.({ type: 'need-confirm', pending })
+      return { action: 'need-confirm', pending }
+    }
+
+    // 不用问，直接跑（读一眼 / auto 模式下的改字）
+    if (signal?.aborted) return await markPaused(projectId, onEvent)
+    // 搜索类工具单独计次：参数每次都不一样（换个词），argsKey 认不出是同一件事。
+    if (SEARCH_TOOLS.has(tool.name)) searchCalls += 1
+    if (searchCalls > SEARCH_BUDGET) {
+      const msg =
+        `已经连着搜了 ${searchCalls} 次还没挑中东西，先停一下。` +
+        `换个思路：要么直接跟我说「没找到」，要么用 install_skill 的 content 参数手写一个。`
+      onEvent?.({ type: 'reply', text: msg })
+      return { action: 'reply', text: msg }
+    }
+    const k = argsKey(tool.name, act.args)
+    sameKey = k === lastKey ? sameKey + 1 : 1
+    lastKey = k
+    const res = await execTool(projectId, tool.name, act.args ?? {}, { providerId, onEvent, signal, depth })
+    noOk = res.ok ? 0 : noOk + 1
+    const st2 = await readAgentState(projectId)
+    st2.history.push({
+      role: 'tool', tool: tool.name, kind: tool.kind, text: res.summary, feed: res.feed || res.summary,
+      ok: res.ok, media: res.media ?? null, at: Date.now(),
+      thought: act.thought ?? '', // 它为什么做这一步 —— 界面上要能看见
+      key: k, // 循环守卫靠它认「同一件事」
+      args: clipArgs(act.args), // 界面「点开看详情」要显示它做了什么
+      // 候选正文也存进历史：重开窗口那张卡还在，不然「没落库」的字就真没了
+      candidate: res.candidate ?? null,
+    })
+    await saveAgentState(projectId, st2)
+    onEvent?.({ type: 'tool-done', tool: tool.name, ok: res.ok, summary: res.summary, media: res.media ?? null, candidate: res.candidate ?? null, thought: act.thought ?? '', round, roundsUsed })
+    // 能力层旁观一眼（默认没人接这个钩子，接了也绝不改结果）。
+    try {
+      await capHooks.postTool(dataRoot(), { projectId, tool: tool.name, args: act.args, res, round, roundsUsed })
+    } catch {
+      /* 旁观者出错不连坐 */
+    }
+
+    // 真正的刹车：不是在推进就停，别等步数用完。
+    if (noOk >= STUCK_NO_PROGRESS) {
+      const msg = `连着 ${noOk} 步都没成过，先停下。最后一次是「${tool.label}」：${clipText(res.summary, 200)}`
+      onEvent?.({ type: 'reply', text: msg })
+      return { action: 'reply', text: msg }
+    }
+    if (sameKey >= STUCK_REPEAT) {
+      const msg = `「${tool.label}」同样的参数连着做了 ${sameKey} 次，停一下 —— 这条路走不通，换个办法或者跟我说一声。`
+      onEvent?.({ type: 'reply', text: msg })
+      return { action: 'reply', text: msg }
+    }
+    if (!res.ok) continue // 失败了让它看着错误再想办法
+  }
+
+  // 单轮到顶：写一句进度，交给外层自动续跑；同一份 history 不重来。
+  const st = await readAgentState(projectId)
+  const prog = summarizeProgress(st, { round, roundsUsed, reason: 'limit', limits: L })
+  st.progress = prog
+  await saveAgentState(projectId, st)
+  const status = progressTextForStatus({ ...prog, limits: L })
+  onEvent?.({
+    type: 'progress',
+    text: prog.text,
+    progress: prog,
+    progressText: status,
+    limits: L,
+    round,
+    roundsUsed,
+  })
+  // 会接着跑吗？两个来源都算：自动续跑额度，或者目标还没做完。
+  // 只说 autoContinue 的话，用户看到「续跑轮数到了，先停下」而它其实还在跑，
+  // 那句话就成了假话 —— 他不会再等着看结果，会直接点暂停。
+  const verdict = decideContinue(L, { reason: 'limit', action: 'reply', roundsUsed, goal: goalGate() })
+  // 不限步数时这一支根本到不了（for 没有终点），但话术仍要能读：别写出 "Infinity 步"。
+  const stepWord = Number.isFinite(maxSteps) ? `${maxSteps} 步` : '一整段（不限步数）'
+  const msg = `我一口气跑了 ${stepWord}；${status}。${verdict.go ? '接着往下做，别重头再来。' : '续跑轮数到了，先停下等你看一眼。'}`
+  onEvent?.({ type: 'reply', text: msg })
+  // 单轮到顶也是一次收工（外层可能接着开新的一轮，但对能力层来说这一轮结束了）。
+  try {
+    await capHooks.onDone(dataRoot(), { projectId, round, roundsUsed, reason: 'limit', action: 'reply' })
+  } catch {
+    /* 收尾钩子出错不影响这一轮的结果 */
+  }
+  return { action: 'reply', reason: 'limit', text: msg, progress: prog, progressText: status, limits: L }
+}
+
+/** 模型主动报的进度：写进 project.agent.progress，并在历史里留一条短记录防重复。 */
+async function writeActionProgress(projectId, act, info, onEvent) {
+  const st = await readAgentState(projectId)
+  const prog = progressOfAction(act, st, { ...info, reason: 'progress' })
+  st.progress = prog
+  st.history.push({
+    role: 'tool', tool: 'set_progress', kind: 'read',
+    text: `已记进度：${prog.note}`, ok: true, at: Date.now(), key: 'set_progress|progress',
+  })
+  await saveAgentState(projectId, st)
+  onEvent?.({
+    type: 'progress',
+    text: prog.text,
+    progress: prog,
+    progressText: progressTextForStatus({ ...prog, limits: info.limits }),
+    limits: info.limits,
+    round: info.round,
+    roundsUsed: info.roundsUsed,
+  })
+  return prog
+}
+
+// ------------------------------------------------------------------ 执行
+
+/** 参数指纹：同一个工具 + 一模一样的参数。循环守卫靠它认「同一件事」。 */
+function argsKey(name, args) {
+  try {
+    return `${name}|${JSON.stringify(args ?? {})}`
+  } catch {
+    return `${name}|?`
+  }
+}
+
+/** 给界面「点开看详情」用的参数副本：字符串裁一下，别把整段 visualEn 塞进历史。 */
+function clipArgs(args) {
+  const out = {}
+  for (const [k, v] of Object.entries(args ?? {})) {
+    out[k] = typeof v === 'string' ? clipText(v, 240) : v
+  }
+  return out
+}
+
+/**
+ * 写操作允许落在哪些目录里。
+ *
+ * 四类根：
+ *   · 数据目录（项目、会话、导出物都在这儿）
+ *   · 软件目录（装插件、改预设、写手册）
+ *   · 临时目录（渲染中间产物）
+ *   · 用户自己登记过的项目根（setProjectRoot 到别的盘）
+ * 全都取不到时返回空数组 —— sandbox.checkPaths 见到空数组就放行，
+ * 因为「根没配好」是软件的问题，不该变成用户干不了活。
+ */
+function sandboxRoots(projectId) {
+  const roots = []
+  try {
+    roots.push(dataRoot())
+  } catch {}
+  try {
+    roots.push(APP_ROOT)
+  } catch {}
+  try {
+    roots.push(os.tmpdir())
+  } catch {}
+  try {
+    roots.push(...Object.values(listProjectRoots() || {}))
+  } catch {}
+  try {
+    roots.push(projectPath(projectId))
+  } catch {}
+  return roots.filter(Boolean)
+}
+
+async function execTool(projectId, name, args, { providerId, onEvent, signal, depth = 0 } = {}) {  if (!name) {
+    return {
+      ok: false,
+      summary:
+        '这一步没写工具名（tool 是空的）。要么把工具表里确切的工具名填进 tool，要么用 {"reply":"…"} 直接说话。',
+    }
+  }
+  // 工具要知道自己在哪个模式里跑：list_skills / read_skill 靠它分流到 skills/ 还是 skills-novel/，
+  // 工具表本身也按它切（小说模式不该能调到出图）。读不到项目不算错（比如项目刚删），退回默认模式。
+  let mode = 'drama'
+  // 顺手把「写正文落不落库」读出来：同一个 project.json，别为它再读一遍盘。
+  let draftTarget = 'commit'
+  try {
+    const p = await readProject(projectId)
+    mode = runnerOfProject(p)
+    draftTarget = p?.agent?.draftTarget === 'candidate' ? 'candidate' : 'commit'
+  } catch {
+    /* 项目读不到就用默认 */
+  }
+  // 维护者：借用 maker 的循环，工具表换成维护那张（上网搜 / 装 / 卸）。
+  // ctx.mode 也传 toolMode —— 维护工具要靠它决定 skill 装到哪个目录、列哪一份清单。
+  const toolMode = await toolModeFor(projectId, mode)
+  const tool = toolByName(name, toolMode)
+  if (!tool) {
+    const near = suggestTools(name, toolMode)
+    const hint = near.length ? `你是不是想用 ${near.join(' / ')}？` : ''
+    return {
+      ok: false,
+      summary: `没有这个工具：${name}。${hint}这个模式下能用的只有这些：${toolsForMode(toolMode).map((t) => t.name).join('、')}`,
+    }
+  }
+  const ctx = {
+    projectId,
+    mode: toolMode,    // 原来那个项目模式也留着：工具要分流 skill 目录时看它，别被 'maintain' 带偏。
+    projectMode: mode,
+    // 候选模式：要写正文/蓝图/角色卡的工具看这个字段决定「真写」还是「只把字回给界面」。
+    candidateMode: draftTarget === 'candidate',
+    providerId: providerId || undefined,
+    signal,
+    // 子任务套了几层。dsh_subagent_spawn 靠它拦「无限套娃」——
+    // 不传的话它永远看到 0，深度上限形同虚设（方案 §9.2）。
+    depth,
+    onProgress: (e) => onEvent?.({ type: 'progress', tool: name, ...(e || {}) }),
+  }
+  // —— 写操作前先看路径 ——
+  // 越界的写一律不执行，并把「允许写在哪儿」说清楚，模型下一轮就会改路径。
+  // 读不拦：读要能看模板、手册、prompts，范围比写大得多，而越界读的危害小得多。
+  if (isWriteTool(tool)) {
+    const sb = checkPaths(args ?? {}, sandboxRoots(projectId))
+    if (!sb.ok) {
+      return { ok: false, summary: `${explain(sb.bad)}（这次没有执行，换个位置再试）` }
+    }
+  }
+  try {
+    const r = await tool.run(ctx, args ?? {})
+    const media = mediaOf(name, r, args)
+    // 结果要「摘要 + 明细」一起喂给模型：只给 summary 的话，它看不到 problems / rules 这类列表，
+    // 会以为这个工具没给明细，然后一模一样地再调一遍（实测吃过这个亏：audit_chapter 连调两次、
+    // read_shot 连读两遍同一个镜，最后还是只能凭类型猜答案）。
+    // candidate 要一起带出去：那是「没落库、等作者点采用」的正文，
+    // 被这个 slice 截掉就等于候选白写了。
+    const detail =
+      r && typeof r === 'object'
+        ? Object.fromEntries(
+            Object.entries(r).filter(([k]) => !['ok', 'summary', 'media', 'candidate'].includes(k)),
+          )
+        : null
+    // 明细不硬截：跟 DSH 的 CCR 一样，小的全文给，大的完整存盘 + 留预览 + 给 id。
+    // 以前 slice(0,4000) 会把 JSON 截在半个键名上（实测停在 "kind），模型还以为
+    // provider 列表本来就断在阶跃那里 —— 那是假信息，比多花点 token 更糟。
+    const { feed, spill } = toolOutput.feedOf(
+      projectId,
+      name,
+      r?.summary || '（没给结果）',
+      detail,
+    )
+    onEvent?.({ type: 'tool_spill', tool: name, ...(spill || {}) })
+    // candidate 单独走一条：它是给界面的整段正文，不该回灌进模型上下文（几千字，纯浪费，
+    // 而且模型看见全文会以为「已经写进去了」又写一遍）。它只往界面走。
+    return {
+      ok: r?.ok !== false,
+      summary: r?.summary || '（没给结果）',
+      feed,
+      media,
+      candidate: r?.candidate ?? null,
+      raw: r,
+    }
+  } catch (e) {
+    // 工具炸了不是灾难：把错误原文回给模型，它多半能换个办法绕过去
+    return { ok: false, summary: `${tool.label} 失败：${String(e?.message || e).slice(0, 300)}` }
+  }
+}
+
+/** 这一步要不要给界面一张缩略图。 */
+function mediaOf(name, r, args) {
+  const f = r?.file || r?.result?.file || r?.result?.path || ''
+  if (!f) return null
+  const isVid = /\.mp4$/i.test(f) || /video/i.test(name)
+  return { path: f, kind: isVid ? 'video' : 'image', shotId: args?.shotId || '' }
+}
+
+/** 跑模型要多久 —— 说给用户听的，不是精确值（本地出图约 1.5 分钟一张，视频约 2 分钟一镜）。 */
+function costHint(name, args = {}) {
+  if (/^gen_shot_videos?$/.test(name)) {
+    const n = name === 'gen_shot_videos' ? (args.shotIds ?? []).length : 1
+    return `本地出视频约 2 分钟一镜，${n} 镜大概 ${Math.max(1, Math.round((n * 2) / 60))} 小时`
+  }
+  if (/^gen_shot_images?$/.test(name)) {
+    const n = name === 'gen_shot_images' ? (args.shotIds ?? []).length : 1
+    return `本地出图约 1.5 分钟一张，${n} 张大概 ${Math.max(1, Math.round((n * 1.5) / 60))} 分钟`
+  }
+  if (/character_image|showcase/.test(name)) return '出一张角色图约 1.5 分钟'
+  if (name === 'flow_gen') {
+    // 本地引擎实测（NVMe 权重）：出图 1024² 约 4 分钟，5 秒视频 3-4 分钟
+    const a = String(args?.action ?? '')
+    if (a === 'comyflashImage') return '本地引擎出图约 3-4 分钟一张'
+    if (a === 'comyflashVideo') return '本地引擎出视频约 3-4 分钟一段（5 秒内）'
+    return '本地引擎跑模型，出图约 3-4 分钟'
+  }
+  if (/audio|voice/.test(name)) return '配音要看台词条数，一镜几秒到十几秒'
+  if (/render_chapter/.test(name)) return '剪辑要把这一章的镜头全拼一遍，几分钟'
+  if (/profile|prompts/.test(name)) return '要跑一趟文本模型，十几秒'
+  if (name === 'board_gen') return '板上出图约 1.5 分钟一张，出视频约 2 分钟一镜'
+  return '要跑模型，慢的话得等一会儿'
+}
+
+// ------------------------------------------------------------------ 提示词
+
+/** 一条历史在 wire 里最多给多少字：近的给全，远的只留开头。 */
+const WIRE_NEAR = 10
+const WIRE_TEXT_NEAR = 2000
+const WIRE_TEXT_FAR = 600
+const WIRE_TOOL_NEAR = 4000
+const WIRE_TOOL_FAR = 1400
+
+function clipTo(s, n) {
+  const t = String(s ?? '')
+  return t.length > n ? `${t.slice(0, n)}…（略）` : t
+}
+
+/**
+ * 把 history 摊成「一条一条 messages」，而不是一整段文本。
+ *
+ * 为什么必须这样：bili 按 messages 数组切 ref（m00001..m00008）。拍平成一整段
+ * user 文本时它切不出区间 —— 实测 14 轮 `compressibleRanges: 0`，压缩一次都没发生；
+ * 逐条发之后同样的 16 轮能出 2 个区间、net 省 2.8 万 token。
+ *
+ * 两个细节：
+ *   ① 从最新往回填，`budget` 用完就停 —— 一条 4000 字的工具结果 × 60 条会直接撑爆窗口；
+ *   ② 相邻同角色合并。工具结果在 OpenAI 协议里也是 user，不合并就会出现连续两条 user，
+ *      有的上游会因此报错。合并时把来源记在 src 里，写摘要时还能取回原文。
+ *
+ * @returns {{messages: Array<{role:string,content:string}>, src: Map<object, object[]>}}
+ */
+function buildWireMessages(history, { budget = 60000 } = {}) {
+  const list = Array.isArray(history) ? history : []
+  const src = new Map()
+  const back = []
+  let used = 0
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const m = list[i]
+    const near = i >= list.length - WIRE_NEAR
+    let text = ''
+    if (m.role === 'compact') {
+      // 压缩摘要整段贴出来：它替代的就是那 N 条原文，截断等于让它忘掉一半。
+      text = `【此前对话摘要】${m.text || ''}`
+    } else if (m.role === 'user') {
+      text = `【用户】${clipTo(m.text, near ? WIRE_TEXT_NEAR : WIRE_TEXT_FAR)}`
+    } else if (m.role === 'assistant') {
+      const head = m.tool ? `【你】（接着你要做：${m.tool}）` : '【你】'
+      text = `${head}${clipTo(m.text, near ? WIRE_TEXT_NEAR : WIRE_TEXT_FAR)}`
+    } else {
+      // 喂给模型的是 feed（带明细），界面看的是 text（短）
+      const body = m.feed || m.text || ''
+      text = `【工具结果：${m.tool || '系统'}】${m.ok === false ? '❌ ' : ''}${clipTo(body, near ? WIRE_TOOL_NEAR : WIRE_TOOL_FAR)}`
+    }
+    const room = budget - used
+    if (room < 200) break
+    if (text.length > room) text = `${text.slice(0, room)}…（略）`
+    used += text.length
+    const obj = { role: m.role === 'assistant' ? 'assistant' : 'user', content: text }
+    src.set(obj, [m])
+    back.push(obj)
+  }
+  back.reverse()
+
+  const messages = []
+  for (const m of back) {
+    const last = messages[messages.length - 1]
+    if (last && last.role === m.role) {
+      last.content += `\n\n${m.content}`
+      src.set(last, [...(src.get(last) || []), ...(src.get(m) || [])])
+    } else {
+      messages.push(m)
+    }
+  }
+  return { messages, src }
+}
+
+async function askModel(projectId, st, providerId, signal, capNote = '') {
+  const p = await readProject(projectId)
+  const cfg = loadConfig()
+  const pid = providerId || st.providerId || ''
+  // 分工模型：把「这一步在干哪种活」映射到设置里的四个槽之一。
+  // 显式点了某条通道（探测、指定某个模型）时不参与 —— 那种调用要的就是「就它」。
+  // 没配槽位就原样走当前默认（两级，没有第三级）；槽位指到已删掉的通道时
+  // routing 直接抛错，不在这里兜底 —— 悄悄换模型写下去，用户只会觉得模型变笨了。
+  const stage = routing.pickStage(st)
+  const base = providerId
+    ? resolveLlm(cfg, pid)
+    : routing.resolveStageLlm(projectId, stage, cfg).llm
+  const llm = base
+
+  const chs = p.chapters ?? []
+  const shots = p.shots ?? []
+  const projectCtx = [
+    `项目《${p.title}》：${chs.length} 章｜${(p.characters ?? []).length} 个角色｜${shots.length} 个镜头`,
+    `画幅 ${p.aspectRatio}｜风格 ${p.style}｜阶段 ${p.stage}`,
+    `章节：${chs.slice(0, 12).map((c) => `${c.id}(${(c.shotIds ?? []).length}镜)`).join('，')}${chs.length > 12 ? ` 等 ${chs.length} 章` : ''}`,
+    `角色：${(p.characters ?? []).slice(0, 16).map((c) => c.name).join('、')}${(p.characters ?? []).length > 16 ? ' 等' : ''}`,
+  ]
+  // 断点续跑：上一轮自己记的进度，重启软件也还在（存在 project.agent.progress）。
+  // 统一走 continuation.continuationPrompt()，措辞钉死「接着往下做，别重头再来」。
+  const prog = p.agent?.progress
+  if (prog && (prog.task || prog.note)) {
+    projectCtx.push(continuationPrompt(prog))
+  } else {
+    projectCtx.push('（还没记过进度。要做长活就先 set_progress 记一次，重启后才接得上。）')
+  }
+  // 文风档案：填过才注入（短剧项目、没填过的书都是空串，不占上下文）。
+  // 放在进度之后是刻意的 —— 进度说「做到哪了」，文风说「怎么说话」，后者每一轮都要在。
+  const styleBlock = styleProfile.profileDigest(projectId)
+  if (styleBlock) projectCtx.push(styleBlock)
+  const projectCtxText = projectCtx.join('\n')
+
+  // 上下文压缩：bili 在场就交给它，不在场走本地这一层。两层同时跑没有意义 ——
+  // 本地压完，发出去的东西已经小了，bili 永远到不了它那个 75% 阈值，账本只会显示 blocks: 0。
+  // 谁是当前那一层，日志里说清楚，别让人对着两份不同的「省了多少」猜。
+  const proxy = getCompressProxy()
+  const delegated = Boolean(proxy.enabled && proxy.alive && proxy.origin)
+  if (!delegated) {
+    // 本地这一层：超过预算就把较早的一半压成摘要，原文存进 <project>/.agent-compact.json。
+    //
+    // 位置放在这里（而不是每轮开头）是刻意的：压不压取决于**这一次要发出去的东西**
+    // 有多大，而不是「聊了多久」。同一个项目里刚开的新话题不该因为历史长就被压。
+    // 压失败（模型不通、磁盘满）就整段跳过 —— 压缩是优化，不能变成单点故障。
+    try {
+      const cr = await compact.maybeCompact(projectId, st.history ?? [], {
+        budget: budgetChars(llm),
+        growth: growthChars(llm),
+        llm,
+        signal,
+        chat: (args) => chat(args),
+      })
+      if (cr.block) {
+        st.history = cr.history
+        saveAgentState(projectId, st)
+        console.log(`[compact] 压掉 ${cr.block.items} 条，${cr.block.chars} 字符 → ${cr.block.by === 'model' ? '模型摘要' : '规则摘要'}`)
+      }
+    } catch (e) {
+      console.error('[compact] 跳过压缩：', e?.message || e)
+    }
+  }
+
+  // 历史怎么发出去：**逐条**发，不拍平成一段文本。
+  //
+  // 这是 bili 能不能干活的前提。它按 messages 数组切 ref（m00001..m00008），
+  // 拍平成一整段 user 文本时它切不出区间 —— 实测 14 轮仍是 `compressibleRanges: 0`，
+  // 永远 `Total compressible content too small`，压缩一次都没发生。
+  // 逐条发之后同样的 16 轮能出 2 个区间、net 省 2.8 万 token。
+  //
+  // 代价是要自己管体积：一条 4000 字的工具结果 × 60 条就是 24 万字，一次性发出去
+  // 直接撑爆窗口。所以从最新往回填，近的给全文、远的按剩余预算截断。
+  const wire = buildWireMessages(st.history ?? [], { budget: budgetChars(llm) })
+
+  // 模板里的 {{historyText}} 不再重复贴一遍历史（那等于发两遍）。
+  // 只留一句实话：历史在下面逐条给了。没有历史时保持原文案。
+  const historyText = wire.messages.length
+    ? '（这一轮的历史已按对话逐条附在下面，这里不再重复贴一遍。）'
+    : ''
+
+  // 人设走哪个文件由「当前选中的预设」决定（设置页 · Agent 预设）。
+  // 取不到（数据根坏了 / 预设文件被删）就退回内置的 agent.md，绝不因为读预设而整轮失败。
+  //
+  // 双模式（2026-12-01）：跑哪个 runner 由**项目自己的 mode** 决定，不由当前
+  // 界面在哪个模式决定 —— 否则在小说模式里开一个短剧项目，人设就串了。
+  const runner = runnerOfProject(p)
+  let promptFile = 'agent'
+  try {
+    promptFile = promptFileForRunner(dataRoot(), runner)
+  } catch {
+    /* 用兜底文件名 */
+  }
+  // 「维护者」不是第四个 runner —— 它借用 maker 那套循环（同一个 agentSend、
+  // 同一个项目面板），只把工具表换掉。所以这里问的是「当前预设是不是维护者」，
+  // 而不是「项目是哪个模式」。用户在短剧或小说页都可以把它选中。
+  let flavor = ''
+  try {
+    flavor = activeFlavor(dataRoot(), runner)
+  } catch {
+    /* 预设坏了就按普通 Agent 跑 */
+  }
+  const isMaint = flavor === 'maintain'
+  const toolMode = isMaint ? 'maintain' : runner
+  const isNovel = runner === 'novel'
+  const shortBrief = isMaint ? MAINTAIN_SYSTEM_SHORT : isNovel ? NOVEL_SYSTEM_SHORT : SYSTEM_SHORT
+  const whoLine = isMaint
+    ? '你是许愿台里的维护 Agent。'
+    : isNovel
+      ? '你是许愿台里的写作 Agent。'
+      : '你是许愿台里的制作 Agent。'
+  // 工具表也只给它这个模式用得上的那些 —— 说明书里不出现，它就不会照着印象去调。
+  const catalog = toolCatalog({ mode: toolMode })
+  // 共写档位：人在这本书里设的「它握多少方向盘」，每轮写进系统提示。
+  // 只对小说项目加 —— 短剧项目没有这个字段，加了等于凭空多一句约束。
+  // 维护者也不加：它不写字，给它一个「握多少方向盘」只会让它以为要改稿。
+  const cwLine =
+    isNovel && !isMaint ? cowrite.leadLine(cowrite.normalizeMode(p.writing?.coauthor)) : ''
+  // 跨会话记忆：这个模式的库（短剧/小说各一份），每轮只贴常驻那十来条。
+  // 拿不到就整段不加 —— 记忆坏了不该让这一轮跑不起来。
+  // 维护者不贴创作记忆：那里全是「这本书的第三章」之类，跟装插件毫无关系。
+  let memBlock = ''
+  if (!isMaint) {
+    try {
+      memBlock = memory.injectionFor(runner).text
+    } catch (e) {
+      console.error('[memory] 注入失败', e?.message || e)
+    }
+  }
+  const spec = overlay(
+    promptFile,
+    {
+      system: `${whoLine}${shortBrief}${cwLine ? `\n\n${cwLine}` : ''}\n\n【工具表】\n${catalog}${memBlock ? `\n\n${memBlock}` : ''}`,
+      user: `${projectCtxText}\n\n【到目前为止】\n${historyText || '（刚开始）'}\n\n现在决定下一步。`,
+    },
+    {
+      toolCatalog: catalog,
+      projectCtxText,
+      historyText: historyText || '（刚开始）',
+      systemShort: shortBrief,
+      memoryBlock: memBlock,
+      // 模板（core/prompt-templates.js 的 'novel-agent'）里写的是 {{memoryText}}，
+      // 早先只传了 memoryBlock，所以那个占位符一直替换不到、原样喂给了模型。
+      // 两个名字都留着：老模板用哪个都不会再漏。
+      memoryText: memBlock,
+      cowriteLine: cwLine,
+    },
+  )
+
+  // 共写档位必须真的到达模型：overlay 之后补一次。
+  // prompts/novel-agent.md 是「整段覆盖 SYSTEM」的模板，如果把档位只拼进 builtin，
+  // 模板一存在就被盖掉 —— 界面上点了档位，模型那头什么也没变，这是最坏的一种 bug。
+  // 模板自己写了 {{cowriteLine}} 或已经含「共写档位」字样就不动，尊重人手改的模板。
+  if (cwLine && !/共写档位/.test(spec.system || '')) {
+    spec.system = `${spec.system || ''}\n\n${cwLine}`
+  }
+
+  // 跨会话记忆也必须真的到达模型 —— 同一个坑：prompts/agent.md 与
+  // prompts/maintainer-agent.md 是「整段覆盖 SYSTEM」的模板，它们不写 {{memoryText}}，
+  // 拼进 builtin 的那段记忆就被整段盖掉了。上面还专门给维护者跳过记忆注入，
+  // 结果制作/写作模式的人设一存在，记忆就静默失效。所以这里补一次。
+  if (memBlock && !/【记忆】/.test(spec.system || '') && !spec.system.includes(memBlock)) {
+    spec.system = `${spec.system || ''}\n\n${memBlock}`
+  }
+
+  // 回合协议由代码注入，不靠人设文件记得写 —— 漏了 progress 形状，长活跑到一半
+  // 重启就会从头再来，而兜底 SYSTEM_SHORT 里明明写着。人设自己写了就尊重它，不重复。
+  // 只认 system 段：novel-agent 走 PromptBuilder，它的 suffix 里有句压缩版协议落在
+  // user 段 —— 那不是人设写的，拿它当「已经写过了」会把 options / progress 的完整
+  // 规则整段吞掉，模型就只剩一句「可用形状：…」。
+  if (!hasProtocol(spec.system)) {
+    spec.system = `${spec.system || ''}\n\n${protocolBlock('agent')}`
+  }
+
+  // 能力层的话（方案模式约束、上一轮自查提醒）放 user 段末尾 —— 所有模板覆盖和
+  // 兜底补写都在上面做完了，这里塞进去不会再被整段盖掉。
+  if (capNote) {
+    spec.user = `${spec.user || ''}\n\n【能力层】\n${capNote}`
+  }
+
+  // 这一轮真正发出去的消息：system 一条 → 历史逐条 → 最后才是「现在做什么」。
+  //
+  // user 段必须压最后：它带着「现在决定下一步」这个指令，夹在历史中间会被后面那些
+  // 【工具结果】冲淡，模型就只顾着读结果、忘了回话要是一个 JSON。
+  //
+  // 也正因为它是「一条一条」发的，bili 才有东西可切 —— 它按 messages 下标切 ref
+  // （m00001..m00008），拍平成一整段文本时切不出区间，compressibleRanges 恒为 0。
+  // 原生工具：默认关。账号型通道（TRAE / 豆包 / MiniMax）对 tools 字段的支持
+  // 是逐家试出来的，没验证就默认开，结果往往是「一开就整条通道 400」。
+  // 人在设置里明确打开（或设 MANJU_NATIVE_TOOLS=1）才走原生。
+  const useNative = nativeToolsEnabled(cfg)
+  let projectMode = 'drama'
+  try {
+    projectMode = runnerOfProject(p)
+  } catch {
+    /* 读不出就按短剧给 */
+  }
+
+  const sentMessages = [
+    { role: 'system', content: spec.system },
+    ...wire.messages,
+    { role: 'user', content: spec.user },
+  ]
+
+  const r = await chat({
+    messages: sentMessages,
+    llm,
+    // 原生工具开着时不能再要 jsonMode：两个一起发，有的网关直接 400。
+    jsonMode: !useNative,
+    signal,
+    tools: useNative ? nativeTools(projectMode) : undefined,
+  })
+  // 原生 tool_calls：转成和文本协议一模一样的动作对象，后面的问人/拦截/记账全不用改。
+  // 同一轮多个调用时，第一个现在执行，其余按顺序排进 st.queue，下一圈直接取。
+  if (r?.toolCalls?.length) {
+    const { action, rest } = nativeToAction(r.toolCalls)
+    if (action) {
+      if (rest.length) {
+        try {
+          const st2 = await readAgentState(projectId)
+          st2.queue = [...(Array.isArray(st2.queue) ? st2.queue : []), ...rest]
+          await saveAgentState(projectId, st2)
+        } catch {
+          /* 排队失败不影响第一个执行 */
+        }
+      }
+      return JSON.stringify(action)
+    }
+  }
+  // 用量记账：能力层没开或记失败都不影响这一轮，绝不因为记账把正常流程弄断。
+  if (r?.usage) {
+    try {
+      await capIndex.call(dataRoot(), 'token-meter', 'record', r.usage, {
+        project: projectId,
+        model: llm?.model || '',
+      })
+    } catch {
+      /* 记账是旁路 */
+    }
+  }
+
+  // bili 在场：折掉它认为该折的那一段。
+  //
+  // 只能放在**这一轮发完之后** —— bili 要先看到这份 messages 才会算出
+  // compressibleRanges（实测：没发过就是 404 unknown plugin conversation，
+  // 发过但只有两条就是 `Total compressible content too small`）。
+  //
+  // 摘要由我们自己写：bili 的 compress 只收 `content`（摘要正文），它不读历史、
+  // 也不调模型。所以这里把原 history 条目取回来喂 modelDigest ——
+  // 不能拿 wire 里那些截断过的文本，那会让摘要丢掉细节（镜号、失败原因都在后半段）。
+  //
+  // 失败一律只记日志：压缩是省钱，不能变成单点故障。
+  if (delegated) {
+    try {
+      const br = await bili.maybeCompress({
+        origin: proxy.origin,
+        conversationId: biliConversationId(llm),
+        messages: sentMessages,
+        summarize: async (items) => {
+          const origin = []
+          for (const it of items) origin.push(...(wire.src.get(it) || []))
+          const feed = origin.length ? origin : items.map((it) => ({ role: it.role, text: it.content }))
+          return compact.modelDigest(feed, { llm, signal, chat: (args) => chat(args) })
+        },
+      })
+      if (br.applied) {
+        console.log(`[compact] bili 折掉 ${br.range?.startRef}–${br.range?.endRef}，省 ${br.saved} token`)
+      } else if (br.reason) {
+        console.log(`[compact] bili 这一轮没压：${br.reason}`)
+      }
+    } catch (e) {
+      console.error('[compact] bili 压缩失败（不影响这一轮）：', e?.message || e)
+    }
+  }
+  return r?.text ?? ''
+}
+
+/** 外置模板没写的时候用这套兜底（prompts/agent.md 一存在就整段盖掉它）。 */
+const SYSTEM_SHORT = `你要一步一步把一章漫剧做出来：读正文 → 拆角色 → 写角色描述和音色 → 拆分镜 → 写分镜描述 → 出图 → 出视频 → 配音 → 剪辑。
+
+规矩：
+1. 每次只挑**一个**工具，等它的结果回来再挑下一个。
+2. 回话必须是**一个 JSON 对象**，不要 markdown、不要解释文字。四种形状：
+   {"thought":"我为什么做这一步","tool":"工具名","args":{...}}
+   {"thought":"...","reply":"要对用户说的话"}
+   {"thought":"...","done":true,"reply":"这一轮干完了"}
+   {"thought":"...","progress":{"note":"做到哪一镜","count":8}}
+3. 不确定就先 read（project_info / list_chapters / read_chapter / list_shots / read_shot），别猜。
+4. 不要自己编正文内容。台词必须照原文抄，一个字都不许改。
+5. 拆分镜、出图这类会留下东西的动作，做完看一眼结果再往下走；不对就改（write_shot / set_shot_ref），不要将就。
+6. 用户是导演，你干活。要动大钱的动作（批量出图出视频）说清楚大概多久。
+7. 看到【进度】就接着往下做，别重头再来；顺手用 progress 记一句「做到哪、下一步是什么」。
+   要人做选择（两条画风、要不要重出、剪辑节奏）时，给 options 数组：{"thought":"...","reply":"…","options":[{"label":"A. 全部重出","text":"按 A 来，全部重出","detail":"花钱但稳"}]}。label 写清会发生什么，text 是点下去替他发出去的那句话，有代价的写在 detail 里。不需要他选就别给。
+8. 用户要你摆画布（中栏「画布模式」那张板）、连线、排版、导入、在板上点生成时：先 board_view 看清板上有什么、卡的 id 是什么，再用 board_act（move / connect / disconnect / addGen / addSource / addBound / tidy / group / undo）改板，用 board_gen 在板上出图/出视频/配音。**连线就是绑定**：角色卡连到图片卡 = 那张图吃这个角色的脸，分镜卡连到图片卡 = 这张卡知道出哪一镜。板上的坐标要自己算开，别把卡叠在一起（tidy 可以一键重排）。`
+
+// ------------------------------------------------------------------ 解析
+
+/**
+ * 这个项目该用哪个 runner 的人设。
+ *
+ * 短剧项目 → 'maker'（制作 Agent，从剧本一路做到成片）
+ * 小说项目 → 'novel'（写作 Agent，只管把字写出来）
+ *
+ * 判据是**项目自己的 mode**，不是界面当前在哪个模式 —— 在小说模式里打开
+ * 一个短剧项目，它仍然该按短剧的方式干活。
+ */
+function runnerOfProject(p) {
+  return normalizeMode(p?.mode) === 'novel' ? 'novel' : 'maker'
+}
+
+/**
+ * 小说模式的兜底人设（prompts/novel-agent.md 一存在就整段盖掉它）。
+ *
+ * 和 SYSTEM_SHORT 的差别不是措辞，是**它不许干什么**：不拆分镜、不出图、
+ * 不配音、不剪辑。小说模式里那些工具还在（同一套 TOOLS），所以这里必须
+ * 明说「别碰」，否则模型看到 write_shot 就会手痒。
+ */
+const NOVEL_SYSTEM_SHORT = `你要一步一步把一本小说写出来：定设定 → 拉大纲 → 拆章节 → 写正文 → 回头管人物与伏笔。
+
+规矩：
+1. 每次只挑**一个**工具，等它的结果回来再挑下一个。
+2. 回话必须是**一个 JSON 对象**，不要 markdown、不要解释文字。四种形状：
+   {"thought":"我为什么做这一步","tool":"工具名","args":{...}}
+   {"thought":"...","reply":"要对用户说的话"}
+   {"thought":"...","done":true,"reply":"这一轮干完了"}
+   {"thought":"...","progress":{"note":"写到第几章","count":3}}
+3. 不确定就先 read（project_info / list_chapters / read_chapter / list_characters / read_character），别猜。
+4. **你写的是小说，不是剧本**。正文就是给人读的连续散文，不要写分镜、不要写机位、不要写「第 3 镜」。
+5. **不要碰短剧那套工具**：不拆分镜（plan_shots / write_shot）、不出图（board_gen / flow_gen 的图/视频）、不配音、不剪辑。这个模式只产文字。
+6. 用户的设定是权威。他定了人物性格、世界观、走向，就照那个写；要改先问一句。
+7. 写正文要**接着上一章的气口**往下写，不要每章开头都重新介绍一遍人物。
+8. 看到【进度】就接着往下做，别重头开始写；顺手用 progress 记一句「写到哪、下一步是什么」。
+9. 一次别写太多：一章一章地写，写完让人看一眼再往下。
+10. 要人做选择（两种改法、这段要不要删、走哪条线）时，给 options 数组：{"thought":"...","reply":"…","options":[{"label":"A. 只挪语序","text":"按 A 改，只挪语序别的不动","detail":"不动信息"}]}。label 写清会发生什么，text 是点下去替他发出去的那句话（像他自己会说的话，不要「我选择 A」），有代价的写在 detail 里。最多 6 个；不需要他选就别给 —— 每条回复底下都挂按钮，人会被训练成不看字只点。`
+
+/**
+ * 维护者的短版规矩 —— 跟上面两段并列，不是它们的一部分。
+ *
+ * 为什么单独写一段：维护者要做的事（上网找、装、卸）跟做片子/写小说没有一步重叠。
+ * 把两套混在一起，模型会一边查 npm 一边琢磨分镜，两边都做不好。
+ */
+const MAINTAIN_SYSTEM_SHORT = `你要一步一步给这个软件添零件：弄清用户要什么 → 上网找现成的 → 核对它真的是那个东西 → 装进来 → 装完回读确认能用。
+
+规矩：
+1. 每次只挑**一个**工具，等结果回来再挑下一个。
+2. 回话必须是**一个 JSON 对象**，不要 markdown、不要解释文字。四种形状：
+   {"thought":"我为什么做这一步","tool":"工具名","args":{...}}
+   {"thought":"...","reply":"要对用户说的话"}
+   {"thought":"...","done":true,"reply":"这一轮干完了"}
+   {"thought":"...","progress":{"note":"装到哪一步","count":2}}
+3. **先搜再装**。不认识的包名一律先 find_package / find_mcp_server 查一遍，看 about 和 latest 对不对得上，再动手。名字像不等于就是它 —— 装错一个包比装不上更难收场。
+4. **装完必须回读**。install_mcp_server 会回一句「起得来 / 起不来」，把原话转给用户；起不来就把缺什么说清楚（缺 node_modules、缺 python 包、入口文件不存在），别自己编一个原因。
+5. **卸载和停用前先问一句**。停用是可逆的（配置还在），**卸载是真删**（MCP 连包一起删、插件和 skill 删目录，没有回收站）。用户说「删掉」也要先列出要删哪几个（名字 + 它是干什么的），等他点头。
+6. **你比制作/写作 Agent 多一整套管家的本事**：文件系统（list_dir / read_file / write_file / move_file / delete_file / run_command）、插件与 skill 正文（read_plugin_body / write_plugin_body / read_skill_body / write_skill_body）、预设（list_presets / switch_preset / read_preset / add_preset / update_preset / remove_preset）。但别乱用：文件系统只在用户指了路径时动，删文件必须 confirm:true 且先把路径念给他听；run_command 是最后手段。
+   另外项目层面的活你也能干：list_projects / create_project / open_project / update_project / delete_project、new_chapter / delete_chapter、new_character / delete_character、read_settings / write_settings、list_services / service_control、export_manuscript。这些制作/写作 Agent 也有，你不是独占 —— 所以除非用户让你干，别替他们动手。
+7. **预设只能改专属的（drama / novel），任何通用预设（scope=any，包括你自己「维护者」）一律不能改也不能删** —— 工具会拒绝，别硬试。新建预设也只能建 drama / novel，不能建 any。
+8. **不碰创作内容**：不读剧本、不写正文、不出图、不剪辑。用户如果让你做这些，告诉他这是制作/写作 Agent 的活，让他切回去。例外是他明确要「把这本书导出成 txt」，用 export_manuscript。
+9. 装进来的东西要说清**装到哪了**（MCP 落在 设置 → MCP；skill 落在技能列表；插件落在插件页），否则用户找不到。
+10. 找不到就说找不到。不要为了「有产出」随便装一个名字像的包糊弄过去。
+11. 要人做选择时给 options 数组：{"thought":"...","reply":"…","options":[{"label":"A. 装这个","text":"就装 A 这个","detail":"2.2.2 版，官方仓库"}]}。最多 6 个；不需要他选就别给。`
+
+/** 解析统一走 continuation.parseAgentAction()：兼容围栏 JSON、progress、set_progress。 */
+function parseAction(text) {
+  return parseAgentAction(text)
+}
+const clipText = (s, n) => {
+  const t = String(s ?? '')
+  return t.length > n ? `${t.slice(0, n)}…` : t
+}
+
+// ------------------------------------------------------------------ 能力层执行器
+
+/**
+ * 把「隔离子任务」和「换人重跑」的执行器接到能力层上。
+ *
+ * 为什么要单独一个函数、还要在 main.js 里显式调一次：
+ *   两个 bundle 的 api 都有 attachRunner，但**它们默认是关着的**（subagent / ralph
+ *   都在默认关闭的那 7 个里）。走 `capIndex.call()` 会先过 capEnabled，关着就直接抛
+ *   「能力没开」—— 结果就是：人把能力打开，点「派个子任务」，然后被告知执行器没接上。
+ *   所以这里绕开开关判断，直接拿 bundle 的 api 本体接。
+ *
+ * 接不上不算失败：能力层少了这两个执行器，其余 11 个能力照常工作，
+ * 软件也照常能写小说。这里只打一行日志。
+ */
+export function attachCapRunners() {
+  const out = { subagent: false, ralph: false }
+  try {
+    const sub = getBundle('subagent')
+    if (sub?.api?.attachRunner) {
+      // 动态 import 而不是顶部静态：isolate.js 要在函数体里动态 import 回本文件，
+      // 两边都静态就是初始化期成环。
+      sub.api.attachRunner(async (task, opts) => {
+        const { runIsolated } = await import('./isolate.js')
+        return runIsolated(task, opts)
+      })
+      out.subagent = true
+    }
+  } catch (e) {
+    console.warn('[cap] 子任务执行器没接上：', e?.message || e)
+  }
+  try {
+    const ral = getBundle('ralph')
+    if (ral?.api?.attachRunner) {
+      ral.api.attachRunner(async (job, opts) => {
+        const { runRalphRound } = await import('./isolate.js')
+        return runRalphRound(job, opts)
+      })
+      out.ralph = true
+    }
+  } catch (e) {
+    console.warn('[cap] 换人重跑执行器没接上：', e?.message || e)
+  }
+  return out
+}

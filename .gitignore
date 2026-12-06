@@ -1,0 +1,242 @@
+# ───────────────────────────── 许愿台 · 提交前必看 ─────────────────────────────
+# 这个仓库要公开，所以「跑起来才会产生的东西」一律不进版本库。
+#
+# 2026-12-05 审计补漏：原来的规则只写了 *.bak / *.bak[0-9]* / _*.json，
+# 而实际落盘的文件名是 *.bak-<词>、*.bak.js、_*（任意扩展名）、.tmp-*、
+# tests_*.txt。用 `git check-ignore` 逐条验证过，下面标「审计」的几段是补的。
+
+# 本机的账号、密钥、登录态、历史记录
+userdata/
+!userdata/.gitkeep
+server/data/
+server/config.json
+server/*.log
+*.key
+*.pem
+# 2026-12-06 审计：签名证书与私钥绝不能进公开仓库 —— pfx 里带着私钥，
+# 谁拿到都能冒充「许愿台」签名发假安装包。密码文件同理。
+*.pfx
+*.p12
+*.cer
+*.crt
+pfx-password.txt
+*pfx-password*
+.cookies*
+cookies.txt
+# 审计：账号库与抓到的凭据散落在根目录，原来没覆盖
+dreamina-accounts.json
+kling-accounts.json
+*accounts.json
+_h.json
+_sk.txt
+_sids.json
+_cfg_doubao.txt
+_cfg_hits.txt
+_heal_sids.mjs
+_restore_sids.mjs
+_sids.mjs
+
+# 依赖与构建产物
+node_modules/
+dist/
+dist-check/
+dist-final/
+dist-*/
+dist-verify/
+# 2026-12-06 审计：原来是 build/ 一行，把整个目录都忽略了 —— 但 build/icon.ico
+# 是打包时 electron-builder 要读的图标（package.json 的 build.win.icon 指着它）。
+# 别人 clone 下来一打包就报「找不到图标」，装出来的 exe 是个白方块。
+# 改成只忽略目录里的东西，再把三个图标文件放回来。
+build/*
+!build/icon.ico
+!build/icon.png
+!build/icon-preview.png
+out/
+vendor/*/node_modules/
+
+# 浏览器自动化档案（含登录 cookie，绝不能提交）
+_klprofile/
+_klgen/
+_klchrome/
+_dvprofile/
+_msprofile/
+_mschrome2/
+_msjunction/
+_bsprofile/
+_doubao-profile/
+*.profile/
+
+# 模型权重、生成结果、临时素材
+models/
+# ComyFlash/models/ 里只有一份配置文件（没有权重），它是本地引擎的默认配置，
+# 缺了它 core.py 的 load_config() 会直接抛「找不到模型配置」，引擎起不来。
+# 所以这里把它单独放出来：目录放行，里面的权重仍然忽略，只留 json。
+!ComyFlash/models/
+ComyFlash/models/*
+# config.json 是「这台机器」的配置，写着自己的盘符与模型目录，不进公开仓库；
+# 仓库里只留 config.example.json 当模板，core/comyflash.js 打包后优先复制
+# config.json，找不到就退回 example。
+# !ComyFlash/models/config.json
+!ComyFlash/models/config.example.json
+ComfyUI/
+FramePack/
+output/
+canvas-out/
+captcha-cells/
+demo-video/
+promo/
+_ltx_out/
+_zimg_shots/
+_shots/
+.shots/
+_logo/
+_dl/
+_wk/
+_tmp_bili/
+_tmp-char-dump/
+.bench-out/
+_verify_out/
+_verify_ecosystem_out/
+_c01_*
+_backup*
+备份prompt/
+
+# 本地虚拟环境
+.venv/
+.venv-*/
+venv/
+
+# 调试脚本与探针（含本机绝对路径，不进公开仓库）
+_probe/
+_probe1/
+_probe2/
+_probe3/
+_probe_app/
+.probe/
+
+# 审计：根目录的一次性调试脚本 —— 任意扩展名，不只 json
+# 只锚定根目录：data/mg-style-docs/_公共函数.js 这类真实源码不能被误伤
+/_*
+# 审计：本机启动脚本写死了 D:\mcp-stack 之类的路径
+# 启动漫剧工坊.cmd 用的是 %~dp0（相对本目录），是给用户的那份，要留
+/启动全部服务.cmd
+/启动账号服务.cmd
+/停止全部服务.cmd
+# 2026-12-06 审计：snapshot.cmd 已改成纯 ASCII + %~dp0 相对路径，
+# 是「开软件前自动备份数据」的入口，必须随仓库发出去（原来被排除，
+# 克隆者永远没有自动备份）。
+# 审计：注册/探测报告里有 D:\ComfyUI 这类本机路径
+ComfyFlash/register-report*.json
+ComfyFlash/*.log
+
+# 杂项
+__pycache__/
+*.pyc
+_*.json
+!package.json
+!package-lock.json
+!tsconfig*.json
+!*.schema.json
+# 审计：实际文件名是 main.js.bak-billion / preload.mjs.bak2 / AGENTS.md.v2.bak.md
+*.bak
+*.bak[0-9]*
+*.bak-*
+*.bak.*
+.bak/
+# 2026-12-05：235 个 .bak* 已从 core/renderer/prompts 归档到 _bak_archive/（本机备份，不进库）
+/_bak_archive/
+*.tmp
+.tmp-*
+tests_out.txt
+tests_err.txt
+*.log
+!.gitkeep
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+
+# 审计（2026-12-05）：凭据与登录态文件。本机的 ~/.dsh/.credentials.yaml 不在仓库里，
+# 但复制项目/打包时很容易被顺手拷进来，一旦进版本库就等于把账号明文发出去。
+.credentials.yaml
+.credentials.yml
+*.credentials.yaml
+*credentials.json
+*.bak-loomy-*
+*.bak-cline-*
+*.bak-minimax-*
+*.bak-raccoon-*
+*.bak-trae-*
+*.bak-workbuddy-*
+*.bak-manju-*
+
+# 2026-12-05 审计：.dsh 是 DSH 本机工作区状态（记忆库、skill 副本、plan），
+# 实测 42MB/2451 文件，绝不能进公开库
+/.dsh/
+
+# 2026-12-05 审计（发布准备）：以下目录与软件运行无关，且体积巨大或属本机工具链残留，
+# 源码里没有任何非注释引用（已用 grep 逐个核对），全部排除出公开仓库。
+#
+# 即梦无限/ —— 4699.3MB / 83 文件，14 个单文件超 100MB（GitHub 单文件上限），
+#   最大 538.77MB 的关键词记录表。属本机素材，与软件无关。
+/即梦无限/
+# ComfyFlash/ —— 59 文件 / 2.4MB，源码引用 0（同类目录 ComyFlash/ 有 39 处引用，必须保留，别搞混）
+/ComfyFlash/
+# refs/ —— 根目录这个只有一张 linkclick.jpg（390KB）。代码用的是 resolveLocal('refs','home')
+#   指向的配置路径和 <项目>/refs/ 子目录，跟根目录这个无关（core/gpt-sovits.js:32-33、core/tts.js:437）
+/refs/
+# kling-registrar/ —— 7 文件，源码引用 0
+/kling-registrar/
+# .dsh-vision-router/、.dsh-vision-toolkit/ —— DSH 视觉工具链的本机安装残留（7.1MB）
+/.dsh-vision-router/
+/.dsh-vision-toolkit/
+
+# 2026-12-05 审计（发布准备）：本机调试产物。
+#
+# .work/ —— 63.8MB / 126 文件，全是端到端测试的截图与日志（sheet_*.png、en-*.json、
+#   electron.log、fix*.mjs 等）。全仓 0 处引用。
+/.work/
+# scripts/ 下的四个输出目录 —— 合计 154.8MB，全是出图 A/B 对比与验证产物：
+#   _poc/ 133.5MB（213 文件）、_ab-out/ 13.3MB、_e2e-out/ 6.5MB、_probe-out/ 1.5MB。
+#   只排除这四个子目录，scripts/ 下的验证脚本本身（verify-*.mjs 等）保留进仓库。
+/scripts/_poc/
+/scripts/_ab-out/
+/scripts/_e2e-out/
+/scripts/_probe-out/
+# scripts/ 下的探针结果（含本机测到的接口响应）
+/scripts/probe-*.json
+/scripts/_e2e-server.log
+# 审计补漏（2026-12-06）：根目录 c01*.py 调试脚本写死了 C:\\Users\\Administrator 路径
+/c01*.py
+
+# ── 发布前补漏（2026-12-06）─────────────────────────────────────────
+# scripts/ 里三百多个是一次性开发脚本（探针 / 打补丁 / 截图 / 备份），多数写死了
+# 本机盘符（E:/AI短剧、D:/ComfyUI、C:/Users/Administrator），公开仓库不带出去。
+# 只放行被 README 与使用手册引用、且实测 0 处本机路径的 6 个。
+# 注意用 /scripts/* 而不是 /scripts/：目录整体排除后 git 不允许再放行里面的文件。
+/scripts/*
+!/scripts/make-icon.py
+!/scripts/pack-win.mjs
+!/scripts/smoke.mjs
+# snapshot.mjs 是「开软件前自动备份」的实现，snapshot.cmd 与 启动漫剧工坊.cmd
+# 都调它；实测 0 处本机路径（数据根走 core/data-root.js，备份落用户目录）。
+!/scripts/snapshot.mjs
+!/scripts/verify-single-chapter.mjs
+!/scripts/verify-chapter-digest.mjs
+!/scripts/canvas-gen.mjs
+
+# tools/ 是开发期预览页与探针（CDP 截图、splash 预览、会话意图打印），
+# 不进安装包，也不属于产品。
+/tools/
+
+# 开发过程记录，含 C:/Users/Administrator、E:/AI生成短剧前端 等本机路径
+/流程表.md
+/Live2D工厂-完整计划书.md
+
+# ComyFlash 的内部融合交付说明（写着本机模型盘布局），不进公开仓库
+/ComyFlash/融合交付说明.md
+/ComyFlash/PROVENANCE.md

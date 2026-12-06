@@ -1,0 +1,295 @@
+/* ============================================================ 启动动画
+ *
+ * 一屏：中间一圈进度环，环里是 logo，下面是名字和一句话。
+ *
+ * 为什么是「环」而不是横条：横条只能表示「有点事在发生」，环还能把 logo 框住，
+ * 让人第一眼看到的就是那枚星和那扇门 —— 软件的名字先记住，进度是次要的。
+ *
+ * 为什么进度是慢慢爬而不是按真实百分比：Electron 里没有能报进度的阶段
+ * （读配置、列项目都是毫秒级），硬编一个假百分比反而更假。所以做成
+ * 「缓爬到 78% 停住，真的好了再补到 100%」—— 它只承诺两件事：
+ * 在动、以及什么时候结束。
+ */
+
+/* 壳还没被 splash.js 填上时不挡路（万一脚本没跑，也不该是一片空白遮罩） */
+#splash:empty { display: none; }
+
+/* ---------- 四角藤蔓 ----------
+ *
+ * 几何和 --grow 的联动写在页面 head 里（首帧就要生效，不能等这张表）。
+ * 这里只管颜色和「怎么随 --grow 长出来」。
+ *
+ * 每一根 path 自带两个变量：--a 是它开始长的那一刻，--k 是它的速度
+ * （1/窗口宽度）。都按 --grow 的刻度写，由 splash-vine.js 算好塞在
+ * style 里。所以整屏藤蔓和中间那圈进度环共用一个时间轴 —— 环停在 78%
+ * 时藤蔓刚好长满，不会各跑各的。
+ *
+ * 为什么不用 keyframes：进度由 JS 的 setProgress() 写进 --grow，和环是
+ * 同一个数。用 CSS 动画自己跑一套时间轴，两边一定对不齐。
+ */
+.splash-vine {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: .9;
+  animation: vineIn .9s ease-out both;
+}
+.vine-stem path {
+  fill: none;
+  stroke: #8FA86B;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: calc(1 - clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1));
+}
+.vine-tendril path {
+  fill: none;
+  stroke: #A3BC80;
+  stroke-linecap: round;
+  opacity: .78;
+  stroke-dasharray: 1;
+  stroke-dashoffset: calc(1 - clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1));
+}
+.vine-leaf-a path {
+  fill: #A6C07E;
+  opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .95 * var(--lo, 1));
+}
+.vine-leaf-b path {
+  fill: #93B06A;
+  opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .95 * var(--lo, 1));
+}
+.vine-leaf-c path {
+  fill: #B9CE96;
+  opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .92 * var(--lo, 1));
+}
+
+/* 花：五瓣 + 花心。
+ *
+ * 花瓣的方位由外层 <g transform="rotate(72i)"> 决定，这里的 transform 只管
+ * 「花苞收拢 → 张开」那一段，两者不能写在同一层（CSS transform 会盖掉属性
+ * transform）。transform-origin: 0 0 是关键 —— 花瓣 path 的起点就是花心，
+ * 绕原点缩放才是「从心里长出来」，绕包围盒中心缩放会整朵平移。
+ *
+ * --p 是这一片自己的开花进度，由 --grow 与它自己的 --a/--k 算出来，所以开花
+ * 和藤蔓共用一条时间轴：藤长到那儿，花才开。--pc 是收拢时偏转的角度。 */
+.vine-flower .vp {
+  fill: #F7C6AE;
+  stroke: #D28762;
+  stroke-width: .55;
+  stroke-linejoin: round;
+  transform-box: view-box;
+  transform-origin: 0 0;
+  --p: clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1);
+  transform: rotate(calc(var(--pc, 0) * 1deg * (1 - var(--p))))
+             scale(calc(.16 + .84 * var(--p)));
+  opacity: calc(var(--p) * .95);
+}
+.vine-flower .vfc {
+  fill: #E8913F;
+  transform-box: view-box;
+  transform-origin: 0 0;
+  --p: clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1);
+  transform: scale(calc(.2 + .8 * var(--p)));
+  opacity: calc(var(--p) * .9);
+}
+
+:root[data-theme="dark"] .vine-stem path { stroke: #6E8A4F; }
+:root[data-theme="dark"] .vine-tendril path { stroke: #6D8A50; }
+:root[data-theme="dark"] .vine-leaf-a path { fill: #6E8C4E; }
+:root[data-theme="dark"] .vine-leaf-b path { fill: #5F7B42; }
+:root[data-theme="dark"] .vine-leaf-c path { fill: #82A05F; }
+:root[data-theme="dark"] .vine-flower .vp { fill: #EDB69C; stroke: #8E5E45; }
+:root[data-theme="dark"] .vine-flower .vfc { fill: #C87A38; }
+
+.splash {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  /* 先给一层不透明底，再叠渐变 —— 只用渐变会有半透明处，底下界面会透出来 */
+  background-color: var(--bg);
+  background-image: radial-gradient(120% 90% at 50% 12%, var(--bg-3) 0%, var(--bg) 42%, var(--bg-2) 100%);
+  /* 收尾要慢：藤蔓铺满整屏之后是「淡出」，不是「消失」。
+     0.85s 让人还能看见叶子在褪色，主页面从底下浮上来。
+     splash.js 里移除节点的定时器（900ms）必须大于这个数，否则会硬切。 */
+  transition: opacity .85s cubic-bezier(.4, 0, .2, 1), visibility .85s;
+}
+.splash.gone { opacity: 0; visibility: hidden; pointer-events: none; }
+
+/* 收尾时藤蔓比中间那圈走得早半拍：环和名字先撤，藤蔓留到最后，
+   看起来像「藤蔓褪去，露出桌面」，而不是「整块遮罩关灯」。 */
+.splash.gone .splash-ring,
+.splash.gone .splash-name,
+.splash.gone .splash-sub { opacity: 0; transition: opacity .3s ease; }
+.splash.gone .splash-vine {
+  /* 必须 animation: none —— vineIn 带 fill-mode: both，会把 opacity 一直
+     钉在 .9，transition 根本轮不到它。撤掉动画后 opacity 才能从 .9 走 0。 */
+  animation: none;
+  opacity: 0;
+  transition: opacity .75s ease .08s;
+}
+
+/* ---------- 环 + 环里的 logo ---------- */
+
+.splash-ring {
+  position: relative;
+  width: 172px;
+  height: 172px;
+  display: grid;
+  place-items: center;
+  animation: ringIn .5s cubic-bezier(.16, 1, .3, 1) both;
+}
+
+.splash-ring .ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  /* 从 12 点方向开始画，否则进度是从右边长出来的 */
+  transform: rotate(-90deg);
+  overflow: visible;
+}
+.splash-ring .ring-track {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 2;
+  opacity: .55;
+}
+.splash-ring .ring-bar {
+  fill: none;
+  stroke: url(#wishRingGrad);
+  stroke-width: 3.4;
+  stroke-linecap: round;
+  /* 周长在 splash.js 里按 r=78 算好写进 dashoffset，这里只给个初值 */
+  stroke-dasharray: 490.1;
+  stroke-dashoffset: 490.1;
+  transition: stroke-dashoffset .18s linear;
+}
+
+/* ---------- 环里的标 ----------
+ *
+ * 一枚位图 + 一层暖光晕。原图自己带柔光，所以这里不加 drop-shadow ——
+ * 影子会在浅色底上泛灰边，而它本来就在发光。
+ *
+ * 光晕是一块 radial-gradient 圆斑（.splash-glow），垫在 img 下面：
+ * 呼吸时只改 opacity / scale，不重采样像素，所以放大也不会出噪点。
+ */
+.splash-mark {
+  position: relative;
+  width: 104px;
+  height: 104px;
+  display: grid;
+  place-items: center;
+  /* 先整枚淡入并轻微放大落定（markIn），之后一直慢呼吸（markBreath）。
+     只有两段 —— 一张已经画好的插画，从零缩放会像「加载了一张图」，
+     从 .88 落定才像「它就长在这儿」。 */
+  animation: markIn .66s cubic-bezier(.16, 1, .3, 1) .1s both,
+             markBreath 4.6s ease-in-out 1s infinite;
+}
+.splash-mark img {
+  position: relative;
+  width: 104px;
+  height: 104px;
+  display: block;
+  /* 原图四周留了 8% 空白（见 .probe/make-logo2.py 的补方），这里缩放吃掉一点，
+     让视觉直径接近原来那枚 SVG 占的 104px 框 */
+  transform: scale(1.06);
+}
+.splash-glow {
+  position: absolute;
+  inset: -34px;
+  border-radius: 50%;
+  background: radial-gradient(50% 50% at 50% 50%,
+    rgba(255, 226, 168, .55) 0%,
+    rgba(255, 214, 140, .26) 46%,
+    rgba(255, 205, 130, 0) 100%);
+  pointer-events: none;
+  opacity: 0;
+  /* 光晕跟在标后面半拍起来，呼吸幅度更大一点 —— 看起来是「光在标后面慢慢亮」，
+     不是「标在闪」 */
+  animation: glowIn .8s ease-out .22s both,
+             glowBreath 4.6s ease-in-out 1.02s infinite;
+}
+
+/* ---------- 文字 ---------- */
+
+.splash-name {
+  margin-top: 26px;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: .28em;
+  text-indent: .28em;
+  color: var(--fg);
+  opacity: 0;
+  animation: riseIn .4s cubic-bezier(.16, 1, .3, 1) .5s forwards;
+}
+.splash-sub {
+  margin-top: 10px;
+  font-size: 12px;
+  letter-spacing: .12em;
+  color: var(--fg-3);
+  opacity: 0;
+  animation: riseIn .4s cubic-bezier(.16, 1, .3, 1) .62s forwards;
+}
+
+/* ---------- 关键帧 ---------- */
+
+@keyframes vineIn {
+  from { opacity: 0; }
+  to   { opacity: .9; }
+}
+@keyframes ringIn {
+  from { transform: scale(.9); opacity: 0; }
+  to   { transform: scale(1); opacity: 1; }
+}
+@keyframes fadeUp {
+  from { transform: translateY(5px); opacity: 0; }
+  to   { transform: translateY(0); opacity: 1; }
+}
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes markIn {
+  from { transform: scale(.88); opacity: 0; }
+  to   { transform: scale(1); opacity: 1; }
+}
+@keyframes markBreath {
+  0%, 100% { transform: scale(1); }
+  50%      { transform: scale(1.022); }
+}
+@keyframes glowIn {
+  from { opacity: 0; transform: scale(.86); }
+  to   { opacity: 1; transform: scale(1); }
+}
+@keyframes glowBreath {
+  0%, 100% { opacity: .74; transform: scale(.97); }
+  50%      { opacity: 1; transform: scale(1.05); }
+}
+@keyframes riseIn {
+  from { transform: translateY(10px); opacity: 0; }
+  to   { transform: translateY(0); opacity: 1; }
+}
+
+/* 偏好减少动效的用户：只留「在动」的最低限，不要缩放和旋转 */
+@media (prefers-reduced-motion: reduce) {
+  .splash { transition: opacity .01ms; }
+  .splash-vine,
+  .splash-ring,
+  .splash-mark,
+  .splash-glow,
+  .splash-name,
+  .splash-sub {
+    animation: none !important;
+    opacity: 1;
+  }
+  /* 只还原「落定」那一下的缩放，别把 img 的 1.06 也抹了 */
+  .splash-mark,
+  .splash-glow { transform: none; }
+.splash-ring .ring-bar { transition: none; }
+}

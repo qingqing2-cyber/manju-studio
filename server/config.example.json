@@ -1,0 +1,29 @@
+{
+  "port": 7710,
+  "host": "127.0.0.1",
+  "dataDir": "./data",
+
+  "_说明": "host 写 127.0.0.1 只有本机能连；要给别的机器/手机用就改成 0.0.0.0 并配好 https 反代。",
+
+  "sessionDays": 30,
+  "codeTtlMinutes": 10,
+  "codeMaxAttempts": 5,
+  "resendCooldownSeconds": 60,
+  "maxCodesPerDay": 10,
+
+  "_trustProxy说明": "只有服务确实跑在 nginx / Caddy / Cloudflare 这类反向代理后面，才把它设成 true。设成 true 后限流按 X-Forwarded-For 里的客户端 IP 计；如果服务直接暴露在公网，攻击者可以自己伪造这个头换限流键，把所有限流绕过去。直接暴露时保持 false。",
+  "trustProxy": false,
+
+  "mail": {
+    "_说明": "transport 选 console 时验证码只打在服务端控制台（本机自用、调试用）。要真发信选 smtp 并填下面四项。",
+    "transport": "console",
+    "from": "许愿台 <no-reply@example.com>",
+    "smtp": {
+      "host": "smtp.qq.com",
+      "port": 465,
+      "secure": true,
+      "user": "",
+      "pass": ""
+    }
+  }
+}

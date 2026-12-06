@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' manju: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>项目画布 · 许愿台</title>
+  <!-- 主题要先落定再上色：原来这里写死 data-theme="light"，主界面切深色后
+       画布窗口仍是米色，两个窗口摆在一起像两个软件。theme-boot.js 读的是
+       主界面同一个 localStorage 键（manju.theme），所以会跟着一起变。 -->
+  <script src="error-guard.js"></script>
+  <script src="theme-boot.js"></script>
+  <!-- 必须先引主样式：下面那段 <style> 里的 --cv-bg 之类都是 var(--bg) 的间接变量，
+       主样式没加载时 --bg/--fg/--line/--accent 全是空值，整张画布会退化成黑白，
+       节点渲染成纯黑方块（2026-11-27 用户截图就是这个）。 -->
+  <link rel="stylesheet" href="style.css" />
+  <style>
+    :root {
+      --cv-bg: var(--bg);
+      --cv-grid: var(--line);
+      --cv-grid-2: var(--line-2);
+      --cv-node: var(--bg-3);
+      --cv-line: var(--line-2);
+    }
+    html, body { height: 100%; margin: 0; overflow: hidden; }
+    body {
+      background: var(--bg); color: var(--fg);
+      font: 14px/1.6 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+      display: flex; flex-direction: column;
+    }
+
+    /* ---------- 顶栏 ---------- */
+    .cv-head {
+      display: flex; align-items: center; gap: 12px;
+      padding: 10px 16px; border-bottom: 1px solid var(--line);
+      background: var(--bg-2); flex: 0 0 auto;
+    }
+    .cv-head h1 { margin: 0; font-size: 15px; font-weight: 700; white-space: nowrap; }
+    .cv-head .cv-sub { color: var(--fg-2); font-size: 12px; white-space: nowrap; }
+    .cv-head .cv-gap { flex: 1 1 auto; }
+    .cv-chip {
+      border: 1px solid var(--line-2); border-radius: 999px;
+      background: var(--bg-3); padding: 2px 9px; font-size: 11.5px; color: var(--fg-2);
+      white-space: nowrap;
+    }
+    .cv-chip.ok { color: var(--ok); border-color: var(--ok); }
+    .cv-chip.bad { color: var(--err); border-color: var(--err); }
+    .cv-btn {
+      appearance: none; cursor: pointer; white-space: nowrap;
+      background: var(--bg-3); color: var(--fg);
+      border: 1px solid var(--line-2); border-radius: 8px;
+      padding: 5px 11px; font: inherit; font-size: 12.5px;
+    }
+    .cv-btn:hover { background: var(--mat); }
+    .cv-btn:active { transform: translateY(1px); }
+    .cv-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .cv-btn.primary:hover { background: var(--accent-2); }
+
+    /* ---------- 三栏 ---------- */
+    .cv-body { flex: 1 1 auto; display: flex; min-height: 0; }
+
+    .cv-left {
+      flex: 0 0 220px; min-width: 0; overflow: auto;
+      border-right: 1px solid var(--line); background: var(--bg-2);
+      padding: 10px 8px;
+    }
+    .cv-left h2 { margin: 4px 6px 8px; font-size: 12px; color: var(--fg-2); letter-spacing: .08em; }
+    .cv-tree { list-style: none; margin: 0; padding: 0; }
+    .cv-tree li {
+      padding: 5px 8px; border-radius: 7px; cursor: pointer;
+      font-size: 12.5px; color: var(--fg-2);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .cv-tree li:hover { background: var(--mat); color: var(--fg); }
+    .cv-tree li.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    .cv-tree li .n { color: var(--fg-3); font-size: 11px; margin-left: 4px; }
+
+    .cv-stage { flex: 1 1 auto; position: relative; min-width: 0; overflow: hidden; }
+    #cv-svg { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+    #cv-svg.panning { cursor: grabbing; }
+
+    .cv-right {
+      flex: 0 0 300px; min-width: 0; overflow: auto;
+      border-left: 1px solid var(--line); background: var(--bg-2);
+      padding: 12px 14px;
+    }
+    .cv-right h2 { margin: 0 0 8px; font-size: 12px; color: var(--fg-2); letter-spacing: .08em; }
+    .cv-right .cv-kv { font-size: 12.5px; line-height: 1.9; color: var(--fg-2); }
+    .cv-right .cv-kv b { color: var(--fg); font-weight: 600; }
+    .cv-right .cv-empty { color: var(--fg-3); font-size: 12.5px; }
+
+    /* ---------- SVG 里的元素 ---------- */
+    .cv-node-box { stroke-width: 1.5; rx: 10; }
+    .cv-node-label { font-size: 12px; fill: var(--fg); pointer-events: none; }
+    .cv-node-sub { font-size: 10.5px; fill: var(--fg-3); pointer-events: none; }
+    .cv-node { cursor: move; }
+    .cv-node:hover .cv-node-box { stroke: var(--accent); }
+    .cv-node.sel .cv-node-box { stroke: var(--accent); stroke-width: 2.5; }
+    /* 多选时再区分一个「主选中」：右栏详情看的是它，拖起来整组一起动。 */
+    .cv-node.sel.primary .cv-node-box { stroke-width: 3.2; fill: var(--accent-soft); }
+    .cv-node.pinned .cv-node-box { stroke-dasharray: 5 3; }
+
+    .cv-edge { fill: none; stroke: var(--cv-line); stroke-width: 1.6; }
+    .cv-edge.casts { stroke-dasharray: 6 4; stroke: var(--accent-line); }
+    .cv-edge.sel { stroke: var(--accent); stroke-width: 2.4; }
+
+    .cv-port {
+      fill: var(--bg-3); stroke: var(--accent); stroke-width: 1.4;
+      opacity: 0; cursor: crosshair;
+    }
+    .cv-node:hover .cv-port { opacity: 1; }
+
+    .cv-note { stroke-width: 1.4; }
+    .cv-note-text { font-size: 11.5px; fill: var(--fg); pointer-events: none; }
+    .cv-group { fill: none; stroke-width: 1.6; stroke-dasharray: 8 5; }
+    .cv-group-label { font-size: 11.5px; fill: var(--fg-2); pointer-events: none; }
+
+    .cv-marquee { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1; opacity: .45; }
+
+    /* ---------- 小地图 ---------- */
+    .cv-mini {
+      position: absolute; right: 12px; bottom: 12px;
+      width: 190px; height: 130px;
+      background: var(--bg-3); border: 1px solid var(--line-2);
+      border-radius: 10px; box-shadow: var(--shadow); overflow: hidden;
+    }
+    .cv-mini svg { display: block; width: 100%; height: 100%; }
+
+    /* ---------- 右键菜单 ---------- */
+    .cv-menu {
+      position: absolute; z-index: 30; min-width: 168px;
+      background: var(--bg-3); border: 1px solid var(--line-2);
+      border-radius: 10px; box-shadow: var(--shadow); padding: 5px;
+    }
+    .cv-menu button {
+      display: block; width: 100%; text-align: left;
+      background: none; border: 0; border-radius: 7px;
+      padding: 7px 10px; font: inherit; font-size: 12.5px;
+      color: var(--fg); cursor: pointer;
+    }
+    .cv-menu button:hover { background: var(--mat); }
+    .cv-menu button:disabled { color: var(--fg-3); cursor: default; }
+    .cv-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
+
+    /* ---------- 提示条 ---------- */
+    .cv-toast {
+      position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%);
+      max-width: 70%; padding: 8px 16px; border-radius: 999px;
+      background: var(--fg); color: var(--bg); font-size: 12.5px;
+      box-shadow: var(--shadow); opacity: 0; pointer-events: none;
+      transition: opacity .18s ease;
+    }
+    .cv-toast.on { opacity: .95; }
+    .cv-toast.bad { background: var(--err); color: #fff; }
+
+    .cv-hint {
+      position: absolute; left: 12px; bottom: 12px;
+      font-size: 11.5px; color: var(--fg-3); pointer-events: none;
+      background: var(--bg-3); border: 1px solid var(--line);
+      border-radius: 8px; padding: 4px 9px;
+    }
+  </style>
+</head>
+<body>
+  <header class="cv-head">
+    <h1 id="cv-title">项目画布</h1>
+    <span id="cv-sub" class="cv-sub">正在读取…</span>
+    <span class="cv-gap"></span>
+    <span id="cv-stat" class="cv-chip">—</span>
+    <span id="cv-state" class="cv-chip ok">本地 · 零余额</span>
+    <button id="cv-fit" class="cv-btn" type="button">适应窗口</button>
+    <button id="cv-reset" class="cv-btn" type="button">重新排布</button>
+    <button id="cv-close" class="cv-btn" type="button">关掉窗口</button>
+  </header>
+
+  <div class="cv-body">
+    <aside class="cv-left">
+      <h2>章节</h2>
+      <ul id="cv-tree" class="cv-tree"></ul>
+    </aside>
+
+    <main class="cv-stage" id="cv-stage">
+      <svg id="cv-svg"></svg>
+      <div class="cv-mini"><svg id="cv-mini-svg"></svg></div>
+      <div id="cv-hint" class="cv-hint">滚轮缩放 · 空白拖动平移 · 拖节点摆位置 · 从节点右侧圆点拉线连角色</div>
+      <div id="cv-toast" class="cv-toast"></div>
+    </main>
+
+    <aside class="cv-right">
+      <h2>选中</h2>
+      <div id="cv-inspect" class="cv-empty">在画布上点一个节点看看。</div>
+    </aside>
+  </div>
+
+  <script type="module" src="canvas.js"></script>
+</body>
+</html>

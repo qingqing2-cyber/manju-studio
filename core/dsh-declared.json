@@ -1,0 +1,336 @@
+{
+  "group/ds4.1f": {
+    "high": "high"
+  },
+  "group/kimi3.1p": {
+    "high": "high"
+  },
+  "group/hy": {
+    "low": "low",
+    "high": "high"
+  },
+  "group/group": {
+    "high": "high"
+  },
+  "group/group-5": {
+    "low": "low",
+    "high": "high"
+  },
+  "nvidia/minimaxai/minimax-m3.1-flash": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "nvidia/mistralai/mistral-large-4-1t-a52b": {
+    "off": "none",
+    "high": "high"
+  },
+  "nvidia/moonshotai/kimi-k3.1-pro": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "nvidia/nvidia/nemotron-3-ultra-550b-a55b": {
+    "off": "none",
+    "medium": "medium",
+    "high": "high"
+  },
+  "nvidia/stepfun-ai/step-5-preview": {
+    "off": "none",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "nvidia/z-ai/glm-5.3-flash": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "tencent-cloud/hy4-flash": {
+    "off": "none",
+    "high": "high"
+  },
+  "tencent-cloud/hy4": {
+    "off": "none",
+    "high": "high"
+  },
+  "tencent-cloud/deepseek-v4.1-flash": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "tencent-cloud/deepseek-v4.1-flash-1017": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "workbuddy/hy4flash-free": {
+    "high": "high"
+  },
+  "workbuddy/deepseek-v4.1-flash": {
+    "off": "none",
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "workbuddy-ai/hy4flash-free": {
+    "high": "high"
+  },
+  "workbuddy-ai/deepseek-v4.1-flash-sg": {
+    "off": "none",
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "trae-cn/deepseek-v4.1-flash-max": {
+    "low": "low",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "trae-cn/kimi-k3-auto-max": {
+    "low": "low",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "opencode-zen-free/seaglass-alpha-free": {
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "opencode-zen-free/muse-spark-1.3-contributor-free": {
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh"
+  },
+  "opencode-zen-free/space-bunny-free": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "opencode-zen-free/step-5-preview-free": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "opencode-zen-free/cat-jam-free": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "opencode-zen-free/deepseek-v4.1-flash-free": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "opencode-zen-free/flint-40b-free": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "opencode-zen-free/nemotron-3.5-super-vl-free": {
+    "off": "none",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh"
+  },
+  "opencode-zen-free/nemotron-3.5-lightning-free": {
+    "off": "none",
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "opencode-zen-free/hy4-flash-free": {
+    "off": "none",
+    "high": "high"
+  },
+  "alysis/deepseek-flash": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "loomy/DeepSeek-V4.1-Flash": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "raccoon/sn-deepseek-v4-1-flash-1017": {
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "max": "max"
+  },
+  "raccoon/sn-kimi-k3-1-pro": {
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "max": "max"
+  },
+  "modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "modelscope/moonshotai/Kimi-K3.1-Pro": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "awsquick/fast": {
+    "off": "none",
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "groq/qwen/qwen3.8-27b": {
+    "off": "none",
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "groq/openai/gpt-oss-20b": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "groq/openai/gpt-oss-120b": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "groq/openai/gpt-oss-safeguard-20b": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "scnet/GLM-5.3-Flash": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "runcrate/deepseek-ai/DeepSeek-V4.1-Flash": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "runcrate/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "gpt-oss-20b/gpt-oss-20b": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "tx/hy4-flash": {
+    "off": "none",
+    "high": "high"
+  },
+  "tx/hy4": {
+    "off": "none",
+    "high": "high"
+  },
+  "tx/hy3": {
+    "off": "none",
+    "low": "low",
+    "high": "high"
+  },
+  "tx2/hy3": {
+    "off": "none",
+    "low": "low",
+    "high": "high"
+  },
+  "tx2/hy4": {
+    "off": "none",
+    "high": "high"
+  },
+  "tx2/hy4-flash": {
+    "off": "none",
+    "high": "high"
+  },
+  "qiniu/deepseek/deepseek-v4.1-flash-1017": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "howtofix/deepseek-v4.1-flash-1017": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "amd/DeepSeek-V4.1-Flash": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "intern-inkstone/deepseek-v4.1-flash-1017": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "intern-inkstone/kimi-k3.1-pro": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "autoclaw/zai_glm-5.4": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "autoclaw/zai_glm-5.3-flash": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "dumate/deepseek-v41-flash": {
+    "off": "none",
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "alysis/gpt-6-luna": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "kakouai/deepseek-v4.1-flash": {
+    "low": "low",
+    "high": "high",
+    "max": "max"
+  },
+  "minimax-code/MiniMax-M3.1-Flash": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max"
+  },
+  "alysis/claude-haiku-5-5": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  }
+}

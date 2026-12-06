@@ -1,0 +1,35 @@
+{
+  "_说明": "面板 / 容器部署用。复制成 config.json 即可；但更推荐只填环境变量（见下），config.json 保持本机默认值不动，这样同一份代码本机和面板都能跑。",
+
+  "_环境变量": {
+    "PORT": "面板分配的对外端口，服务必须监听这个值；设了它 HOST 会自动从 127.0.0.1 变成 0.0.0.0",
+    "HOST": "一般不用设；确实要绑别的地址才设",
+    "AUTH_ORIGIN": "浏览器调试时放行的来源，写完整 origin 如 https://xxx.noblehost.cc；不配就只放行本机",
+    "SMTP_HOST": "填了就把 mail.transport 自动切成 smtp",
+    "SMTP_PORT": "465 或 587",
+    "SMTP_USER": "邮箱账号",
+    "SMTP_PASS": "邮箱授权码（不是登录密码）",
+    "SMTP_FROM": "发件人显示名，如 许愿台 <no-reply@你的域名>"
+  },
+
+  "host": "0.0.0.0",
+  "dataDir": "./data",
+
+  "sessionDays": 30,
+  "codeTtlMinutes": 10,
+  "codeMaxAttempts": 5,
+  "resendCooldownSeconds": 60,
+  "maxCodesPerDay": 10,
+
+  "mail": {
+    "transport": "smtp",
+    "from": "许愿台 <no-reply@example.com>",
+    "smtp": {
+      "host": "smtp.qq.com",
+      "port": 465,
+      "secure": true,
+      "user": "",
+      "pass": ""
+    }
+  }
+}

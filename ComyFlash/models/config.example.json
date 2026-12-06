@@ -1,0 +1,42 @@
+{
+  "_说明": "这是 ComyFlash 本地引擎的配置模板。复制成同目录下的 config.json 再按自己的机器改。",
+  "_字段说明": {
+    "comfyui_root": "ComfyUI 的安装目录。引擎需要它来定位 comfy 库和默认的 models 目录。",
+    "comfyui_models_path": "ComfyUI 的 models 目录。model_dirs 里没写的类别会落到这里。",
+    "model_dirs": "四类权重的目录。可以写一个目录（字符串），也可以按顺序写多个（数组），引擎会依次找，第一个找到的胜出。权重分散在几块盘上时用数组。",
+    "device": "跑在哪张显卡上，cuda:0 是第 0 张。",
+    "dynamic_vram": "显存不够时自动腾挪，小显存卡建议开着。",
+    "vram_headroom_gb": "留多少显存余量给驱动/系统。",
+    "reserve_vram_gb": "每个模型之外额外预留的显存。",
+    "video_decode_offload": "视频解码放到 CPU 上做，省显存。",
+    "sage_attention": "注意力加速（需要显卡支持）。",
+    "fp16_accumulation": "半精度累加，更省显存，个别模型会掉质量。",
+    "disable_pinned_memory": "关掉锁页内存。内存紧张时打开。",
+    "disable_comfy_compiler": "关掉 torch 编译加速。首次跑很慢，之后更快；出问题就打开这一项。"
+  },
+  "comfyui_root": "D:/ComfyUI",
+  "comfyui_models_path": "D:/ComfyUI/models",
+  "device": "cuda:0",
+  "dynamic_vram": true,
+  "vram_headroom_gb": 0.1,
+  "reserve_vram_gb": 0.6,
+  "video_decode_offload": true,
+  "sage_attention": false,
+  "fp16_accumulation": false,
+  "disable_pinned_memory": false,
+  "disable_comfy_compiler": true,
+  "model_dirs": {
+    "diffusion_models": [
+      "D:/ComfyUI/models/diffusion_models"
+    ],
+    "text_encoders": [
+      "D:/ComfyUI/models/text_encoders"
+    ],
+    "vae": [
+      "D:/ComfyUI/models/vae"
+    ],
+    "loras": [
+      "D:/ComfyUI/models/loras"
+    ]
+  }
+}

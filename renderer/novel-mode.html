@@ -1,0 +1,1602 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' manju: data: blob:; media-src 'self' manju: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:*; frame-src http://127.0.0.1:* http://localhost:*;" />
+<title>小说模式 · 许愿台</title>
+<script src="error-guard.js"></script>
+<script src="theme-boot.js"></script>
+<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="novel-mode.css" />
+<link rel="stylesheet" href="splash.css" />
+  <link rel="preload" as="image" href="logo/mark-104.png" />
+  <style>
+    #splash:empty { display: none; }
+    #splash {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background-color: #FBF6EF;
+      background-image: radial-gradient(120% 90% at 50% 12%, #F6EEE2 0%, #FBF6EF 42%, #F3E9DC 100%);
+    }
+    html[data-theme="dark"] #splash {
+      background-color: #1A1614;
+      background-image: radial-gradient(120% 90% at 50% 12%, #241F1C 0%, #1A1614 42%, #201B18 100%);
+    }
+    #splash .splash-ring {
+      position: relative;
+      width: 172px;
+      height: 172px;
+      display: grid;
+      place-items: center;
+    }
+    #splash .ring {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      transform: rotate(-90deg);
+      overflow: visible;
+    }
+    #splash .ring-track { fill: none; stroke: #DCC9B4; stroke-width: 2; opacity: .55; }
+    #splash .ring-bar {
+      fill: none;
+      stroke: #E9A23B;
+      stroke-width: 3.4;
+      stroke-linecap: round;
+      stroke-dasharray: 490.1;
+      stroke-dashoffset: 470;
+    }
+    #splash .splash-mark {
+      position: relative;
+      width: 104px;
+      height: 104px;
+      display: grid;
+      place-items: center;
+    }
+    #splash .splash-mark img {
+      width: 104px;
+      height: 104px;
+      display: block;
+      transform: scale(1.06);
+    }
+    #splash .splash-name {
+      margin-top: 26px;
+      font-size: 21px;
+      font-weight: 600;
+      letter-spacing: .28em;
+      text-indent: .28em;
+      color: #3A2E24;
+    }
+    #splash .splash-sub {
+      margin-top: 10px;
+      font-size: 12px;
+      letter-spacing: .12em;
+      color: #8A7563;
+    }
+    html[data-theme="dark"] #splash .splash-name { color: #F0E7DC; }
+    html[data-theme="dark"] #splash .splash-sub { color: #A08E7C; }
+    html[data-theme="dark"] #splash .ring-track { stroke: #4A4038; }
+
+    /* 四角藤蔓。样式必须也在这里给一份：SVG 的 path 默认 fill 是黑色，
+       要是等 splash.css 才上色，首帧会看到一堆黑块。--grow 初值 0，
+       所以第一帧就是「藤蔓一根都没长」的干净画面。 */
+    #splash .splash-vine {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      opacity: .9;
+    }
+    #splash .vine-stem path {
+      fill: none;
+      stroke: #8FA86B;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      stroke-dasharray: 1;
+      stroke-dashoffset: calc(1 - clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1));
+    }
+    #splash .vine-tendril path {
+      fill: none;
+      stroke: #A3BC80;
+      stroke-linecap: round;
+      opacity: .78;
+      stroke-dasharray: 1;
+      stroke-dashoffset: calc(1 - clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1));
+    }
+    #splash .vine-leaf-a path {
+      fill: #A6C07E;
+      opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .95);
+    }
+    #splash .vine-leaf-b path {
+      fill: #93B06A;
+      opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .95);
+    }
+    #splash .vine-leaf-c path {
+      fill: #B9CE96;
+      opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .92);
+    }
+    html[data-theme="dark"] #splash .vine-stem path { stroke: #6E8A4F; }
+    html[data-theme="dark"] #splash .vine-tendril path { stroke: #6D8A50; }
+    html[data-theme="dark"] #splash .vine-leaf-a path { fill: #6E8C4E; }
+    html[data-theme="dark"] #splash .vine-leaf-b path { fill: #5F7B42; }
+    html[data-theme="dark"] #splash .vine-leaf-c path { fill: #82A05F; }
+        /* 花：五瓣 + 花心。
+       花瓣的方位由外层 g 的 rotate 决定，这里的 transform 只管「花苞收拢 → 张开」，
+       两者不能写在同一层（CSS transform 会盖掉属性 transform）。
+       transform-origin: 0 0 是关键：花瓣 path 的起点就是花心，绕原点缩放才是
+       「从心里长出来」，绕包围盒中心缩放会整朵平移。
+       --p 是这一片自己的开花进度，由 --grow 与它自己的 --a/--k 算出来，所以开花
+       和藤蔓共用一条时间轴：藤长到那儿，花才开。--pc 是收拢时的偏转角度。 */
+    #splash .vine-flower .vp {
+      fill: #F7C6AE;
+      stroke: #D28762;
+      stroke-width: .55;
+      stroke-linejoin: round;
+      transform-box: view-box;
+      transform-origin: 0 0;
+      --p: clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1);
+      transform: rotate(calc(var(--pc, 0) * 1deg * (1 - var(--p))))
+                 scale(calc(.16 + .84 * var(--p)));
+      opacity: calc(var(--p) * .95);
+    }
+    #splash .vine-flower .vfc {
+      fill: #E8913F;
+      transform-box: view-box;
+      transform-origin: 0 0;
+      --p: clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1);
+      transform: scale(calc(.2 + .8 * var(--p)));
+      opacity: calc(var(--p) * .9);
+    }
+    html[data-theme="dark"] #splash .vine-flower .vp { fill: #EDB69C; stroke: #8E5E45; }
+    html[data-theme="dark"] #splash .vine-flower .vfc { fill: #C87A38; }
+  </style>
+</head>
+<body class="nm-body">
+
+<!-- 启动动画的壳与静态首帧。窗口 show:false 等 ready-to-show，
+     而它在「首次绘制之前」触发、那一刻脚本还没跑 —— 所以第一帧能画什么，
+     取决于这里写死了什么。环 + 标 + 名字先画出来，屏幕就不会是纯色空白；
+     四角藤蔓由 splash-vine.js 生成，进度由 splash.js 的 setProgress() 同步。 -->
+<div id="splash" class="splash">
+  <div class="splash-ring">
+    <svg class="ring" viewBox="0 0 172 172" aria-hidden="true">
+      <defs>
+        <linearGradient id="wishRingGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#E9A23B" />
+          <stop offset=".55" stop-color="#F6C56B" />
+          <stop offset="1" stop-color="#8FB6EA" />
+        </linearGradient>
+      </defs>
+      <circle class="ring-track" cx="86" cy="86" r="78" />
+      <circle class="ring-bar" cx="86" cy="86" r="78" />
+    </svg>
+    <div class="splash-mark">
+      <span class="splash-glow" aria-hidden="true"></span>
+      <img src="logo/mark-104.png" width="104" height="104" alt="" aria-hidden="true" draggable="false" />
+    </div>
+  </div>
+  <div class="splash-name">许愿台</div>
+  <div class="splash-sub">把一句话，写成一场戏</div>
+</div>
+
+<!-- 顶栏：品牌 / 回主页 / 选书 / 存盘状态 / 主题 -->
+<div id="titlebar" class="titlebar nm-titlebar">
+  <span class="tb-brand-mark" aria-hidden="true" data-logo="20"></span>
+  <span class="tb-name">许愿台</span>
+  <span class="tb-sub" id="tb-sub">小说模式</span>
+
+  <span class="tb-spacer"></span>
+
+  <select id="proj-pick" class="nm-pick" title="换一本"></select>
+  <span id="save-state" class="nm-save" aria-live="polite"></span>
+  <button id="btn-theme" class="btn ghost mini tb-icon" title="切深浅色">◐</button>
+</div>
+
+<!-- 三栏：导航 / 正文 / Agent -->
+<div id="nm-app">
+
+  <aside id="nm-nav">
+    <div class="nav-book">
+      <div class="nav-book-title" id="book-title">还没选书</div>
+      <div class="nav-book-meta" id="book-meta">—</div>
+    </div>    <nav class="nav-list" id="nav-list">
+      <button class="nav-item" data-view="detail"><i class="ni"></i>本书详情</button>
+      <button class="nav-item" data-view="outline"><i class="ni"></i>大纲</button>
+      <!-- 线索紧跟大纲：这两样是同一件事的两面（这一章该发生什么 / 这条线该在哪收），
+           写作时来回看的就是它们。 -->
+      <button class="nav-item" data-view="threads"><i class="ni"></i>线索</button>
+      <button class="nav-item" data-view="characters"><i class="ni"></i>角色</button>
+      <button class="nav-item" data-view="other"><i class="ni"></i>其他</button>
+      <!-- 资料库靠正文一侧：它不是要写的，是写的时候查的。 -->
+      <button class="nav-item" data-view="library"><i class="ni"></i>资料库</button>
+      <!-- 数据放在正文上面：写完一章会想看「写到哪了」，它比资料库更常被点。 -->
+      <button class="nav-item" data-view="stats"><i class="ni"></i>进度</button>
+      <button class="nav-item on" data-view="manuscript"><i class="ni"></i>正文</button>
+    </nav>
+    <div class="nav-foot">
+      <!-- 回主页：位置和短剧模式一模一样（左栏最下面第一个），图标也一样。
+           早先它挂在顶栏右上角，跟「换一本」的下拉挤在一排 —— 那是「有位置就放」
+           的位置，不是人找它的位置。短剧那边人已经养成「左下角第一个」的习惯，
+           两边不一致等于让人每次都要重新找一遍。 -->
+      <button id="btn-home" class="rail-btn wide nav-home" title="回主页，换一个模式">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ><path d="m3 10 9-7 9 7"/><path d="M5 9v11h14V9"/></svg>
+        回主页
+      </button>
+      <button id="btn-open-shelf" class="rail-btn wide" title="回书架，换一本或者开一本新的">书架</button>
+      <!-- 「小说工作台」已删（2026-12-05 m04379 用户判定没什么用）：只读快览窗与
+           正文/大纲视图 100% 重叠，入口和文件一起撤了。
+           「交给短剧模式」「新建一本书」都撤了（m27756）：前者把正文交过去导数据，
+            属于工作台里的动作；后者是书架的功能，摆在书架里才找得到。
+            左栏底部只留「去哪儿」，不留「做什么」。 -->
+      <button id="btn-goto-drama" class="rail-btn wide" title="短剧模式（先存一次正文再走）">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"/></svg>
+        短剧模式
+      </button>
+      <button id="btn-save-ui" class="rail-btn wide" title="把当前两栏宽度、窗口位置和大小存下来，下次打开原样还原">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>
+        保存界面
+      </button>
+      <!-- 设置放最底下，跟短剧模式左栏同一个位置。人找设置的手会先往左下角去，
+           摆在 Agent 栏顶上只是「顺手放在了有位置的地方」。 -->
+      <button id="btn-settings" class="rail-btn wide" title="设置：外观、写作偏好、文本模型、Skill、插件、Agent 预设">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" ><circle cx="12" cy="12" r="3.1" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.7a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.1 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.3 9v.09a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z" /></svg>
+        设置
+      </button>
+    </div>
+  </aside>
+
+  <div id="nm-nav-resizer" title="拖动调整导航宽度，双击复位"></div>
+
+  <main id="nm-main">
+
+    <!-- 本书详情：书名、风格、简介等 -->
+    <section class="view" data-view="detail">
+      <div class="split">
+        <div class="sub" id="detail-sub">
+          <div class="sub-head"><span class="sub-title">这本书</span></div>
+          <div class="sub-list" id="detail-nav"></div>
+          <div class="sub-foot"><span class="hint-sm" id="detail-count"></span></div>
+        </div>
+        <div class="vresizer" data-for="detail"></div>
+        <div class="pane" id="detail-pane">
+          <div class="pane-tools">
+            <button id="btn-line-brief" class="btn ghost mini line-btn" title="不用 Agent：把一句话想法整理成立项简报，存到「其他/立项简报.md」">整理简报</button>
+            <span class="hint-sm">一次调用就出结果，不会自己改你的设定</span>
+          </div>
+          <div class="pane-scroll detail" id="detail-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 大纲：总纲 / 卷纲 / 章纲 -->
+    <section class="view" data-view="outline">
+      <div class="split">
+        <div class="sub">
+          <div class="sub-head"><span class="sub-title">大纲</span><button id="btn-event-card" class="btn ghost mini" title="一句话变一章：四层向导，写完存成章纲">事件卡</button></div>
+          <div class="sub-list" id="outline-nav"></div>
+          <div class="sub-foot"><span class="hint-sm" id="outline-count"></span></div>
+        </div>
+        <div class="vresizer" data-for="outline"></div>
+        <div class="pane">
+          <div class="pane-scroll wide" id="outline-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 线索板：伏笔与长线。左栏是线，右栏是这一条的来龙去脉 -->
+    <section class="view" data-view="threads">
+      <div class="split">
+        <div class="sub">
+          <div class="sub-head">
+            <span class="sub-title" id="th-count">线索</span>
+            <button id="btn-add-thread" class="btn ghost mini" title="手动加一条线（也可以从蓝图同步）">＋</button>
+          </div>
+          <div class="sub-list" id="th-list"></div>
+          <div class="sub-foot">
+            <span class="hint-sm" id="th-stat"></span>
+            <!-- 同步不自动跑：人点一下才知道「板子上多了哪几条」，
+                 自动跑会在背后改文件，事后没人能解释它从哪冒出来的。 -->
+            <button id="btn-sync-threads" class="btn ghost mini" title="把每章蓝图里「要回收的伏笔」加进板子（同名不重复）">从蓝图同步</button>
+          </div>
+        </div>
+        <div class="vresizer" data-for="threads"></div>
+        <div class="pane">
+          <div class="pane-scroll wide" id="th-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 角色：主要 / 次要 -->
+    <section class="view" data-view="characters">
+      <div class="split">
+        <div class="sub">
+          <div class="sub-head"><span class="sub-title">角色</span></div>
+          <div class="sub-list" id="char-nav"></div>
+          <div class="sub-foot"><button id="btn-add-char" class="btn ghost mini wide">＋ 新角色</button></div>
+        </div>
+        <div class="vresizer" data-for="characters"></div>
+        <div class="pane">
+          <div class="pane-scroll wide" id="char-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 其他：世界观 / 势力 / 地点 / 物品 -->
+    <section class="view" data-view="other">
+      <div class="split">
+        <div class="sub">
+          <div class="sub-head"><span class="sub-title">设定</span></div>
+          <div class="sub-list" id="other-nav"></div>
+          <div class="sub-foot"><span class="hint-sm" id="other-count"></span></div>
+        </div>
+        <div class="vresizer" data-for="other"></div>
+        <div class="pane">
+          <div class="pane-scroll wide" id="other-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 资料库：外部资料攒在这里，写的时候查。不是设定（设定是我规定世界），
+         是「外面的人怎么说过」——引用要带出处。 -->
+    <section class="view" data-view="library">
+      <div class="split">
+        <div class="sub">
+          <div class="sub-head">
+            <span class="sub-title" id="lib-count">资料库</span>
+            <button id="btn-add-doc" class="btn ghost mini" title="粘贴一段文本进来">＋</button>
+          </div>
+          <div class="sub-list" id="lib-list"></div>
+          <div class="sub-foot">
+            <button id="btn-import-doc" class="btn ghost mini wide" title="从磁盘导入纯文本（md / txt / csv / json）">导入文件</button>
+          </div>
+        </div>
+        <div class="vresizer" data-for="library"></div>
+        <div class="pane">
+          <div class="pane-scroll wide" id="lib-body"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 进度与情绪：全本地量出来的数据。不发请求，所以切过去就有。 -->
+    <section class="view" data-view="stats">
+      <div class="pane-scroll wide" id="stats-body"></div>
+    </section>
+
+    <!-- 正文：章节列表 + 编辑器 -->
+    <section class="view on" data-view="manuscript">
+      <div class="split">
+        <div class="sub" id="chapters-sub">
+          <div class="sub-head">
+            <span class="sub-title" id="ch-count">0 章</span>
+            <button id="btn-add-chapter" class="btn ghost mini" title="在最后加一章">＋</button>
+          </div>
+          <div class="sub-list" id="ch-list"></div>
+          <div class="sub-foot"><span class="hint-sm">拖中间的竖条可以调宽</span></div>
+        </div>
+        <div class="vresizer" data-for="manuscript"></div>
+        <div class="pane editor">
+          <header class="editor-head">
+            <input id="ch-vol" class="ch-vol" type="number" min="1" step="1" title="这一章属于第几卷（改完会把文件夹搬到对应的「第N卷」下面）" />
+            <input id="ch-name" class="ch-name" placeholder="章名" />
+            <span id="ch-stat" class="ch-stat"></span>
+            <button id="btn-ch-del" class="btn ghost mini" title="删掉这一章（正文文件一起删）">删章</button>
+          </header>
+          <textarea id="ch-text" class="ch-text" placeholder="从这里开始写…&#10;&#10;（自动保存。Ctrl+S 也可以。段落之间空一行。）"></textarea>
+          <footer class="editor-foot">
+            <span id="ch-summary" class="ch-summary"></span>
+            <div class="write-tools">
+              <!-- 共写档位：三个键就是三种「它握多少方向盘」。当前档在按钮上亮着，
+                   点一下就换，存进 project.json，Agent 下一轮说话就按新的来。 -->
+              <div class="cw-seg" id="cw-mode" title="共写档位：它握多少方向盘">
+                <button data-mode="follow" title="跟随：我给方向，它只写我要的那一段">跟随</button>
+                <button data-mode="assist" title="辅助：它按章纲写整章，我再改">辅助</button>
+                <button data-mode="lead" title="主笔：它自己推进剧情，我在关键处点头">主笔</button>
+              </div>
+              <button id="btn-rescue" class="btn ghost mini" title="写不下去时用：让它给岔路，不写正文">卡文急救</button>
+              <button id="btn-revision" class="btn ghost mini" title="导出带修改建议的 Word（书根/导出/）">修改稿</button>
+              <!-- 文本模型线：这三个键不经过 Agent，点一下就是一次调用。
+                   Agent 那条线要带工具表、带历史、带记忆，一轮几十秒；写一章、
+                   查一次矛盾、照意见改一遍都是「一次就完」的活，走这条快得多。 -->
+              <span class="wt-sep" aria-hidden="true"></span>
+              <button id="btn-line-draft" class="btn ghost mini line-btn" title="不用 Agent：照章纲把这一章写出来">直写本章</button>
+              <button id="btn-line-check" class="btn ghost mini line-btn" title="不用 Agent：查这一章和已定设定、前文有没有打架">查矛盾</button>
+              <button id="btn-line-refine" class="btn ghost mini line-btn" title="不用 Agent：按意见把这一章整章改一遍">照意见改</button>
+              <span id="line-busy" class="line-busy" hidden></span>
+              <span id="mark-count" class="mark-count" hidden></span>
+            </div>
+          </footer>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <div id="nm-agent-resizer" title="拖动调整右栏宽度，双击复位"></div>
+
+  <aside id="nm-agent">
+    <header class="nm-agent-head">
+      <span id="agent-status" class="agent-status"><i class="agent-dot"></i><span class="agent-status-text">小说家待命</span></span>
+      <!-- 选「谁来写」跟短剧模式放在同一个位置：右栏标题行里，状态左边。
+           12-01 曾把它搬到左栏顶部，理由是「小说这边没有中间标题行」—— 那个理由站不住：
+           短剧那边它就在右栏标题行，搬走反而让两个模式对不上，人换模式就得重新找。
+           同一套 DOM/样式（.who-switch / .who-current / .who-menu），只列 runner === 'novel'
+           的预设 —— 剪辑师和制作 Agent 在这儿没有意义。 -->
+      <div class="who-switch nm-who" id="who-switch">
+        <button id="who-current" class="who-current" type="button" aria-haspopup="listbox" aria-expanded="false" title="换一个写作人格。名单在 设置 → Agent 预设 里改">
+          <span id="who-current-name">小说家</span>
+          <svg class="who-caret" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <div id="who-menu" class="who-menu" role="listbox" hidden></div>
+      </div>
+      <button id="draft-target" class="btn ghost mini" data-target="commit" title="落库：它写的东西直接进正文/蓝图，立刻生效">落库</button>
+      <button id="agent-mode" class="btn ghost mini" data-mode="step" title="切换：每步问你 / 半自动 / 全自动">每步问我</button>
+      <button id="btn-agent-reset" class="btn ghost mini" title="清掉这个项目的对话记录">重置</button>
+    </header>
+
+    <!-- 能力卡：目标 / 子任务 / 清单 / 下一步 / 用量。挂在消息区外面，
+         renderMessages 整块重画也清不掉（同 #nm-tracebar 的理由）。 -->
+    <div id="nm-cap-side" class="cap-side" hidden></div>
+
+    <div id="nm-messages" class="messages">
+      <div class="welcome">
+        <h2>从第一个字开始</h2>
+        <p>在下面跟小说家说说这本书要写成什么样。它可以帮你定设定、拉大纲、一章一章往下写。</p>
+        <div class="chips">
+          <button class="chip" data-fill="先帮我把这本书的设定定下来：年代、地点、主角是谁、最想写的那股劲是什么">先定设定</button>
+          <button class="chip" data-fill="按现在这些设定，拉一份 20 章的大纲，每章一句话">拉大纲</button>
+          <button class="chip" data-fill="接着往下写下一章，别改前面已经写好的">接着写</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 常驻过程条：挂在消息区外面，所以 renderMessages 整块重画也清不掉它。
+         主标签写「此刻在干什么」，右边走秒 —— 模型是非流式调用，两轮之间可能
+         静默一两分钟，一个还在动的秒数是唯一能证明它没死的动静。 -->
+    <div id="nm-tracebar" class="tracebar" hidden>
+      <i class="tracebar-dot"></i>
+      <span class="tracebar-main"></span>
+      <span class="tracebar-time"></span>
+      <span class="tracebar-sum" hidden></span>
+      <span class="tracebar-stall" hidden></span>
+    </div>
+
+    <div class="composer">
+      <textarea id="input" rows="3" placeholder="跟小说家说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <div id="queue-box" class="queue-box" hidden>
+        <button id="queue-head" class="queue-head" type="button">
+          <i class="queue-icon"></i>
+          <span id="queue-count" class="queue-count">0 条排队消息</span>
+          <span class="queue-caret">▴</span>
+        </button>
+        <div id="queue-list" class="queue-list"></div>
+      </div>
+      <div class="composer-actions">
+        <span id="status" class="status"></span>
+        <button id="btn-clear-chat" class="btn ghost accent-fill" title="删掉对话记录，正文与章节一个都不动">删记录</button>
+        <!-- 暂停：只在真在跑的时候出现。掐掉正在等的那次模型请求，已经写好的正文一个字不动 -->
+        <button id="btn-stop" class="btn danger" type="button" title="停下这一轮。已经写好的正文留着，不会撤回去" hidden>暂停</button>
+        <button id="btn-send" class="btn primary accent-fill">交给小说家</button>
+      </div>
+    </div>
+  </aside>
+
+</div>
+
+<!-- 选中正文后浮出来的返修标记条。定位靠 JS 算（textarea 选区没有 DOM 坐标）。 -->
+  <div id="mark-bar" class="mark-bar" hidden>
+    <button data-mark="expand" title="这段要扩写（写成 **…**）">扩</button>
+    <button data-mark="trim" title="这段要精简/删（写成 ~~…~~）">删</button>
+    <button data-mark="polish" title="这段要润色（写成 *…*）">润</button>
+    <span class="mark-bar-sep"></span>
+    <button id="btn-mark-thread" title="把选中的这句话记进线索板（三章内回收）">记伏笔</button>
+    <span class="mark-bar-sep"></span>
+    <button id="btn-mark-run" class="mini-run" title="把整章的标记发给小说家，要三个改法">按标记改</button>
+  </div>
+
+  <!-- 卡文急救：两条路，各自只问一句。点完把指令发进对话，不在这里产出正文。 -->
+  <div id="rescue-pop" class="rescue-pop" hidden>
+    <div class="rescue-title">卡在哪儿？</div>
+    <button data-rescue="overturn">
+      <b>掀桌</b><span>想不出下一步 → 三个能立刻写的岔路</span>
+    </button>
+    <button data-rescue="spice">
+      <b>加戏</b><span>写得下去但没劲 → 往这场里加一个冲突</span>
+    </button>
+  </div>
+
+  <!-- 事件卡：一句话 → 四层 → 存成章纲 -->
+  <div id="modal-eventcard" class="modal">
+    <div class="modal-box" style="min-width:520px">
+      <h3>事件卡</h3>
+      <div class="ec-steps" id="ec-steps"></div>
+      <label class="ec-label" id="ec-label">这一章要发生什么</label>
+      <p class="ec-hint" id="ec-hint">一句话。主语 + 动作 + 结果。</p>
+      <textarea id="ec-value" class="ec-value" rows="7" placeholder="他为了给母亲抓药，把师父的方子偷出去了…"></textarea>
+      <div class="modal-actions">
+        <button id="btn-ec-cancel" class="btn ghost">取消</button>
+        <button id="btn-ec-ask" class="btn ghost" title="让小说家按上一层往下推">让小说家写这层</button>
+        <button id="btn-ec-next" class="btn">下一层</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="home-toast" hidden></div>
+
+<!-- 书架：进小说模式先到这儿。
+     为什么要有这一屏：以前是「点小说模式 → 直接打开最近改过的那本」，
+     人想写的是 B 书，屏幕上却是上次随手翻过的 A 书，得先去顶栏下拉里找。
+     2026-12-02 用户要求重排版：左边一条竖栏管动作（新开/导入/回主页），
+     右边整片都是书的卡片 —— 以前所有东西挤在中间一列，两侧全是空的。
+     标题与说明（「写哪一本」「挑一本接着写…」）按要求去掉了：卡片本身就是内容，
+     上面再压一行大字只会让人先读字再看书。 -->
+<div id="shelf" class="shelf">
+  <aside class="shelf-rail">
+    <div class="rail-brand">书架</div>
+    <nav class="rail-nav">
+      <button id="btn-rail-new" class="rail-item" type="button">
+        <span class="rail-ico">＋</span><span>新开一本小说</span>
+      </button>
+      <button id="btn-rail-import" class="rail-item" type="button">
+        <span class="rail-ico">↧</span><span>导入已有小说</span>
+      </button>
+    </nav>
+    <div class="rail-foot">
+      <button id="btn-rail-home" class="rail-item" type="button">
+        <span class="rail-ico">‹</span><span>回主页</span>
+      </button>
+    </div>
+  </aside>
+  <div class="shelf-main">
+    <div class="shelf-grid" id="shelf-grid"></div>
+  </div>
+</div>
+
+<!-- 新建一本书的取名框。
+     不用 window.prompt：Electron 里 prompt() 直接抛异常（"prompt() is and will not
+     be supported"），点了「新建一本书」会静默什么都不发生。 -->
+<div id="modal-book" class="modal">
+  <div class="modal-box">
+    <h2>新书写什么名字</h2>
+    <input id="book-name-input" type="text" placeholder="比如：雾港来信" />
+    <!-- 2026-12-02：书架卡片要显示作者，所以建书时问一句。
+         留空不拦 —— 很多人就是不想署名，卡片会写「未署名」。 -->
+    <label>作者名（可留空）
+      <input id="book-author-input" type="text" placeholder="笔名，显示在书架上" />
+    </label>
+    <!-- 位置：留空 = userdata/projects/<id>；选了就把整本书落在那个文件夹里。
+         用户在资源管理器里双击进去就能看到 本书详情.md / 大纲 / 卷纲 / 章节 / 人物 / 其他。
+         用 .root-row 这套样式（跟短剧模式的「项目文件夹」那一行完全一样），
+         两边长得一致，用户不用重新学一遍。 -->
+    <label>放在哪儿
+      <span class="root-row">
+        <input id="book-root-input" placeholder="留空 = 默认位置（软件数据目录里）" readonly />
+        <button id="btn-book-root" class="btn ghost" type="button">选择…</button>
+        <button id="btn-book-root-clear" class="btn ghost" type="button" title="改回默认位置" hidden>默认</button>
+      </span>
+    </label>
+    <p class="hint-sm" style="margin-top:8px">建好之后在「本书详情」里还能改，也能补题材、视角、简介。</p>
+    <!-- 位置（2026-12-02 用户指定）：导入入口放在「建这本书」**上面**。
+         已经有稿子的人不该被逼着先建一本空书再往里贴。 -->
+    <button id="btn-book-import" class="btn ghost" type="button" style="width:100%;justify-content:center;margin-top:6px">导入已有的小说（按章节切开）</button>
+    <div class="modal-actions">
+      <button id="btn-book-cancel" class="btn ghost" type="button">取消</button>
+      <button id="btn-book-ok" class="btn primary" type="button">建这本书</button>
+    </div>
+  </div>
+</div>
+
+<!-- 确认框。同样不用 window.confirm：那是原生模态，会把渲染进程整个卡住，
+     而且长得跟软件完全不搭。 -->
+<div id="modal-confirm" class="modal">
+  <div class="modal-box">
+    <h2 id="confirm-title">确定吗</h2>
+    <p id="confirm-body" class="hint-sm" style="margin-top:8px;line-height:1.75"></p>
+    <div class="modal-actions">
+      <button id="btn-confirm-cancel" class="btn ghost" type="button">算了</button>
+      <button id="btn-confirm-ok" class="btn primary" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 贴一段长文本（资料库用）。和 #modal-confirm 同一套外壳，只是中间换成 textarea ——
+     资料常常是几段话，用一行 input 收东西等于逼人先在外面拼好再粘。 -->
+<div id="modal-text" class="modal">
+  <div class="modal-box">
+    <h2 id="text-title">贴一段资料</h2>
+    <p id="text-hint" class="hint-sm" style="margin-top:8px;line-height:1.75"></p>
+    <textarea id="text-value" class="field-area" style="min-height:220px;margin-top:10px"></textarea>
+    <div class="modal-actions">
+      <button id="btn-text-cancel" class="btn ghost" type="button">算了</button>
+      <button id="btn-text-ok" class="btn primary" type="button">存进来</button>
+    </div>
+  </div>
+</div>
+
+<!-- 导入已有小说。三步（选文件 / 看切章 / 建书）摆在同一个框里，不做连续弹窗：
+     切章一旦切错整本书的章卡都是废的，所以要先让人看见切成什么样再按建书。 -->
+<div id="modal-import" class="modal">
+  <div class="modal-box" style="min-width:520px">
+    <h2>导入已有小说</h2>
+    <p class="hint-sm" style="margin-top:6px;line-height:1.75">
+      选一份纯文本（.txt / .md），按章标题切开，<b>原文一个字不改</b>。切完先看切成什么样，确认了才建书。
+    </p>
+    <div class="row" style="margin-top:12px;gap:8px;align-items:center">
+      <button id="btn-imp-pick" class="btn ghost mini" type="button">选文件…</button>
+      <span id="imp-file" class="hint-sm">还没选</span>
+    </div>
+    <div id="imp-report" class="hint-sm" style="margin-top:10px;line-height:1.8"></div>
+    <div id="imp-list" class="imp-list"></div>
+    <div class="row" style="margin-top:10px;gap:8px;align-items:center">
+      <input id="imp-enrich" type="checkbox" checked style="width:auto;flex:none" />
+      <span class="hint-sm">顺手补章纲和角色（章纲本地生成；角色要调一次模型，抽不出来不影响建书）</span>
+    </div>
+    <label style="margin-top:12px">书名<input id="imp-title" type="text" placeholder="默认取文件名" /></label>
+    <label>作者名（可留空）<input id="imp-author" type="text" placeholder="笔名，显示在书架上" /></label>
+    <div class="modal-actions">
+      <button id="btn-imp-cancel" class="btn ghost" type="button">算了</button>
+      <button id="btn-imp-ok" class="btn primary" type="button" disabled>建这本书</button>
+    </div>
+  </div>
+</div>
+
+<!-- 添加文本通道。照短剧那个 #modal-provider 的字段来，但去掉「高级」四栏 ——
+     提交路径 / 查询路径 / 结果字段 / 时长档位是异步视频任务才用得上，
+     文本通道填了也是空着，摆出来只会让人以为哪儿没配。 -->
+<div id="modal-llm-provider" class="modal">
+  <div class="modal-box">
+    <h2 id="npp-title">添加供应商</h2>
+    <p class="hint-sm" style="margin-top:6px">填好这一家的地址和 Key，保存后就能在「服务商」下拉里选到。</p>
+    <label>名字<input id="npp-label" type="text" placeholder="比如：我的中转站" /></label>
+    <label>API 协议<select id="npp-protocol"></select></label>
+    <label>API 地址（Base URL）<input id="npp-base" type="text" placeholder="https://api.example.com/v1" /></label>
+    <label>API Key<input id="npp-key" type="text" placeholder="sk-...（本地服务可空）" /></label>
+    <label>模型（一行一个）
+      <textarea id="npp-models" rows="5" placeholder="deepseek-chat&#10;qwen-plus"></textarea>
+    </label>
+    <div class="row">
+      <button id="npp-fetch" class="btn ghost mini" type="button">自动获取模型</button>
+      <span id="npp-status" class="hint-sm"></span>
+    </div>
+    <div class="modal-actions">
+      <button id="npp-cancel" class="btn ghost" type="button">取消</button>
+      <button id="npp-save" class="btn primary" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 设置抽屉：小说模式自己的那一套。
+     跟短剧模式共用同一份 config.json，但只摆写作用得上的分类 ——
+     媒体模型 / 账号通道（豆包、可灵、即梦那批出图出视频的号）在这儿没用，
+     摆出来只会让人以为自己配错了地方。 -->
+<div id="drawer" class="drawer nm-drawer">
+  <div class="drawer-head">
+    <h2>设置</h2>
+    <button id="btn-close-drawer" class="btn ghost" type="button">关闭</button>
+  </div>
+  <div class="drawer-main">
+    <nav id="settings-nav" class="settings-nav">
+      <button class="sn-item active" type="button" data-cat="general">通用</button>
+      <button class="sn-item" type="button" data-cat="writing">写作</button>
+      <!-- 这两组是「书怎么写」的旋钮，排在写作偏好后面、模型工具前面：
+           先人怎么写，再机器怎么配合。 -->
+      <button class="sn-item" type="button" data-cat="prompt">提示词模板</button>
+      <button class="sn-item" type="button" data-cat="routing">模型分工</button>
+        <button class="sn-item" type="button" data-cat="retrieval">检索模型</button>
+      <button class="sn-item" type="button" data-cat="text">文本模型</button>
+      <button class="sn-item" type="button" data-cat="skill">Skill</button>
+      <button class="sn-item" type="button" data-cat="plugins">插件</button>
+      <button class="sn-item" type="button" data-cat="market">插件市场</button>
+      <button class="sn-item" type="button" data-cat="mcp">MCP</button>
+      <button class="sn-item" type="button" data-cat="presets">Agent 预设</button>
+      <button class="sn-item" type="button" data-cat="memory">记忆</button>
+      <!-- 上下文压缩：与短剧模式同一个页面 —— 整页 iframe 内嵌 bili 自己的 Web UI，
+           所以两边看到的是同一份压缩状态、同一套页签。两模式共用同一份 bili 实例。 -->
+      <button class="sn-item" type="button" data-cat="billion">上下文压缩</button>
+      <!-- 能力：写死在 core/dsh-lite/bundles/ 里的 13 个包，跟插件不是一回事。
+           与短剧模式的「能力」页同一份实现（renderer/capability-ui.js）。 -->
+      <button class="sn-item" type="button" data-cat="capability">能力</button>
+      <button class="sn-item" type="button" data-cat="usage">用量</button>
+      <button class="sn-item" type="button" data-cat="dev">开发者</button>
+      <button class="sn-item" type="button" data-cat="about">关于</button>
+    </nav>
+    <div class="drawer-body">
+
+      <!-- 通用：排版与短剧模式的「通用」一模一样 —— 同样的外观三卡、同样的色点、
+           同样的滑杆与预览条。差别只有两处：语言选择不摆（这个软件只有中文界面，
+           摆一个只有一项的下拉等于骗人），画布快捷键与画布相关开关不摆（小说模式
+           里没有画布）。 -->
+      <section class="settings-section wide" data-cat="general">
+        <h3>外观模式</h3>
+        <div id="mode-cards" class="mode-cards">
+          <button class="mode-card" type="button" data-mode="light">
+            <span class="mc-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2" /><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4" /></svg></span>
+            <span class="mc-name">浅色</span>
+            <span class="mc-desc">明亮清晰</span>
+          </button>
+          <button class="mode-card" type="button" data-mode="dark">
+            <span class="mc-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M20 14.5A8.2 8.2 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z" /></svg></span>
+            <span class="mc-name">深色</span>
+            <span class="mc-desc">沉浸创作</span>
+          </button>
+          <button class="mode-card" type="button" data-mode="system">
+            <span class="mc-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4.5" width="18" height="12" rx="2" /><path d="M8 20h8" /></svg></span>
+            <span class="mc-name">跟随系统</span>
+            <span class="mc-desc">自动切换</span>
+          </button>
+        </div>
+
+        <div class="set-line" style="margin-top:18px">
+          <div class="sl-head">
+            <h3 style="margin:0">主题颜色</h3>
+            <span id="theme-color-val" class="sl-val">#B34A63</span>
+          </div>
+          <p class="hint" style="margin:2px 0 10px">用于按钮、选中状态与创作背景。两个模式共用这一个颜色。</p>
+          <div id="swatches" class="swatches">
+            <button class="sw" type="button" data-color="#B34A63" style="--sw:#B34A63" title="绛红"></button>
+            <button class="sw" type="button" data-color="#8B5CF6" style="--sw:#8B5CF6" title="紫"></button>
+            <button class="sw" type="button" data-color="#409EFF" style="--sw:#409EFF" title="蓝"></button>
+            <button class="sw" type="button" data-color="#2FA37A" style="--sw:#2FA37A" title="绿"></button>
+            <button class="sw" type="button" data-color="#C99055" style="--sw:#C99055" title="赭"></button>
+            <button class="sw" type="button" data-color="#E879A6" style="--sw:#E879A6" title="粉"></button>
+            <label class="sw-custom" title="自定义">
+              <input type="color" id="theme-color-pick" value="#B34A63" />
+              <span>自定义</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="set-line" style="margin-top:18px">
+          <div class="sl-head">
+            <h3 style="margin:0">字体大小</h3>
+            <span id="font-scale-val" class="sl-val">100%</span>
+          </div>
+          <p class="hint" style="margin:2px 0 10px">整页等比放大，界面和文字一起变。和下面「界面缩放」是同一个设置，改哪个都行。</p>
+          <input id="font-scale" class="slider" type="range" min="80" max="140" step="5" value="100" />
+          <div class="sl-marks"><span>较小</span><span>默认</span><span>较大</span></div>
+        </div>
+
+        <div class="set-line" style="margin-top:18px">
+          <div class="sl-head">
+            <h3 style="margin:0">界面圆角</h3>
+            <span id="radius-val" class="sl-val">8 px</span>
+          </div>
+          <p class="hint" style="margin:2px 0 10px">卡片、按钮、输入框的圆角大小。</p>
+          <input id="ui-radius" class="slider" type="range" min="0" max="20" step="2" value="8" />
+          <div class="sl-marks"><span>直角</span><span>默认</span><span>圆润</span></div>
+        </div>
+
+        <div class="preview-bar">
+          <span class="pb-mark"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3l1.9 4.6L19 9.5l-4.1 3.1.6 5.2-4.5-2.6L6.5 17.8l.6-5.2L3 9.5l5.1-1.9Z" /></svg></span>
+          <div class="pb-text">
+            <b>许愿台 每一个灵感，都值得被看见</b>
+            <span>这是当前颜色、字体与圆角的实际效果。</span>
+          </div>
+          <button id="btn-preview-appearance" class="btn ghost mini" type="button">预览</button>
+        </div>
+      </section>
+
+      <section class="settings-section wide" data-cat="general">
+        <h3>通用设置</h3>
+        <p class="hint" style="margin:0 0 12px">修改会自动保存。</p>
+        <div class="sw-row">
+          <div class="sw-text"><b>启动动画</b><span>启动时播放动画。关闭可加快启动速度，下次启动生效。</span></div>
+          <label class="tg"><input type="checkbox" id="cfg-launch-anim" /><span></span></label>
+        </div>
+        <div class="sw-row">
+          <div class="sw-text"><b>Agent 通知</b><span>窗口未激活时，Agent 完成回答或等待确认会发送通知。</span></div>
+          <label class="tg"><input type="checkbox" id="cfg-agent-notify" /><span></span></label>
+        </div>
+      </section>
+
+      <!-- 写作：小说模式自己的那一组。短剧模式没有这一块。 -->
+      <section class="settings-section wide" data-cat="writing">
+        <h3>正文字号</h3>
+        <p class="hint">只影响编辑器里的正文，不改界面其他地方。写长篇时眼睛最先累。</p>
+        <div class="set-line">
+          <div class="sl-head"><b>字号</b><span class="sl-val" id="set-font-val">15 px</span></div>
+          <input id="set-font" class="slider" type="range" min="13" max="21" step="1" />
+          <div class="sl-marks"><span>小</span><span>默认</span><span>大</span></div>
+        </div>
+      </section>
+
+      <section class="settings-section wide" data-cat="writing">
+        <h3>段落间距</h3>
+        <p class="hint">正文的行距。中文长段落密排很费眼，默认偏松。</p>
+        <div class="set-line">
+          <div class="sl-head"><b>行距</b><span class="sl-val" id="set-line-val">1.95</span></div>
+          <input id="set-lineheight" class="slider" type="range" min="16" max="24" step="1" />
+          <div class="sl-marks"><span>紧</span><span>默认</span><span>松</span></div>
+        </div>
+      </section>
+
+      <section class="settings-section wide" data-cat="writing">
+        <h3>单章目标字数</h3>
+        <p class="hint">Agent 写正文时按这个控制篇幅。写不到一半或超出一倍，它会被要求重写。</p>
+        <div class="set-line">
+          <div class="sl-head"><b>每章</b><span class="sl-val" id="set-words-val">2200 字</span></div>
+          <input id="set-words" class="slider" type="range" min="800" max="6000" step="100" />
+          <div class="sl-marks sl-marks-scaled"><span style="left:0">800</span><span style="left:26.9%">2200</span><span style="left:100%">6000</span></div>
+        </div>
+      </section>
+
+      <!-- 字体与缩放：照 Pagekin 的写作设置摆 —— 先定「看什么字体」，再定
+           「写什么字体」。两件事需求不同：界面要被看清，正文要被读进去。 -->
+      <section class="settings-section wide" data-cat="writing">
+        <h3>字体</h3>
+        <p class="hint">界面字体管菜单与列表，写作字体只管正文编辑区。没装的字体会退回系统字体。</p>
+        <div class="set-row">
+          <div class="sr-text"><b>界面字体</b><span>菜单、表单和列表使用的字体。</span></div>
+          <select id="set-ui-font" class="set-select">
+            <option value="system">系统默认</option>
+            <option value="source-han-sans">思源黑体</option>
+            <option value="yahei">微软雅黑</option>
+            <option value="pingfang">苹方</option>
+            <option value="lxgw">霞鹜文楷</option>
+          </select>
+        </div>
+        <div class="set-row">
+          <div class="sr-text"><b>写作字体</b><span>正文编辑区使用的字体。</span></div>
+          <select id="set-write-font" class="set-select">
+            <option value="lxgw">霞鹜文楷</option>
+            <option value="source-han-serif">思源宋体</option>
+            <option value="source-han-sans">思源黑体</option>
+            <option value="songti">宋体</option>
+            <option value="system">系统默认</option>
+          </select>
+        </div>
+        <div class="font-preview" id="font-preview">雨从傍晚开始就没有停过。林岚站在空荡的站台上。</div>
+      </section>
+
+      <section class="settings-section wide" data-cat="writing">
+        <h3>界面缩放</h3>
+        <p class="hint">整页放大缩小。也可以用 Ctrl = 放大、Ctrl - 缩小、Ctrl 0 还原。</p>
+        <div class="set-row">
+          <div class="sr-text"><b>缩放</b><span>和上面「字体大小」是同一个设置：整页等比放大，字号设置跟着一起走。</span></div>
+          <div class="zoom-box">
+            <button id="btn-zoom-out" class="zb" type="button" title="缩小">−</button>
+            <span class="zoom-val" id="zoom-val">100%</span>
+            <button id="btn-zoom-in" class="zb" type="button" title="放大">+</button>
+            <button id="btn-zoom-reset" class="link" type="button">还原</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-section wide" data-cat="writing">
+        <h3>定稿后打开下一章</h3>
+        <p class="hint">一章保存完成后，自动打开下一章的写作页。不会生成正文，也不会覆盖已有草稿。</p>
+        <div class="sw-row">
+          <div class="sw-text"><b>自动翻页</b><span>保存成功、且下一章已经存在时才跳。</span></div>
+          <label class="tg"><input type="checkbox" id="cfg-open-next" /><span></span></label>
+        </div>
+      </section>
+
+      <!-- 提示词模板：照 Pagekin 6.3 的两框编辑器。
+           列表只认后端返回的项（当前 21 项）；systemSuffix 属于输出合同，
+           界面不显示也不允许改，保存时原样带回。 -->
+      <section class="settings-section wide" data-cat="prompt">
+        <h3>提示词模板</h3>
+        <p class="hint">
+          列表由软件后端提供。留空不填就用内置；改过的会带一个标记，随时能改回内置。
+          模板里的 <code>{{变量|默认值}}</code> 会被换成当次的内容。
+        </p>
+        <div class="tpl-bar">
+          <label class="tpl-inline">语言
+            <select id="tpl-lang" class="mini-select tpl-lang">
+              <option value="zh-CN" selected>中文</option>
+              <option value="en-US">English</option>
+            </select>
+          </label>
+          <div class="tpl-cats" aria-label="模板分类">
+            <button class="tpl-chip" type="button" data-category="planning">规划</button>
+            <button class="tpl-chip" type="button" data-category="characters">角色</button>
+            <button class="tpl-chip" type="button" data-category="drafting">正文</button>
+            <button class="tpl-chip" type="button" data-category="review">审校</button>
+          </div>
+          <div class="tpl-scope" id="tpl-scope">
+            <button class="seg on" type="button" data-scope="user" title="所有书都吃这一版">我的全局</button>
+            <button class="seg" type="button" data-scope="project" title="只影响这本书，优先于全局">这本书</button>
+          </div>
+          <button id="btn-tpl-reload" class="btn ghost mini" type="button" title="在外面改过文件后点这里重读">重新读取</button>
+        </div>
+        <div class="tpl-wrap">
+          <div class="tpl-list" id="tpl-list"></div>
+          <div class="tpl-editor">
+            <div class="tpl-state" id="tpl-state">优先级：这本书 &gt; 我的全局 &gt; 内置；输出合同由软件锁定，不在这里改</div>
+            <div class="tpl-vars" id="tpl-vars" aria-label="可插入变量"></div>
+            <label class="tpl-field-label" for="tpl-role">【创作角色定位】</label>
+            <textarea id="tpl-role" class="tpl-field" spellcheck="false" placeholder="留空即用内置"></textarea>
+            <label class="tpl-field-label" for="tpl-guidance">【补充创作指导】</label>
+            <textarea id="tpl-guidance" class="tpl-field" spellcheck="false" placeholder="留空即用内置"></textarea>
+            <div class="tpl-actions">
+              <button id="btn-tpl-save" class="btn mini" type="button">保存</button>
+              <button id="btn-tpl-reset" class="btn ghost mini" type="button" title="先恢复这本书，再恢复我的全局">恢复默认</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 模型分工：四类活各用一个模型。写正文最费质量，查错最费次数 —— 
+           把这两件事绑在同一个模型上，是这类软件最常见的浪费。 -->
+      <section class="settings-section wide" data-cat="routing">
+        <h3>模型分工</h3>
+        <p class="hint">
+          同一本书里，四种活可以交给不同模型。留空＝跟随「模型」那一页的默认通道。
+          写正文用好一点的，查错用便宜一点的，钱和等待都省下来。
+        </p>
+        <p class="hint warn-hint">
+          只有两级：配了这一槽就按这一槽，没配就跟默认通道。没有第三级兜底 ——
+          这一槽指的通道要是被删了或改了 id，生成时会直接报错告诉你哪一槽出了问题，
+          不会悄悄换个小模型顶上。
+        </p>
+        <div class="route-grid">
+          <label class="route-row"><span class="route-name">定结构<em>排卷纲、拆章、写蓝图</em></span><select id="route-structure" class="route-pick"></select></label>
+          <label class="route-row"><span class="route-name">写正文<em>真正下笔的那一档</em></span><select id="route-draft" class="route-pick"></select></label>
+          <label class="route-row"><span class="route-name">查与改<em>通读、挑毛病、润色</em></span><select id="route-check" class="route-pick"></select></label>
+          <label class="route-row"><span class="route-name">判结构<em>章节是否合格、线索是否到期</em></span><select id="route-judge" class="route-pick"></select></label>
+        </div>
+        <div class="tpl-actions">
+          <button id="btn-route-save" class="btn mini" type="button">保存分工</button>
+        </div>
+      </section>
+
+      <!-- 检索模型：资料库的语义检索。是可选项 —— 不配就只用关键词，
+           配了以后「药方」才搜得到只写了「方子」的那一段。 -->
+      <section class="settings-section wide" data-cat="retrieval">
+        <div class="section-head">
+          <h3>检索模型</h3>
+          <button id="btn-add-rt-provider" class="btn ghost mini add-provider" type="button" title="自己填名字 / Key / API 地址，加一家向量服务进来">+ 添加供应商</button>
+        </div>
+        <p class="hint">
+          资料库分两路找：<b>关键词</b>只认字面，秒回、不花钱；<b>语义</b>把意思变成坐标，
+          「药方」能搜到只写「方子」的那段，但要调一次云端、还要先建索引。
+          不填这项也能用，只是搜不到同义不同词的地方。
+        </p>
+        <label>
+          服务商
+          <select id="rt-provider"></select>
+        </label>
+        <label>Base URL<input id="rt-base" type="text" placeholder="https://api.siliconflow.cn/v1" /></label>
+        <label>API Key<input id="rt-key" type="password" placeholder="sk-…（留空＝不填；也可以用 SILICONFLOW_API_KEY 环境变量）" /></label>
+        <label>模型<input id="rt-model" type="text" placeholder="BAAI/bge-m3" /></label>
+        <label>向量维度<input id="rt-dim" type="number" placeholder="1024" /></label>
+        <label>
+          比较方式
+          <select id="rt-metric">
+            <option value="cosine">余弦（推荐；bge 系都是这个口径）</option>
+            <option value="dot">点积（服务端已归一化时选它，结果同余弦）</option>
+          </select>
+        </label>
+        <div class="tpl-actions">
+          <button id="btn-rt-save" class="btn mini" type="button">保存</button>
+          <button id="btn-rt-test" class="btn ghost mini" type="button" title="真发一条短文本过去，看维度对不对">测试连接</button>
+          <button id="btn-rt-del" class="btn ghost mini" type="button" title="只删自己添加的那家，内置的删不掉">删掉这家</button>
+        </div>
+        <div class="rt-state" id="rt-state"></div>
+        <div class="rt-index">
+          <!-- 空间徽标：未验证 / 要重建 / 就绪。三种说法不同，因为要人做的事不一样 -->
+          <div class="rt-space" id="rt-space"></div>
+          <div class="rt-index-text" id="rt-index-state">索引状态：还没建</div>
+          <div class="tpl-actions">
+            <button id="btn-rt-index" class="btn ghost mini" type="button" title="只算改过的段落，不会每次全量重算">建索引</button>
+            <button id="btn-rt-drop" class="btn ghost mini" type="button" title="换模型或资料大改时用">删索引</button>
+          </div>
+        </div>
+        <p class="hint-sm" style="margin-top:8px">
+          索引跟「模型 + 维度」绑定：换了模型，旧索引一律不用（不同模型的坐标不可比，
+          混着比会得到看着像分数、其实是噪声的东西）。
+        </p>
+      </section>
+
+      <!-- 文本模型：跟短剧模式同一份配置，改一边两边都变。
+           布局也照短剧来：一行「服务商」下拉，其余参数与模型收进折叠面板 ——
+           平时只看「哪家 · 哪个模型」就够，要改 Key 或换模型再展开。 -->
+      <section class="settings-section wide" data-cat="text">
+        <div class="section-head">
+          <h3>文本模型</h3>
+          <button id="btn-add-llm-provider" class="btn ghost mini add-provider" type="button" title="自己填名字 / Key / API 地址，加一家通道进来">+ 添加供应商</button>
+        </div>
+        <p class="hint" style="margin:0 0 12px">
+          写作全靠文本模型。这里跟短剧模式是<b>同一份配置</b>，那边改过这边也会变 ——
+          没必要为了写小说再填一遍 Key。
+        </p>
+        <label>服务商<select id="set-llm-active"></select></label>
+        <div class="fold" data-fold="llm">
+          <button class="fold-head" type="button" data-fold-toggle="llm">
+            <span class="fold-arrow"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></span>
+            <span class="fold-title">参数与模型</span>
+            <span class="fold-sum" id="fold-sum-llm"></span>
+          </button>
+          <div class="fold-body" id="fold-body-llm">
+            <div id="llm-provider-note" class="provider-note"></div>
+            <label id="set-llm-key-row">API Key（可填多个，一行一个）<textarea id="set-llm-key" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea></label>
+            <label>Base URL<input id="set-llm-base" type="text" placeholder="https://..." /></label>
+            <label>模型<select id="set-llm-model-select"></select></label>
+            <div class="row" style="margin-top:2px">
+              <span class="hint" style="margin:0">思考强度</span>
+              <button id="btn-probe-llm-effort" class="btn ghost mini" type="button" style="margin-left:auto" title="实测这个模型到底认哪几档（每档一次请求，只花几个 token）">实测</button>
+              <select id="set-llm-effort" class="mini-select" title="实测优先；没测过按通道出厂表"></select>
+            </div>
+            <div class="row">
+              <button id="btn-test-llm" class="btn ghost" type="button">测试连接</button>
+              <button id="btn-refresh-llm-models" class="btn ghost" type="button">刷新模型清单</button>
+              <span id="llm-status" class="hint"></span>
+            </div>
+            <div class="row" id="set-ollama-row" style="display:none">
+              <button id="btn-set-ollama-start" class="btn ghost" type="button">启动 Ollama</button>
+              <button id="btn-set-ollama-stop" class="btn ghost" type="button">停止 Ollama</button>
+              <span id="set-ollama-status" class="hint">没在运行就点左边那个，约 3-10 秒</span>
+            </div>
+            <div id="llm-model-list" class="model-list"></div>
+          </div>
+        </div>
+        <div class="fold" data-fold="overview">
+          <button class="fold-head" type="button" data-fold-toggle="overview">
+            <span class="fold-arrow"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></span>
+            <span class="fold-title">总览</span>
+            <span class="fold-sum" id="fold-sum-overview"></span>
+          </button>
+          <div class="fold-body" id="fold-body-overview">
+            <p class="hint-sm" style="margin:0 0 8px">写小说只用文本通道。这里列出所有可用的，点一下直接切过去。</p>
+            <div id="caps-grid" class="caps-grid"></div>
+          </div>
+        </div>
+        <div class="fold" data-fold="acct">
+          <button class="fold-head" type="button" data-fold-toggle="acct">
+            <span class="fold-arrow"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg></span>
+            <span class="fold-title">账号型免费渠道</span>
+            <span class="fold-sum" id="fold-sum-acct"></span>
+          </button>
+          <div class="fold-body" id="fold-body-acct">
+            <p class="hint" id="acct-note">复用你在 Our Free Model 里登录过的账号，不用再登录一次。能聊天的那几家可以拿来写正文。</p>
+            <div class="row">
+              <button id="btn-refresh-acct" class="btn ghost" type="button">刷新账号额度</button>
+              <span id="acct-status" class="hint"></span>
+            </div>
+            <div id="acct-list" class="quota-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Skill：小说模式只看 skills-novel/，跟短剧那侧完全隔开。 -->
+      <section class="settings-section wide" data-cat="skill">
+        <div class="section-head">
+          <h3>已安装的 Skill</h3>
+          <div class="row" style="margin:0">
+            <button id="btn-skill-del" class="btn ghost mini" type="button" title="删除模式：点卡片选中，选完点「确定」">删除</button>
+            <button id="btn-skill-del-ok" class="btn primary mini" type="button" hidden>确定</button>
+            <button id="btn-skill-refresh" class="btn ghost mini" type="button">刷新</button>
+            <button id="btn-skill-all-on" class="btn ghost mini" type="button">全部启用</button>
+            <button id="btn-skill-all-off" class="btn ghost mini" type="button">全部停用</button>
+            <button id="btn-skill-import" class="btn ghost mini" type="button">安装 Skill</button>
+            <button id="btn-skill-export" class="btn ghost mini" type="button">导出全部</button>
+          </div>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          扫描本软件自己的 <code>skills-novel/</code> 与插件目录 <code>plugins/skill-novel/</code> 里归小说的那些，项目内同名优先。
+          短剧的 skill 在这里看不见 —— 免得它把小说写成剧本。
+          每个后面的开关管「Agent 能不能读它」：停用不删文件，导出的包里照旧带着。
+        </p>
+        <div id="skill-status" class="hint" style="margin-bottom:8px"></div>
+        <div id="skill-list" class="skill-list"></div>
+        <input id="skill-file" type="file" accept=".md,.markdown,.json,.txt" hidden />
+      </section>
+
+      <!-- 插件：文件型插件（plugins/<类型>/ 里的 .tool.js / .umd.js / .ext.js / .agent.zip）。
+           与短剧模式的「插件」页同一个来源，只是不列 Skill（Skill 有自己那一页）。
+           MCP 服务不在这里 —— 它是另一回事（一条要 spawn 的命令，配置在 config.json），
+           混在同一页会让人以为「我装的插件怎么变成 MCP 了」。各归各页。 -->
+      <section class="settings-section wide" data-cat="plugins">
+        <div class="section-head">
+          <h3>插件</h3>
+          <div class="row" style="margin:0">
+            <button id="btn-plugin-refresh" class="btn ghost mini" type="button">刷新</button>
+          </div>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          插件装在 <code>userdata/plugins/&lt;类型&gt;/</code>，两个模式共用同一批文件。
+          点一行进去调它自己的设置；没声明设置项就只显示身份信息。
+        </p>
+        <div class="row plugin-install-row">
+          <button id="btn-plugin-file" class="btn ghost mini" type="button">从文件安装…</button>
+          <button id="btn-plugin-url" class="btn ghost mini" type="button">从网址安装…</button>
+          <label class="plugin-force" title="勾上才允许装同版本或更低版本">
+            <input type="checkbox" id="plugin-force" /> 强制安装
+          </label>
+          <span class="hint" style="margin:0">类型按文件名自动判断：<code>*.umd.js</code> 节点 · <code>*.tool.js</code> 工具 · <code>*.ext.js</code> 扩展 · <code>*.agent.zip</code> Agent</span>
+        </div>
+        <div id="plugin-status" class="hint" style="margin:8px 0"></div>
+        <div id="plugin-list" class="plugin-list"></div>
+        <div id="plugin-detail" class="plugin-detail" hidden></div>
+        <p class="hint" style="margin-top:10px">
+          想看已连的 MCP 服务，去左边「MCP」那一页。
+        </p>
+      </section>
+
+      <!-- 能力：软件自带的 13 个能力包（不是插件）。关掉之后它提供的工具下一轮
+           就从 Agent 工具表里消失，不用重启。与短剧模式的「能力」页是同一份实现
+           （renderer/capability-ui.js），这里只负责摆容器 —— 节点 id 必须一模一样，
+           那个文件是照 id 找元素的。 -->
+      <section class="settings-section wide" data-cat="capability">
+        <div class="section-head">
+          <h3>能力</h3>
+          <div class="row" style="margin:0">
+            <button id="btn-cap-diagnose" class="btn ghost mini" type="button">诊断</button>
+            <button id="btn-cap-export" class="btn ghost mini" type="button" title="导出一个 JSON，报问题时发过来">导出诊断包</button>
+            <button id="btn-cap-reset" class="btn ghost mini" type="button">恢复默认</button>
+          </div>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          这些是软件自带的能力包（不是插件）：<b>关掉之后它提供的工具下一轮就从 Agent 工具表里消失</b>，不用重启。
+          标着「基础」的不能关 —— Agent 主循环靠它们跑。想看装进来的插件，去上面的「插件」页。
+        </p>
+        <div id="cap-status" class="hint" style="margin:8px 0"></div>
+        <div id="cap-list" class="plugin-list"></div>
+        <div id="cap-diagnose" class="cap-diagnose" hidden></div>
+      </section>
+
+      <!-- 用量：与短剧模式同一份实现、同一个数据文件（userdata/token-usage.jsonl）。
+           排版照 DSH 的 Token 用量页。 -->
+      <section class="settings-section wide" data-cat="usage">
+        <div class="section-head">
+          <h3>Token 用量</h3>
+          <div class="row" style="margin:0">
+            <button id="btn-usage-pricing" class="btn ghost mini" type="button" title="按模型填单价，把 token 换算成钱">定价表</button>
+            <button id="btn-usage-refresh" class="btn ghost mini" type="button">刷新</button>
+          </div>
+        </div>
+        <p class="hint" id="usage-path" style="margin:0 0 12px">数据目录：—</p>
+
+        <div class="row usage-filters">
+          <select id="usage-range" class="text-input usage-sel">
+            <option value="1">1 天</option>
+            <option value="7">7 天</option>
+            <option value="30">30 天</option>
+            <option value="0">全部</option>
+          </select>
+          <select id="usage-model" class="text-input usage-sel">
+            <option value="">全部模型</option>
+          </select>
+        </div>
+
+        <div class="usage-cards" id="usage-cards"></div>
+        <div class="usage-chart" id="usage-chart"></div>
+        <div class="usage-grid" id="usage-grid"></div>
+      </section>
+
+      <!-- 定价表：把 token 换算成钱。存 config 的 usage.pricing，不进统计文件。 -->
+      <div id="modal-usage-pricing" class="modal">
+        <div class="modal-box pricing-box">
+          <h3 style="margin:0 0 6px">定价表</h3>
+          <p class="hint" style="margin:0 0 14px">
+            按模型填单价，单位<b>元 / 百万 token</b>。填了的模型会在「费用」卡里算出金额；
+            没填的显示「—」，不会算成 0（0 会被误读成免费）。
+          </p>
+          <div id="pricing-rows" class="pricing-rows"></div>
+          <div class="row" style="justify-content:flex-end;margin-top:14px">
+            <button id="pricing-cancel" class="btn ghost" type="button">取消</button>
+            <button id="pricing-save" class="btn primary" type="button">保存</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 插件市场：索引驱动的一键安装。与短剧模式同一份索引、同一套安装逻辑，
+           只是摆在小说模式这边 —— 写小说时想装个工具插件不用切回短剧模式。
+           索引来自 <数据根>/plugins/market.json，没有就用内置那份（market/ 下两个真示例）。 -->
+      <section class="settings-section wide" data-cat="market">
+        <div class="section-head">
+          <h3>插件市场</h3>
+          <div class="row" style="margin:0">
+            <a id="btn-doc-web" class="doc-link" href="#" title="在浏览器里打开开发者文档（仓库 docs/ 下的全部手册）">开发者文档 ↗</a>
+            <button id="btn-market-refresh" class="btn ghost mini" type="button">刷新</button>
+            <button id="btn-market-reset" class="btn ghost mini" type="button">恢复内置索引</button>
+          </div>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          市场是<b>索引驱动</b>的：一份 JSON 列着有哪些插件、各自的类型和下载地址。
+          索引默认用内置那份（<code>market/</code> 下两个真能装的示例）；
+          换成你自己的索引，就填一个 JSON 地址，或者直接把 JSON 粘进来。
+          <b>已装的不在这里列</b> —— 去左边「插件」那一页看已装清单、改设置、卸载。
+        </p>
+        <div class="row plugin-install-row">
+          <input id="market-index-url" class="text-input grow" type="text" placeholder="https://example.com/market.json" spellcheck="false" />
+          <button id="btn-market-pull" class="btn ghost mini" type="button">拉取索引</button>
+          <button id="btn-market-paste" class="btn ghost mini" type="button">粘贴 JSON…</button>
+          <label class="plugin-force" title="勾上才允许装同版本或更低版本">
+            <input type="checkbox" id="market-force" /> 强制安装
+          </label>
+        </div>
+        <div class="row plugin-install-row">
+          <input id="market-search" class="text-input grow" type="text" placeholder="搜名字 / 说明 / 标签" spellcheck="false" />
+          <div id="market-types" class="market-types"></div>
+        </div>
+        <div id="market-status" class="hint" style="margin:8px 0"></div>
+        <div id="market-list" class="market-list"></div>
+      </section>
+
+      <!-- MCP：外部服务。小说模式只看得到归属「两个模式」或 novel 的那些。 -->
+      <section class="settings-section wide" data-cat="mcp">
+        <div class="section-head">
+          <h3>已挂载的 MCP 服务</h3>
+          <div class="row" style="margin:0">
+            <button id="btn-mcp-refresh" class="btn ghost mini" type="button">刷新</button>
+            <button id="btn-mcp-test-all" class="btn ghost mini" type="button">全部测一遍</button>
+            <button id="btn-mcp-add" class="btn ghost mini" type="button">＋ 添加服务</button>
+          </div>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          MCP 是一条要启动的命令（本机进程走 stdio，远程走 http），文件装在 <code>plugins/</code> 里，
+          两者不是一回事 —— 装文件去「插件」页，这里只管连服务。
+          这里只列<b>小说模式能用</b>的服务。出图、剪辑、配音那些归短剧模式，写小说时用不到 ——
+          摆在这儿只会让 Agent 老想着去调它们。
+        </p>
+
+        <!-- 添加 MCP 服务：跟短剧模式那个是同一个形状、同一套 IPC。
+             命令认三种写法：绝对路径 / node·python 这种相对名 / bin:xxx.exe，
+             都由主进程 core/mcp/resolve.js 翻成本机真实路径，配置能跟着人走。 -->
+        <form id="mcp-add-form" class="mcp-add" hidden>
+          <div class="lsf-row">
+            <label style="flex:1 1 220px">名字 *
+              <input id="maf-name" type="text" placeholder="如 文件系统 / 我的搜索服务" />
+            </label>
+            <label style="flex:1 1 220px">怎么跑
+              <div class="mcp-kind-pick">
+                <button id="maf-t-stdio" class="btn ghost mini" type="button" data-t="stdio">本机进程</button>
+                <button id="maf-t-http" class="btn ghost mini" type="button" data-t="http">远程 http</button>
+              </div>
+            </label>
+          </div>
+
+          <div id="maf-stdio-box">
+            <div class="lsf-row">
+              <label style="flex:1 1 100%">命令 *
+                <div class="lsf-pick">
+                  <input id="maf-command" type="text" placeholder="node / python / uvx / bin:xxx.exe，或直接选文件" />
+                  <button id="maf-pick" class="btn ghost mini" type="button">选文件…</button>
+                </div>
+              </label>
+            </div>
+            <div class="lsf-row">
+              <label style="flex:1 1 100%">参数（一行一个，可空）
+                <textarea id="maf-args" placeholder="npm:@modelcontextprotocol/server-memory&#10;data:projects"></textarea>
+              </label>
+            </div>
+            <p class="mcp-tip">
+              命令可以只写 <code>node</code> / <code>python</code>，启动时按本机情况自己找；
+              参数里支持 <code>npm:包名</code>、<code>py:模块名</code>、<code>bin:文件名</code>、
+              <code>app:相对路径</code>、<code>data:相对路径</code>。这样换台机器、挪个盘都不用改配置。
+            </p>
+          </div>
+
+          <div id="maf-http-box" hidden>
+            <div class="lsf-row">
+              <label style="flex:1 1 100%">地址 *
+                <input id="maf-url" type="text" placeholder="http://127.0.0.1:10588/mcp" />
+              </label>
+            </div>
+            <div class="lsf-row">
+              <label style="flex:1 1 100%">Token（可空）
+                <input id="maf-token" type="password" placeholder="需要鉴权才填；只存在主进程，不回显" />
+              </label>
+            </div>
+          </div>
+
+          <div class="lsf-row">
+            <label style="flex:1 1 100%">给谁用
+              <div class="row" style="margin:2px 0 0;gap:14px">
+                <label class="row" style="margin:0;flex:none"><input type="checkbox" id="maf-mode-drama" style="width:auto;margin-right:6px" /><span>短剧模式</span></label>
+                <label class="row" style="margin:0;flex:none"><input type="checkbox" id="maf-mode-novel" style="width:auto;margin-right:6px" /><span>小说模式</span></label>
+              </div>
+            </label>
+          </div>
+
+          <div class="lsf-row ls-form-acts">
+            <button id="maf-save" class="btn primary mini" type="submit">保存</button>
+            <button id="maf-cancel" class="btn ghost mini" type="button">取消</button>
+            <span class="hint" style="margin:0">保存后立刻出现在清单里；起不来的会直接标出缺什么。</span>
+          </div>
+        </form>
+
+        <div id="mcp-status" class="hint" style="margin-bottom:8px"></div>
+        <div id="mcp-list" class="nm-mcp-list"></div>
+        <p class="hint" style="margin-top:10px">
+          两个模式都要用就别勾「给谁用」；只想给小说用就只勾小说。加错了随时点这一行的「移除」。
+        </p>
+      </section>
+
+      <!-- 记忆：小说侧自己的记忆库（与短剧模式分开），外加记忆星图。 -->
+        <section class="settings-section wide" data-cat="memory">
+          <!-- 版式与短剧模式那一页逐项一致（同一份 memory-ui.js 驱动）：
+               页签行 → 工具行 → 三格计数胶囊 → 分组标题 → 卡片。 -->
+          <div class="mem-tabs" role="tablist">
+            <button class="mem-tab on" type="button" role="tab" data-memtab="list">记忆</button>
+            <button class="mem-tab" type="button" role="tab" data-memtab="graph">记忆星图</button>
+          </div>
+
+          <div class="mem-pane" data-mempane="list">
+            <div class="mem-toolbar">
+              <button id="btn-mem-cross" class="mem-tool" type="button">跨模式回忆（看短剧）</button>
+              <button id="btn-mem-preview" class="mem-tool" type="button">注入预览</button>
+              <input id="mem-query" class="mem-search" type="text" placeholder="搜索记忆..." />
+              <button id="btn-mem-search" class="mem-icon" type="button" title="搜索">搜</button>
+              <button id="btn-mem-reset" class="mem-icon" type="button" title="显示全部">↻</button>
+              <button id="btn-mem-sweep" class="mem-icon" type="button" title="体检">⚕</button>
+              <button id="btn-mem-dir" class="mem-icon" type="button" title="打开记忆文件夹">📁</button>
+            </div>
+
+            <div class="mem-counts">
+              <button class="mem-pill" type="button" data-memfilter="all" title="显示全部记忆"><span class="mem-pill-label">全部</span><b id="mem-count-all">—</b></button>
+              <button class="mem-pill" type="button" data-memfilter="inj" title="只看每轮常驻注入的"><span class="mem-pill-label">常驻</span><b id="mem-count-inj">—</b></button>
+              <button class="mem-pill" type="button" data-memfilter="od" title="只看按需检索的"><span class="mem-pill-label">按需</span><b id="mem-count-od">—</b></button>
+              <span id="mem-budget" class="mem-budget"></span>
+            </div>
+
+            <div id="mem-cross-note" class="mem-note"></div>
+
+            <div id="mem-preview" class="mem-preview" hidden></div>
+
+            <div class="mem-add">
+              <textarea id="mem-new" class="mem-textarea" rows="3" maxlength="8000" placeholder="要记住什么？例如：主角一律称「她」，不写「女主角」。"></textarea>
+              <div class="mem-add-row">
+                <input id="mem-new-keywords" class="mem-input" type="text" placeholder="关键词，逗号分隔（便于将来搜到）" />
+                <label class="mem-check"><input id="mem-new-injected" type="checkbox" /> 每轮都带上</label>
+                <button id="btn-mem-save" class="mem-save" type="button">记住</button>
+              </div>
+            </div>
+
+            <div id="mem-note" class="mem-note"></div>
+            <div id="mem-list" class="mem-list"></div>
+          </div>
+
+          <div class="mem-pane" data-mempane="graph" hidden>
+            <p class="mem-note" style="margin:0 0 10px">
+              把记忆连成一张图：同一人物、同关键词、共激活都会被连起来。<b>星图只读不写</b>，改记忆还是在「记忆」页签里。
+            </p>
+            <div class="mem-toolbar">
+              <button id="btn-nebula-start" class="mem-tool primary" type="button">启动星图</button>
+              <button id="btn-nebula-open" class="mem-tool" type="button">打开星图窗口</button>
+              <button id="btn-nebula-stop" class="mem-tool" type="button">停掉</button>
+              <span id="nebula-state" class="mem-budget"></span>
+            </div>
+            <div id="nebula-report" class="mem-list"></div>
+          </div>
+        </section>
+
+        <!-- billion：billion-context 压缩代理。整页 iframe 内嵌 bili 自己的 Web UI ——
+             与短剧模式那一页逐项一致（同一个实例、同一份状态、同一套页签）。
+             iframe 里的 `?embed=1` 会让 bili 自己隐藏品牌栏，只剩标签行和内容。 -->
+      <section class="settings-section wide" data-cat="billion">
+        <h3>上下文压缩 <span class="bili-accent">billion-context</span><span id="bili-badge" class="bili-badge" hidden></span></h3>
+        <p class="hint" style="margin:-6px 0 12px">查看压缩状态、会话与上下文窗口。</p>
+
+        <label class="bili-switch">
+          <input type="checkbox" id="bili-compress" />
+          <span>所有模型通道都经本机代理压缩</span>
+          <span id="bili-compress-state" class="bili-compress-state"></span>
+        </label>
+        <p class="hint" style="margin:-4px 0 12px">
+          开关只改「发请求时走不走代理」，不改任何通道的 Base URL。关掉或代理没起来时自动退回直连，
+          所以换电脑、换上游都不用改地址。
+        </p>
+
+        <!-- 与 DSH 的两条斜杠命令一一对应（与短剧模式那一页逐项一致）：
+             /acp → bili 的 status.panel；/acp-cache → tool:"acp_cache"。 -->
+        <div class="bili-acp">
+          <button id="btn-bili-acp" class="btn ghost" type="button" title="等同 DSH 里的 /acp">状态 /acp</button>
+          <button id="btn-bili-cache" class="btn ghost" type="button" title="等同 DSH 里的 /acp-cache">缓存对账 /acp-cache</button>
+          <span id="bili-acp-note" class="bili-acp-note"></span>
+        </div>
+        <pre id="bili-acp-out" class="bili-acp-out" hidden></pre>
+
+        <div class="bili-bar">
+          <div class="bili-tabs" id="bili-tabs">
+            <button class="bili-tab on" data-page="overview">总览</button>
+            <button class="bili-tab" data-page="sessions">会话</button>
+            <button class="bili-tab" data-page="config">配置</button>
+            <button class="bili-tab" data-page="logs">日志</button>
+            <button class="bili-tab" data-page="updates">版本</button>
+            <button class="bili-tab" data-page="blog">博客</button>
+            <button id="btn-bili-open" class="bili-tab bili-open" title="在浏览器里打开 bili 自带的 Web UI">打开 Web UI</button>
+          </div>
+          <div class="bili-actions">
+            <button id="btn-bili-start" class="btn primary" hidden>启动代理</button>
+            <button id="btn-bili-reload" class="btn ghost" title="重新探测并刷新面板">刷新</button>
+            <button id="btn-bili-config" class="btn ghost">打开配置文件</button>
+          </div>
+        </div>
+
+        <div id="bili-state" class="bili-state" hidden></div>
+        <iframe id="bili-frame" class="bili-frame" title="billion-context" hidden></iframe>
+      </section>
+
+        <!-- 开发者选项：与短剧模式那一页逐项对齐、共用同一份 config.json 与 localStorage。
+           按约定去掉「本地服务」和「本地工具」两块 —— 小说模式不用它们。 -->
+      <section class="settings-section wide" data-cat="dev">
+        <h3>开发者选项</h3>
+        <p class="hint" style="margin:0 0 14px">
+          调试与扩展相关的开关。这一页和短剧模式的开发者设置是同一份配置，改哪边都生效；
+          这里只影响本机这份安装，不碰任何项目文件。
+        </p>
+
+        <div class="sw-row">
+          <div class="sw-text"><b>开发者工具</b><span>打开 Chromium DevTools，看渲染进程的控制台与网络。</span></div>
+          <button id="btn-devtools" class="btn ghost mini" type="button">打开 DevTools</button>
+        </div>
+
+        <div class="sw-row">
+          <div class="sw-text"><b>模拟平台</b><span>只在调试时用：让软件以为自己跑在别的系统上。</span></div>
+          <select id="cfg-dev-platform" class="mini-select">
+            <option value="actual">实际平台</option>
+            <option value="win32">Windows</option>
+            <option value="darwin">macOS</option>
+            <option value="linux">Linux</option>
+          </select>
+        </div>
+
+        <div class="sw-row">
+          <div class="sw-text"><b>首次使用引导</b><span>重置短剧模式的引导标记（引导页只在短剧模式有）。</span></div>
+          <button id="btn-reset-wizard" class="btn ghost mini" type="button">重置引导标记</button>
+        </div>
+
+        <div class="sw-row">
+          <div class="sw-text"><b>更新说明</b><span>看这一版改了什么。</span></div>
+          <button id="btn-show-changelog" class="btn ghost mini" type="button">查看更新说明</button>
+        </div>
+
+        <div class="sw-row">
+          <div class="sw-text"><b>供应商开发工具</b><span>新建一个自定义供应商通道（协议 / 地址 / Key）。</span></div>
+          <button id="btn-dev-provider" class="btn ghost mini" type="button">开发供应商</button>
+        </div>
+
+        <div class="sw-row">
+          <div class="sw-text"><b>Agent 系统提示词</b><span>看并改制作 Agent 的默认系统提示。</span></div>
+          <button id="btn-dev-agent-prompt" class="btn ghost mini" type="button">编辑提示词</button>
+        </div>
+
+        <h3 style="margin-top:20px">自定义更新源</h3>
+        <p class="hint" style="margin:0 0 8px">留空则用内置地址。改完下次启动检查更新时生效。</p>
+        <div class="inline-row">
+          <input id="cfg-update-source" placeholder="https://example.com/desktopUpdates" />
+          <button id="btn-save-update-source" class="btn ghost mini" type="button">保存</button>
+        </div>
+
+        <h3 style="margin-top:20px">手动安装插件</h3>
+        <p class="hint" style="margin:0 0 8px">
+          节点是 <code>.umd.js</code> 单文件。装进 <code>userdata/nodes/</code>，重启后在画布节点菜单里出现。
+        </p>
+        <div class="inline-row" style="margin-bottom:8px">
+          <select id="cfg-node-target" class="mini-select" style="flex:none;width:190px">
+            <option value="board">画布节点</option>
+            <option value="provider">供应商通道</option>
+            <option value="skill">Skill</option>
+          </select>
+          <button id="btn-pick-node-file" class="btn ghost mini" type="button">选择本地节点文件</button>
+          <span id="node-install-status" class="hint"></span>
+        </div>
+        <div class="inline-row">
+          <input id="cfg-node-url" placeholder="https://example.com/imageNode.umd.js" />
+          <button id="btn-install-node-url" class="btn ghost mini" type="button">从 URL 安装</button>
+        </div>
+        <label class="row" style="margin-top:10px">
+          <input type="checkbox" id="cfg-force-install" style="width:auto;margin-right:6px" />
+          <span class="hint" style="margin:0">强制安装（允许覆盖同版本或降级）</span>
+        </label>
+
+        <h3 style="margin-top:20px">浏览器持久缓存</h3>
+        <p class="hint" style="margin:0 0 8px">
+          这里存的是界面自己的「小记性」—— 关掉软件、重启电脑都还在，不需要重新设置。
+          和短剧模式共用同一份 localStorage。现在实际用到的几项：
+        </p>
+        <ul class="hint ls-legend">
+          <li><code>manju.theme</code> —— 深色还是浅色</li>
+          <li><code>manju.wizardDone</code> —— 首次引导看过没有；删掉它，下次启动会重新弹引导</li>
+          <li><code>settingsCat</code> —— 设置页上次停在哪一类，下次打开还是那一页</li>
+          <li><code>manju.noask.*</code> —— 你在确认框里勾过「别再问」的那些</li>
+          <li><code>railWidth</code> / <code>chatPaneWidth</code> —— 左栏和 Agent 栏的宽度（老配置的兜底，新版本存在配置里）</li>
+        </ul>
+        <p class="hint" style="margin:0 0 8px">
+          改了要重新加载才生效。导出会存成一个 json，换台机器导入就能把习惯带过去；
+          导入只覆盖同名的项，其它项保留。删错了不会坏数据（都是界面偏好，不是项目内容），
+          顶多是回到默认样子。
+        </p>
+        <div class="row" style="margin:0 0 10px">
+          <button id="btn-ls-import" class="btn ghost mini" type="button">导入</button>
+          <button id="btn-ls-export" class="btn ghost mini" type="button">导出</button>
+          <button id="btn-ls-refresh" class="btn ghost mini" type="button">刷新列表</button>
+          <input type="file" id="ls-file" accept=".json" hidden />
+        </div>
+        <div id="ls-list" class="ls-list"></div>
+      </section>
+
+      <section class="settings-section wide" data-cat="presets">
+        <div class="section-head">
+          <h3>小说家的人设</h3>
+          <div class="row" style="margin:0">
+            <button id="btn-preset-refresh" class="btn ghost mini" type="button">刷新</button>
+            <button id="btn-preset-add" class="btn ghost mini" type="button">新建一套</button>
+          </div>
+        </div>
+        <p class="hint" style="margin:0 0 10px">
+          <b>小说 Agent</b> 只列写小说那套：选中哪个，小说模式就用哪个的人设；
+          短剧模式的「制作 Agent」「剪辑师」在这里看不见，也顶不掉。
+          <b>通用 Agent</b> 两个模式共用一份 —— 在这里改了人设，短剧那边看到的就是改过的。
+        </p>
+        <div id="preset-state" class="hint" style="margin-bottom:10px"></div>
+        <!-- 卡片，不是列表：一套预设是「名字 + 循环 + 一整段人设」，
+             摊成一行只会把最重要的人设藏进另一个框里，改起来还得先在下面找回它在编辑谁。 -->
+        <div id="preset-cards" class="preset-cards"></div>
+
+        <div class="section-head" style="margin-top:18px">
+          <h4>通用 Agent</h4>
+          <button id="btn-preset-add-any" class="btn ghost mini" type="button">＋ 加一个</button>
+        </div>
+        <p class="hint">两个模式都能选的助手：<b>维护者</b> 只管给软件添零件（上网找 MCP 服务 / skill / 插件，装进来、停用、卸掉），不碰正文。这里只有一份，改哪儿两个模式都跟着变。</p>
+        <div id="preset-cards-any" class="preset-cards"></div>
+      </section>
+
+      <!-- 关于：跟短剧模式那一页用同一套结构与样式（.about-hero / .about-grid /
+           .about-paths 都在 style.css 里，两页共用），只是说明文字换成小说模式的。 -->
+      <section class="settings-section wide" data-cat="about">
+        <div class="about-hero">
+          <span class="about-mark" data-logo="52" aria-hidden="true"></span>
+          <div class="about-title">
+            <b>许愿台</b>
+            <span class="about-ver" id="about-ver">—</span>
+            <p>本地跑的写小说 / 分镜 / 出片工作台。一本书就是一个文件夹，正文与设定都是能用别的编辑器打开的 .md；项目数据全在本机，不上传。</p>
+          </div>
+        </div>
+        <div class="about-grid">
+          <div class="ag-item"><span>运行环境</span><b id="about-runtime">Electron</b></div>
+          <div class="ag-item"><span>数据目录</span><b id="about-dataroot">—</b></div>
+          <div class="ag-item"><span>项目目录</span><b id="about-projroot">—</b></div>
+          <div class="ag-item"><span>配置文件</span><b id="about-cfgfile">—</b></div>
+        </div>
+        <div class="row">
+          <button id="btn-about-paths" class="btn ghost" type="button">查看数据目录</button>
+          <button id="btn-about-copy" class="btn ghost" type="button">复制环境信息</button>
+        </div>
+        <pre id="about-paths" class="about-paths" hidden></pre>
+
+        <!-- config.json 读坏了才会出现：告诉用户原文件还在，别以为数据全丢了。 -->
+        <div id="about-config-warn" class="about-warn" hidden></div>
+
+        <!-- 自动更新：三个按钮按 phase 轮流出现，状态文字始终在。
+             结构与短剧模式那一页完全一致，样式在 style.css 里两页共用。 -->
+        <div class="about-update">
+          <div class="row">
+            <button id="btn-about-update" class="btn ghost" type="button">检查更新</button>
+            <button id="btn-about-update-dl" class="btn" type="button" hidden>下载更新</button>
+            <button id="btn-about-update-install" class="btn" type="button" hidden>重启并安装</button>
+          </div>
+          <div class="about-update-bar" id="about-update-bar" hidden>
+            <div class="about-update-fill" id="about-update-fill"></div>
+          </div>
+          <p class="hint" id="about-update-status">启动时会自动检查一次；发现新版后需要你点「下载更新」。</p>
+        </div>
+
+        <p class="hint" style="margin-top:14px">© 2026 许愿台 · 每一个灵感，都值得被看见。</p>
+      </section>
+
+    </div>
+  </div>
+  <div class="drawer-foot">
+    <span id="cfg-save-state" class="save-state">改动会自动保存</span>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button id="btn-reset-config" class="btn danger" type="button" title="清掉 API Key 与通道选择，回到出厂状态；项目与正文不受影响">恢复默认设置</button>
+      <button id="btn-save-config" class="btn primary" type="button" title="把当前界面上的值再写一遍，确保立刻落盘">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="novel-mode.js"></script>
+<script src="splash-vine.js"></script>
+<script src="splash.js"></script>
+
+<script src="logo.js"></script>
+</body>
+</html>

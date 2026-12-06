@@ -1,0 +1,179 @@
+{
+  "version": 2,
+  "updatedAt": "2026-12-05",
+  "note": "15 个能力包 ↔ DSH 能力名的一一映射。level: A=命名差异(行为等价) B=语义差异(会出功能不同) C=本地独有。status: done=已对齐, todo=仍有差异(见 gap 里写清是什么)。P0-P4 改造后，15 项里 14 项 done，剩 1 项是结构性差异（本地独有，不算缺）。",
+  "items": [
+    {
+      "id": "base",
+      "name": "能力总览",
+      "dsh": [
+        "插件清单",
+        "skill 清单"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已加真探针（模型可达 / 端口占用 / 缺密钥 / 磁盘可写），体检能查出真问题了。这里只做「注册表 + 探针」的总览：本软件自己的 skill 与 MCP 清单分别由 skill-catalog / mcp-catalog 两个包提供，按当前模式过滤。DSH 进程内的 skill / MCP 不在本软件的视野里，也不该在 —— 那是另一个程序的运行时状态。"
+    },
+    {
+      "id": "inspector-profile",
+      "name": "体检",
+      "dsh": [
+        "doctor",
+        "status"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已从「汇总步数」升级为四项真探针：模型（GET /models，401 就是密钥错）、端口（connect 判占用）、密钥（只看有没有，不回显）、磁盘（真写真删）。仍不做的：进程级健康检查（本软件没有常驻服务）。"
+    },
+    {
+      "id": "session-search",
+      "name": "会话检索",
+      "dsh": [
+        "session_search",
+        "session_event_search"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已加血缘：每条会话能往上追父任务、往下列子代（core/agent/lineage.js），检索结果带「派给谁 / 谁派来的 / 替换了哪条」。v2 索引给每条 doc 标了模式（m 字段），默认只搜当前项目模式（短剧不会搜出小说章节），要跨模式得显式传 mode:\"all\"。搜的是本软件自己的项目数据，没有别的会话库可搜。"
+    },
+    {
+      "id": "token-meter",
+      "name": "用量",
+      "dsh": [
+        "acp_status",
+        "acp_cache"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已加缓存命中拆分（认 OpenAI/Anthropic/中转三种字段名），能算命中率，也回答得了「这一轮为什么便宜」。端点不回缓存字段时明确说「看不出来」，不拿 0 冒充。"
+    },
+    {
+      "id": "subagent",
+      "name": "子任务",
+      "dsh": [
+        "subagent",
+        "subagent_fork",
+        "send_message"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已加 fork（新任务带上父任务的过程 + 记 forkOf）与 trace（往回列血缘）。仍无 agent 间消息总线 —— 单进程没有第二个常驻 Agent 可发消息。"
+    },
+    {
+      "id": "goal",
+      "name": "目标",
+      "dsh": [
+        "create_goal",
+        "update_goal",
+        "get_goal"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已加 revision 乐观锁（拿旧号改会被拒）、rounds 上限、以及「同一个卡点连续 3 次才算 blocked」（换说法重新计数）。"
+    },
+    {
+      "id": "plan-mode",
+      "name": "方案模式",
+      "dsh": [
+        "exit_plan_mode"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已从「调到了再拦」改成「工具集整体替换」：方案模式下写工具物理不存在（toolsForMode 过滤），新增工具不会因为忘挂拦截而漏。"
+    },
+    {
+      "id": "tool-todo",
+      "name": "任务清单",
+      "dsh": [
+        "todo_write"
+      ],
+      "level": "A",
+      "risk": false,
+      "status": "done",
+      "gap": "能力等价，只有状态字段名不同（doing/done ↔ in_progress/completed）"
+    },
+    {
+      "id": "approval",
+      "name": "审批补强",
+      "dsh": [
+        "approval policy"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已抽出统一策略对象（core/agent/policy.js：isWriteTool / normalizeLevel / shouldAsk），档位 inherit→step→auto→never 可在能力页直接切。另加写前沙箱：越出项目根/数据根/tmp 的写直接被拒。"
+    },
+    {
+      "id": "ralph",
+      "name": "换人重跑",
+      "dsh": [
+        "ralph"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已改成真 fresh：每轮新开 Agent（不读上一轮对话），且固定在同一个「工作区」项目里跑 —— 上一轮写进文件的产出下一轮读得到（原来每轮删临时项目，等于失忆）。"
+    },
+    {
+      "id": "web-app",
+      "name": "观察窗",
+      "dsh": [
+        "Web GUI URL",
+        "publish_artifact"
+      ],
+      "level": "A",
+      "risk": false,
+      "status": "done",
+      "gap": "只给本地地址，不做托管发布；关电脑就断"
+    },
+    {
+      "id": "recommendations",
+      "name": "下一步建议",
+      "dsh": [],
+      "level": "C",
+      "risk": false,
+      "status": "done",
+      "gap": "本地独有，DSH 无对应，不算差异"
+    },
+    {
+      "id": "auto-review",
+      "name": "自查",
+      "dsh": [
+        "workflow 自审"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "已是真质量门：查出客观问题就给主循环发【不算完】，这一轮的「做完了」被拦下、硬留一轮去修（最多拦 2 次，防烧上下文）。关掉质量门开关则退回纯提醒。"
+    },
+    {
+      "id": "skill-catalog",
+      "name": "Skill 清单",
+      "dsh": [
+        "skill 工具 / available_skills 目录"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "从 DSH 进程内的 skill 目录改成读本软件自己的两套 skill 目录：短剧 skills/ + <dataRoot>/plugins/skill，小说 skills-novel/ + <dataRoot>/plugins/skill-novel。看不到 DSH 的 ~/.dsh/skills —— 那是另一个进程的东西，本软件不该列。被人在设置页关掉的 skill 仍然列出并标 enabled:false，不会凭空消失。"
+    },
+    {
+      "id": "mcp-catalog",
+      "name": "MCP 清单",
+      "dsh": [
+        "list_mcp_resources / read_mcp_resource"
+      ],
+      "level": "B",
+      "risk": false,
+      "status": "done",
+      "gap": "只列本软件 core/mcp/servers.js 里注册的服务器，按 modes 字段做模式隔离（没写 modes = 两模式通用）。stdio 型会顺手探一次可执行文件在不在，返回 ready/missing。token 与 key 类 env 一律打码，只报 hasToken。看不到 DSH 进程的 MCP 连接 —— 不归本软件管。"
+    }
+  ]
+}

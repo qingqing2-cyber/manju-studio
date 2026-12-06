@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>侧栏能力卡 e2e</title>
+<link rel="stylesheet" href="../../renderer/style.css">
+<style>
+  body { padding: 20px; font-family: system-ui, "Microsoft YaHei", sans-serif; }
+  /* 侧栏是窄的，这里照窄的来 —— 宽屏下画得下不代表侧栏里画得下 */
+  #wrap { width: 380px; }
+  #input { width: 100%; }
+</style>
+</head>
+<body>
+<!--
+  这个页面不是产品界面，只用于 e2e：把真实 renderer/cap-side.js 挂到真 Chromium 里跑。
+  它验的是「只有真浏览器才看得出来」的那部分：卡片有没有互相压住、长目标会不会把
+  侧栏撑爆、点建议有没有真的填进输入框。
+-->
+<div id="wrap">
+  <div id="cap-side" class="cap-side" hidden></div>
+  <input id="input" placeholder="输入框（建议卡会填这里）">
+</div>
+<script type="module">
+import { mountCapSide } from '../../renderer/cap-side.js'
+
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag)
+  if (cls) n.className = cls
+  if (text != null) n.textContent = text
+  return n
+}
+const toast = (t) => {
+  window.__toasts = window.__toasts || []
+  window.__toasts.push(String(t))
+}
+
+// 项目由主进程用 executeJavaScript 塞进来（真软件里是 state.project）
+window.__proj = null
+window.__pid = ''
+
+const m = mountCapSide({
+  api: window.manju,
+  el,
+  toast,
+  root: '#cap-side',
+  project: () => window.__proj,
+  projectId: () => window.__pid,
+})
+
+window.__cap = m
+window.__ready = (async () => {
+  // 主进程会在 loadFile 之后、读 __ready 之前把项目和 id 写好，这里只等它
+  for (let i = 0; i < 40; i++) {
+    if (window.__pid) break
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  await m.refresh()
+  return true
+})()
+</script>
+</body>
+</html>

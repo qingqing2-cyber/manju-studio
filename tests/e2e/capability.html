@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>能力页 e2e</title>
+<link rel="stylesheet" href="../../renderer/style.css">
+<style>
+  body { padding: 20px; font-family: system-ui, "Microsoft YaHei", sans-serif; }
+  .settings-section { max-width: 900px; }
+</style>
+</head>
+<body>
+<!--
+  这个页面不是产品界面，只用于 e2e：把真实 renderer/capability-ui.js 挂到真 Chromium 里跑，
+  看它在真 CSS、真布局、真 IPC 下画成什么样。DOM 桩证明不了「行有没有挤在一起」
+  「折叠箭头有没有偏」「按钮点下去有没有反应」这些只有真浏览器才看得出的东西。
+-->
+<section class="settings-section" data-cat="capability">
+  <div class="row">
+    <!-- 用户实测找不到的两个入口：用量、审批。它们是页面级直达按钮，
+         点下去要展开分组 + 打开那一行的详情 + 滚过去。 -->
+    <button id="btn-cap-usage" class="btn ghost mini">用量</button>
+    <button id="btn-cap-approval" class="btn ghost mini">审批</button>
+    <button id="btn-cap-diagnose" class="btn ghost mini">诊断</button>
+    <button id="btn-cap-export" class="btn ghost mini">导出诊断</button>
+    <button id="btn-cap-reset" class="btn ghost mini">恢复默认</button>
+  </div>
+  <p id="cap-status" class="hint"></p>
+  <div id="cap-list"></div>
+  <div id="cap-detail" hidden></div>
+  <div id="cap-diagnose" hidden></div>
+</section>
+<script type="module">
+import { bindCapabilityCat } from '../../renderer/capability-ui.js'
+
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag)
+  if (cls) n.className = cls
+  if (text != null) n.textContent = text
+  return n
+}
+const toast = (t) => {
+  window.__toasts = window.__toasts || []
+  window.__toasts.push(String(t))
+  console.log('[toast]', t)
+}
+
+const page = bindCapabilityCat({
+  api: window.manju,
+  el,
+  toast,
+  friendly: (e) => String(e?.message || e),
+})
+
+// 给主进程的探针用：等页面画完再截图/点按钮
+window.__ready = page.open().then(() => {
+  window.__page = page
+  return true
+})
+</script>
+</body>
+</html>

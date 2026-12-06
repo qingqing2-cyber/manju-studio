@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>独立 DSH 改造方案</title>
+<style>
+  :root{
+    --bg:#faf7f2; --card:#fff; --ink:#1f1b16; --muted:#7a7167; --line:#e6ded2;
+    --red:#b4372f; --amber:#b07a12; --green:#2f7a4f; --blue:#2f5f8a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:15px/1.7 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .wrap{max-width:1120px;margin:0 auto;padding:40px 24px 80px}
+  h1{font-size:26px;margin:0 0 6px;letter-spacing:.3px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:28px}
+  h2{font-size:18px;margin:40px 0 14px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+  .lead{background:#fff4e8;border:1px solid #f0dcc2;border-left:4px solid var(--amber);
+    padding:16px 18px;border-radius:8px;margin:0 0 8px}
+  .lead b{color:var(--red)}
+  table{width:100%;border-collapse:collapse;background:var(--card);
+    border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:13.5px}
+  th,td{padding:9px 11px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+  th{background:#f3ece2;font-weight:600;font-size:12.5px;color:#5a5147;white-space:nowrap}
+  tr:last-child td{border-bottom:0}
+  td.c{white-space:nowrap}
+  .tag{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11.5px;
+    font-weight:600;letter-spacing:.3px}
+  .A{background:#e6f2ea;color:var(--green)}
+  .B{background:#fdf0dc;color:var(--amber)}
+  .D{background:#fbe6e4;color:var(--red)}
+  .C{background:#e8eef6;color:var(--blue)}
+  .risk{color:var(--red);font-weight:600}
+  .arch{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:22px}
+  .layer{border:1px dashed #d8cdbd;border-radius:8px;padding:12px 14px;margin:0 0 10px;background:#fdfbf8}
+  .layer .t{font-size:12px;color:var(--muted);letter-spacing:.6px;margin-bottom:6px}
+  .layer .n{font-weight:600}
+  .kern{background:#fff8ee;border:1px solid #f0dcc2}
+  .kern .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-top:8px}
+  .kern .item{background:#fff;border:1px solid #eee3d4;border-radius:6px;padding:7px 10px;font-size:13px}
+  .kern .item b{color:var(--blue)}
+  .arrow{text-align:center;color:#c3b6a4;font-size:15px;line-height:1;margin:2px 0}
+  .road{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}
+  .step{flex:1 1 190px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:13px 15px}
+  .step .k{font-size:11.5px;color:var(--muted);letter-spacing:.8px}
+  .step .h{font-weight:600;margin:3px 0 6px}
+  .step .d{font-size:12.5px;color:#5f564c}
+  .step .v{margin-top:8px;font-size:12px;color:var(--green)}
+  .note{font-size:12.5px;color:var(--muted);margin-top:10px}
+  .cmp td:first-child{color:var(--muted);width:30%}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>把本软件做成「真正的独立 DSH」</h1>
+  <div class="sub">2026-12-05 · 对照 13 项能力逐条定级 · 四阶段改造路线</div>
+
+  <div class="lead">
+    <b>会不同。</b> 13 项里 <b>9 项是语义差异</b>（不是叫法不同），其中 <b>3 项是危险差异</b>：
+    方案模式靠「拦截」所以会漏拦、换人重跑其实没换人、自查只给建议等于没有质量门。
+    其余 2 项是纯命名差异，1 项本地独有。
+  </div>
+
+  <h2>一、13 项能力对齐</h2>
+  <table>
+    <thead><tr><th style="width:3%">#</th><th style="width:11%">能力</th><th style="width:20%">本地怎么做</th><th style="width:17%">DSH 对应</th><th style="width:6%">级</th><th>会导致什么不同</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>能力总览</td><td>自建注册表，只读 userdata/</td><td>设置→插件 / skill 清单</td><td class="c"><span class="tag B">B</span></td><td>看不到 DSH 自带 skill / MCP，用户以为「总览=全部」</td></tr>
+      <tr><td>2</td><td>体检</td><td>汇总步数 / 卡住计数 / 工具失败数</td><td>doctor / status</td><td class="c"><span class="tag B">B</span></td><td>点体检<b>查不出</b>缺密钥、端口占用、模型不可达</td></tr>
+      <tr><td>3</td><td>会话检索</td><td>JSON 倒排 + 中文 2-gram</td><td>session_search</td><td class="c"><span class="tag B">B</span></td><td>搜得到原文，搜不到血缘：谁派的、替换了哪条</td></tr>
+      <tr><td>4</td><td>用量</td><td>按项目记账</td><td>acp_status / acp_cache</td><td class="c"><span class="tag B">B</span></td><td>无 cache 命中拆分 → 看不出「这轮为什么贵」</td></tr>
+      <tr><td>5</td><td>子任务</td><td>深度上限 3，需执行器</td><td>subagent / fork / send_message</td><td class="c"><span class="tag B">B</span></td><td>只能从零派活，跑偏了无法中途纠正</td></tr>
+      <tr><td>6</td><td>目标</td><td>串在 continuation 之后</td><td>create_goal / update_goal</td><td class="c"><span class="tag B">B</span></td><td>无 revision、无 rounds 上限 → 无限续跑或过早放弃</td></tr>
+      <tr><td>7</td><td>方案模式</td><td>preTool + preRound 拦截</td><td>exit_plan_mode 真切换</td><td class="c"><span class="tag D">B 危险</span></td><td class="risk">拦漏一个工具就漏：方案模式下照样写文件</td></tr>
+      <tr><td>8</td><td>清单</td><td>工具 + 侧栏卡</td><td>todo_write</td><td class="c"><span class="tag A">A</span></td><td>能力等价，状态字段名不同</td></tr>
+      <tr><td>9</td><td>审批</td><td>合并进 mustAsk，只补拦</td><td>never / auto 三档</td><td class="c"><span class="tag B">B</span></td><td>没有「永不弹」档，批量任务每步被打断</td></tr>
+      <tr><td>10</td><td>换人重跑</td><td>复用 onDone，工作区当记忆</td><td>ralph 真 fresh loop</td><td class="c"><span class="tag D">B 危险</span></td><td class="risk">「换人」其实没换人，错误记忆继续带进下一轮</td></tr>
+      <tr><td>11</td><td>观察窗</td><td>起本地窗给地址</td><td>Web GUI / publish_artifact</td><td class="c"><span class="tag A">A</span></td><td>只给地址不做托管，关电脑就断</td></tr>
+      <tr><td>12</td><td>下一步建议</td><td>按阶段推三条</td><td>无对应，自研</td><td class="c"><span class="tag C">—</span></td><td>本地独有，不算差异</td></tr>
+      <tr><td>13</td><td>自查</td><td>postRound 轻量审查</td><td>workflow 自审</td><td class="c"><span class="tag D">B 危险</span></td><td class="risk">只给建议不拦截 = 没有质量门</td></tr>
+    </tbody>
+  </table>
+  <div class="note">A 命名差异 2 项 · B 语义差异 9 项（危险 3 项）· C 缺失 0 项（缺失另列于下）</div>
+
+  <h2>二、DSH 有、本地完全没有</h2>
+  <table>
+    <thead><tr><th style="width:24%">缺什么</th><th>后果</th><th style="width:14%">补的代价</th></tr></thead>
+    <tbody>
+      <tr><td><b>原生 tool_calls</b></td><td>文本协议靠模型照格式写，格式错就整轮丢；不能并行；provider 不做 schema 校验</td><td>中</td></tr>
+      <tr><td><b>上下文压缩</b></td><td>现在按字符截断 + 只留 60 条，长任务「忘掉中间」而不是「压缩中间」</td><td>中</td></tr>
+      <tr><td><b>沙箱分级</b></td><td>只有全放行，一次手滑就是全盘写入</td><td>大</td></tr>
+      <tr><td><b>MCP 连接</b></td><td>装不了现成 MCP server</td><td>中</td></tr>
+      <tr><td><b>会话血缘树</b></td><td>派 5 个子代理，事后查不出谁做了什么</td><td>中</td></tr>
+      <tr><td><b>技能加载</b></td><td>没法把「一套做法」打包给模型</td><td>小</td></tr>
+      <tr><td><b>子代理结构化返回</b></td><td>只能回一段话，父代理要重新理解</td><td>小</td></tr>
+    </tbody>
+  </table>
+
+  <h2>三、目标架构</h2>
+  <div class="arch">
+    <div class="layer"><div class="t">UI 层</div><div class="n">主界面 · 小说模式 · 设置页（能力 / 插件 / 用量 / 审批）</div></div>
+    <div class="arrow">▼ IPC</div>
+    <div class="layer"><div class="t">能力层</div><div class="n">registry · 13 bundle · 统一 id / enable / callApi / detail</div></div>
+    <div class="arrow">▼</div>
+    <div class="layer kern">
+      <div class="t">Agent 内核 —— 要改的就是这一层</div>
+      <div class="grid">
+        <div class="item"><b>① 协议</b> 原生 tool_calls ←→ 文本协议双轨</div>
+        <div class="item"><b>② 上下文</b> 摘要压缩 + 血缘锚点</div>
+        <div class="item"><b>③ 模式</b> 工具集整体替换（plan / normal / readonly）</div>
+        <div class="item"><b>④ 审批</b> never / auto / ask 三档</div>
+        <div class="item"><b>⑤ 沙箱</b> read-only / workspace-write / full</div>
+        <div class="item"><b>⑥ 目标</b> revision + rounds + blocked 门槛</div>
+        <div class="item"><b>⑦ 子代理</b> fork 继承 + 消息通道 + 结构化返回</div>
+      </div>
+    </div>
+    <div class="arrow">▼</div>
+    <div class="layer"><div class="t">存储层</div><div class="n">sessions/（jsonl + 索引）· 项目库 · 用量账</div></div>
+  </div>
+  <div class="note">三处结构差别：模式是「换工具集」不是「挂拦截」；上下文是「压缩」不是「截断」；子代理是「派生」不是「另起」。</div>
+
+  <h2>四、四阶段路线</h2>
+  <div class="road">
+    <div class="step"><div class="k">P0 · 1–2 天</div><div class="h">统一身份 + 真探针</div><div class="d">能力对照表 JSON；体检查模型可达 / 端口 / 密钥；总览列出未接入项</div><div class="v">验收：断网后体检必须报不可达</div></div>
+    <div class="step"><div class="k">P3 · 2–3 天</div><div class="h">权限与模式</div><div class="d">模式=工具集白名单；审批三档；写前路径校验</div><div class="v">验收：方案模式下写工具「不存在」</div></div>
+    <div class="step"><div class="k">P1 · 3–5 天</div><div class="h">协议层</div><div class="d">从工具表生成 JSON Schema；原生 tools 优先，文本兜底；并行调用</div><div class="v">验收：两通道工具序列一致率 ≥ 90%</div></div>
+    <div class="step"><div class="k">P2 · 3–5 天</div><div class="h">上下文与血缘</div><div class="d">先摘要后裁剪；会话加 parentId / forkOf / replaces；检索带 trace</div><div class="v">验收：200 轮后答得出第 30 轮的文件名</div></div>
+    <div class="step"><div class="k">P4 · 3–5 天</div><div class="h">子代理与目标</div><div class="d">fork 继承；父子消息；goal 乐观锁；ralph 真 fresh</div><div class="v">验收：第 2 轮上下文里没有第 1 轮原文</div></div>
+  </div>
+  <div class="note">顺序：<b>P0 → P3 → P1 → P2 → P4</b>。P3 提前的理由：三项危险差异都在权限与模式层，不先修，长任务就是带着隐患跑。</div>
+
+  <h2>五、改前 / 改后</h2>
+  <table class="cmp">
+    <thead><tr><th>场景</th><th style="width:35%">现在</th><th>改完</th></tr></thead>
+    <tbody>
+      <tr><td>方案模式下让它改文件</td><td>可能真改了（拦截漏了）</td><td>工具根本不在，改不了</td></tr>
+      <tr><td>长任务第 50 轮</td><td>前 40 轮被丢掉</td><td>压成摘要，关键决策还在</td></tr>
+      <tr><td>派 5 个子代理</td><td>事后查不出谁做了什么</td><td>血缘树可查</td></tr>
+      <tr><td>批量 20 步</td><td>每步弹一次确认</td><td>never 档零弹窗</td></tr>
+      <tr><td>换人重跑</td><td>上下文还在，越跑越偏</td><td>真换人，只带报告</td></tr>
+      <tr><td>一轮要读 3 个文件</td><td>串行，3 次往返</td><td>并行，1 次往返</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note" style="margin-top:26px">全文见仓库 <code>docs/独立DSH改造方案.md</code>。改造顺序、验收断言、以及「明确不做」的范围都在里面。</div>
+
+</div>
+</body>
+</html>

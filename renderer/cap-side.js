@@ -1,0 +1,318 @@
+/**
+ * Agent 侧栏的能力卡：目标 / 换人重跑 / 子任务树 / 清单 / 下一步建议 / token 徽标。
+ *
+ * 为什么又开一个文件：
+ *   跟 capability-ui.js 同一个理由 —— 短剧（app.js）与小说（novel-mode.js）两个壳
+ *   各自带一套 el/toast/api，互不 import。这一块逻辑写两遍必然改一边忘一边，
+ *   所以只写一份，壳把 el / toast / api / 容器 / 取项目的函数传进来。
+ *
+ * 这一块跟「设置 → 能力」页的分工：
+ *   设置页 = 13 个包的开与关（低频，人主动去）。
+ *   这里   = 开着的那些包现在在干什么（高频，Agent 每跑一步就变）。
+ *   所以这里一个开关都不放，只显示状态；要关某个包请去设置页。
+ *
+ * 一条硬规则：能力包没开就不画卡，不画空壳。
+ *   画一张「目标：未设置」的卡在用户没开目标能力时是噪音，还会让他以为
+ *   自己开了什么。宁可整块空着。
+ */
+
+/** 状态词 → 中文。表里没有的原样显示（后端加了新状态也不至于显示成 undefined）。 */
+const STATE_TAG = {
+  idle: '未设',
+  active: '进行中',
+  paused: '已暂停',
+  done: '已完成',
+  blocked: '卡住了',
+  queued: '排队中',
+  running: '在跑',
+  failed: '失败',
+  ok: '完成',
+}
+
+/**
+ * 挂到某个容器上。返回 { refresh, dispose }。
+ *
+ * @param {object} ctx
+ * @param {object} ctx.api        window.manju
+ * @param {Function} ctx.el       (tag, cls, text) => HTMLElement
+ * @param {Function} ctx.toast    (text, kind) => void
+ * @param {Element|string} ctx.root  容器（元素或选择器）
+ * @param {Function} [ctx.project] () => 当前项目对象（下一步建议要读它，不是只要 id）
+ * @param {Function} [ctx.projectId] () => 当前项目 id（清单按项目存）
+ * @param {Function} [ctx.fillInput] (text) => void 把建议填进输入框；不给就写 #input
+ */
+export function mountCapSide(ctx) {
+  const { api, el, toast } = ctx
+  const box = typeof ctx.root === 'string' ? document.querySelector(ctx.root) : ctx.root
+  if (!box || !api?.capCall) return { refresh() {}, dispose() {} }
+
+  /** 现在开着的能力 id 集合。每轮 refresh 重读 —— 用户在设置页关掉后这里要立刻少一张卡。 */
+  let on = new Set()
+  let dead = false
+  /** token 卡的明细是否展开（点一下切换）。 */
+  let tokOpen = false
+  let timer = null
+
+  const pid = () => (ctx.projectId ? String(ctx.projectId() || '') : '')
+  const pobj = () => (ctx.project ? ctx.project() : null)
+
+  /**
+   * 调一个能力包的 api。
+   * 包没开就直接返回 null —— 主进程那边 callApi 会抛「能力包没开」，
+   * 每 4 秒刷一次就每 4 秒抛一次，日志会被刷满。
+   */
+  async function call(id, method, ...args) {
+    if (!on.has(id)) return null
+    const r = await api.capCall(id, method, ...args).catch(() => null)
+    return r?.ok ? r.data : null
+  }
+
+  const tag = (s) => STATE_TAG[s] ?? String(s ?? '')
+
+  // ────────────────────────────────────────────────── 各类卡
+  /** 目标：一行写完「干什么、第几轮、什么状态」。 */
+  function goalCard(g) {
+    const card = el('div', 'cap-side-card cap-side-goal')
+    card.appendChild(el('span', 'cap-side-k', '目标'))
+    const main = el('span', 'cap-side-v', String(g.objective || ''))
+    main.title = String(g.objective || '')
+    card.appendChild(main)
+    const st = String(g.state || 'idle')
+    const rest = Math.max(0, Number(g.maxRounds || 0) - Number(g.rounds || 0))
+    const meta = el(
+      'span',
+      `cap-side-meta${st === 'blocked' ? ' bad' : st === 'done' ? ' ok' : ''}`,
+      `${tag(st)} · 第 ${Number(g.rounds || 0)}/${Number(g.maxRounds || 0)} 轮 · 还剩 ${rest}`,
+    )
+    if (g.note) meta.title = String(g.note)
+    card.appendChild(meta)
+    return card
+  }
+
+  /** 换人重跑：只在真跑过的时候出现（idle 时画一行「没跑过」没意义）。 */
+  function ralphCard(s) {
+    if (!s || s.state === 'idle' || !s.id) return null
+    const card = el('div', 'cap-side-card')
+    card.appendChild(el('span', 'cap-side-k', '换人重跑'))
+    card.appendChild(el('span', 'cap-side-v', `第 ${Number(s.round || 0)}/${Number(s.maxRounds || 0)} 轮`))
+    const meta = el(
+      'span',
+      `cap-side-meta${s.state === 'failed' ? ' bad' : s.state === 'done' ? ' ok' : ''}`,
+      tag(s.state),
+    )
+    if (s.lastError) meta.title = String(s.lastError)
+    card.appendChild(meta)
+    return card
+  }
+
+  /** 子任务树：按 depth 缩进；排队和跑着的排前面，结束的只留最近两条。 */
+  function subCard(list) {
+    const arr = Array.isArray(list) ? list : []
+    if (!arr.length) return null
+    const live = arr.filter((t) => t.state === 'queued' || t.state === 'running')
+    const done = arr
+      .filter((t) => t.state !== 'queued' && t.state !== 'running')
+      .sort((a, b) => String(b.doneAt || '').localeCompare(String(a.doneAt || '')))
+      .slice(0, 2)
+    const show = [...live, ...done]
+    if (!show.length) return null
+    const card = el('div', 'cap-side-card cap-side-sub')
+    card.appendChild(el('span', 'cap-side-k', '子任务'))
+    const ul = el('div', 'cap-side-list')
+    for (const t of show) {
+      const row = el('div', 'cap-side-subrow')
+      row.style.paddingLeft = `${Math.max(0, Number(t.depth || 1) - 1) * 10}px`
+      row.appendChild(el('span', `cap-side-dot ${t.state || ''}`, '●'))
+      const name = el('span', 'cap-side-v', String(t.task || t.id || ''))
+      name.title = String(t.summary || t.error || t.task || '')
+      row.appendChild(name)
+      row.appendChild(el('span', 'cap-side-meta', tag(t.state)))
+      ul.appendChild(row)
+    }
+    card.appendChild(ul)
+    return card
+  }
+
+  /** 清单：只显示没做完的，最多三条，多的折成一句。 */
+  function todoCard(list) {
+    const arr = Array.isArray(list) ? list : []
+    const live = arr.filter((t) => t.state !== 'done')
+    if (!live.length) return null
+    const card = el('div', 'cap-side-card cap-side-todo')
+    card.appendChild(el('span', 'cap-side-k', '清单'))
+    const ul = el('div', 'cap-side-list')
+    for (const t of live.slice(0, 3)) {
+      const row = el('div', 'cap-side-todorow')
+      row.appendChild(el('span', 'cap-side-box', t.state === 'doing' ? '◐' : '☐'))
+      row.appendChild(el('span', 'cap-side-v', String(t.text || '')))
+      ul.appendChild(row)
+    }
+    card.appendChild(ul)
+    if (live.length > 3) card.appendChild(el('span', 'cap-side-more', `还有 ${live.length - 3} 条`))
+    return card
+  }
+
+  /** 下一步建议：最多三条，点一下就填进输入框（不自动发，发不发是人的事）。 */
+  function recCard(r) {
+    const all = Array.isArray(r?.all) ? r.all : []
+    if (!all.length) return null
+    const card = el('div', 'cap-side-card cap-side-rec')
+    card.appendChild(el('span', 'cap-side-k', '下一步'))
+    for (const it of all.slice(0, 3)) {
+      const row = el('button', 'cap-side-recrow')
+      row.type = 'button'
+      row.appendChild(el('span', 'cap-side-recw', String(it.what || '')))
+      const why = el('span', 'cap-side-why', String(it.why || ''))
+      why.title = String(it.why || '')
+      row.appendChild(why)
+      row.onclick = () => {
+        const text = String(it.what || '').trim()
+        if (!text) return
+        if (ctx.fillInput) ctx.fillInput(text)
+        else {
+          const inp = document.querySelector('#input')
+          if (inp) {
+            inp.value = text
+            inp.focus()
+          }
+        }
+        toast('已填进输入框，回车才发', 'info')
+      }
+      card.appendChild(row)
+    }
+    return card
+  }
+
+  /** token 徽标：一行小字，点开看分项。 */
+  function tokCard(badge, snap) {
+    if (!badge || badge === '未用量') return null
+    const card = el('div', 'cap-side-card cap-side-tok')
+    card.style.cursor = 'pointer'
+    card.appendChild(el('span', 'cap-side-k', '用量'))
+    card.appendChild(el('span', 'cap-side-v', String(badge)))
+    if (tokOpen && snap) {
+      const parts = []
+      if (snap.prompt) parts.push(`入 ${snap.prompt}`)
+      if (snap.completion) parts.push(`出 ${snap.completion}`)
+      if (snap.calls) parts.push(`${snap.calls} 次`)
+      if (snap.estimated) parts.push('含估算')
+      card.appendChild(el('span', 'cap-side-meta', parts.join(' · ') || '—'))
+    }
+    card.onclick = () => {
+      tokOpen = !tokOpen
+      refresh()
+    }
+    return card
+  }
+
+  // ────────────────────────────────────────────────── 组装
+  /**
+   * refreshProject 一次会连着调很多次（改一个字、出完一张图都会走一遍），
+   * 每次都发七次 IPC 是浪费。跑着的时候再被叫就记一个 again，跑完补一次。
+   */
+  let busy = false
+  let again = false
+
+  async function refresh() {
+    if (dead) return
+    if (busy) {
+      again = true
+      return
+    }
+    busy = true
+    try {
+      await doRefresh()
+    } finally {
+      busy = false
+      if (again) {
+        again = false
+        refresh()
+      }
+    }
+  }
+
+  async function doRefresh() {
+    const l = await api.capList().catch(() => null)
+    if (l?.ok) {
+      on = new Set(
+        (l.data?.bundles || []).filter((b) => b.enabled && !b.removed).map((b) => b.id),
+      )
+    } else if (!on.size) {
+      // 清单都读不到就别白调六次；等下一轮
+      return
+    }
+
+    const [g, rl, sub, td, rec, badge] = await Promise.all([
+      call('goal', 'current').catch(() => null),
+      call('ralph', 'status').catch(() => null),
+      call('subagent', 'list').catch(() => null),
+      pid() ? call('tool-todo', 'read', pid()).catch(() => null) : null,
+      pobj() ? call('recommendations', 'analyse', pobj()).catch(() => null) : null,
+      call('token-meter', 'badge').catch(() => null),
+    ])
+
+    const nodes = []
+    if (g && g.objective) nodes.push(goalCard(g))
+    const rc = ralphCard(rl)
+    if (rc) nodes.push(rc)
+    const sc = subCard(sub)
+    if (sc) nodes.push(sc)
+    const tc = todoCard(td)
+    if (tc) nodes.push(tc)
+    const rcc = recCard(rec)
+    if (rcc) nodes.push(rcc)
+    let snap = null
+    if (badge && badge !== '未用量' && tokOpen) snap = await call('token-meter', 'snapshot').catch(() => null)
+    const tkc = tokCard(badge, snap)
+    if (tkc) nodes.push(tkc)
+
+    if (dead) return
+    box.innerHTML = ''
+    // 一张卡都没有时整块收起来 —— 留一条空边距会让人以为加载失败
+    box.hidden = nodes.length === 0
+    for (const n of nodes) if (n) box.appendChild(n)
+  }
+
+  /**
+   * 定时刷。为什么不靠事件：子任务状态是子进程写 json 文件，主进程没有「它变了」
+   * 这个事件；4 秒一次的开销是六次本地 JSON 读，比让用户盯着「排队中」强。
+   * 页面不可见时跳过（切到别的标签页还在读盘没意义）。
+   */
+  function start() {
+    stop()
+    timer = setInterval(() => {
+      if (document.hidden) return
+      refresh()
+    }, 4000)
+    // Node 里（单测）定时器会吊住进程；浏览器返回的是数字，?. 之后是 undefined，不影响
+    timer?.unref?.()
+  }
+  function stop() {
+    if (timer) clearInterval(timer)
+    timer = null
+  }
+
+  // 能力开关变了立刻重画：用户在设置页关掉「清单」，回来这里该少一张卡
+  let unsub = null
+  try {
+    unsub = api.onCapChanged?.(() => refresh()) ?? null
+  } catch {
+    unsub = null
+  }
+
+  refresh()
+  start()
+
+  return {
+    refresh,
+    dispose() {
+      dead = true
+      stop()
+      try {
+        unsub?.()
+      } catch {
+        /* 退订失败不影响卸载 */
+      }
+    },
+  }
+}

@@ -1,0 +1,4503 @@
+/**
+ * 许愿台 —— 小说模式的界面。
+ *
+ * 三栏（跟「青青写作」同一套骨架）：左导航 / 中正文 / 右小说家。
+ * 用原生 DOM 写，不引框架 —— 这个应用没有打包器，CSP 又是 script-src 'self'，
+ * 引 Vue 进来等于同时破掉单文件约定和 CSP。
+ *
+ * 分工：
+ *   · 正文的权威来源是磁盘上的 章节/<id>.md（core/manuscript.js）；
+ *     这一屏只负责「读出来显示、改完写回去」，不做任何缓存真相。
+ *   · Agent 的对话、排队消息、过程标签全部复用主界面那套 IPC 与样式
+ *     （agent:event / flow:agentSend / .atrace / .queue-box），不另起一套。
+ */
+import { renderRich } from './rich.js'
+import { mountCapSide } from './cap-side.js'
+import { bindSettings, openSettings, attachToast, attachProject, applyNovelType, applyAppearance, applyNovelFonts, applyZoom } from './novel-settings.js'
+import { bindWritingTools } from './novel-writing.js'
+import { bindTextLine } from './novel-line.js'
+
+const api = window.manju
+
+// ------------------------------------------------------------------ 小工具
+
+function $(sel) {
+  return document.querySelector(sel)
+}
+function el(tag, cls, text) {
+  const n = document.createElement(tag)
+  if (cls) n.className = cls
+  if (text != null) n.textContent = text
+  return n
+}
+
+/**
+ * 重画滚动列表前记下位置，下一帧再还原。
+ *
+ * 这些列表都是 `box.innerHTML=''` 整块重建，重建后 scrollTop 归零 ——
+ * 于是「滚到第 40 章点开、回来又弹回顶部」。数据量不大，不值得上虚拟列表，
+ * 记一次 scrollTop 再写回去就够。
+ *
+ * 用 requestAnimationFrame 而不是在函数末尾手动还原：这些渲染函数里有好几个
+ * 提前 return（空态、没项目、画布模式），逐个补还原点漏一个就是 bug；
+ * rAF 在本次任务重建完 DOM、下一次绘制之前跑，一次覆盖所有出口。
+ *
+ * 原来贴底（在看最新）就继续贴底，否则回原位。差 < 24px 算贴底，
+ * 跟 renderTaskBar 里那套判据一致：手抖和亚像素不至于被判成「翻上去了」。
+ */
+function holdScroll(box) {
+  if (!box) return
+  const top = box.scrollTop
+  const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 24
+  requestAnimationFrame(() => {
+    box.scrollTop = pinned ? box.scrollHeight : top
+  })
+}
+
+/** 主进程统一返回 {ok,data} / {ok:false,error}。失败就抛，别让错误静默变成 undefined。 */
+function unwrap(res) {
+  if (!res || res.ok === false) {
+    const e = new Error(res?.error || '操作失败')
+    // code 要挂在 Error 上一起抛：界面靠它区分「账号没额度了（暂停等换模型）」
+    // 和「这一条就是失败了（记进失败清单）」，只看人话文案会认错。
+    if (res?.code) e.code = res.code
+    if (res?.detail) e.detail = res.detail
+    throw e
+  }
+  return res.data
+}
+
+let toastTimer = 0
+function toast(msg, kind = '') {
+  const t = $('#toast')
+  if (!t) return
+  t.textContent = String(msg || '')
+  t.className = `home-toast${kind === 'error' || kind === 'bad' ? ' bad' : ''}`
+  t.hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    t.hidden = true
+  }, kind === 'error' || kind === 'bad' ? 4200 : 2200)
+}
+
+/** 字数：跟 manuscript.countChars 同一口径（去空白后逐字符），两边数字才对得上。 */
+function countChars(text) {
+  return String(text || '').replace(/\s/g, '').length
+}
+function countParagraphs(text) {
+  return String(text || '')
+    .split(/\r?\n\s*\r?\n/)
+    .filter((s) => s.trim()).length
+}
+
+// ------------------------------------------------------------------ 状态
+
+const state = {
+  projectId: '',
+  project: null,
+  chapters: [], // manuscript.listManuscript 的 chapters
+  chapterId: '',
+  text: '', // 编辑器里当前这一章的正文
+  dirty: false,
+  saving: false,
+  agentBusy: false,
+  view: 'manuscript',
+  // 设定文档（本书详情 / 大纲 / 其他）读出来的那一份（现在是 <项目>/ 下的 .md 文件夹）。
+  // 跟 state.project 分开：那份是 project.json（章节卡、角色、镜头），
+  // 这份是本书详情.md + 大纲/ + 卷纲/ + 其他/（简介、大纲、设定），坏一边不该拖垮另一边。
+  doc: null,
+  // 三屏各自记住「上次选中哪一条」：outline:'master:MAS123456'
+  // 切走再切回来还停在原地，不用重新找。
+  pick: { outline: '', setting: '', char: '' },
+  // 章节蓝图：整本一份，按章 id 索引（<书>/蓝图.json）。右上「施工单」用。
+  bps: null,
+  // 线索板（<书>/线索.json）：items 已经按「该处理的程度」排好序，cur 是当前看到第几章。
+  th: null,
+  thCur: 0,
+  thPick: '',
+  // 资料库（<书>/资料库/）：docs 只有元数据，正文点谁读谁。
+  lib: null,
+  libPick: '',
+  libMode: 'keyword',
+}
+
+const SAVE_DELAY = 900
+
+/** 写作工具条（共写档 / 急救 / 标记 / 事件卡 / 进度页），boot 里装配好。 */
+let writingTools = null
+
+// ------------------------------------------------------------------ 顶栏
+
+function paintSaveState(kind, text) {
+  const n = $('#save-state')
+  if (!n) return
+  n.className = `nm-save ${kind || ''}`
+  n.textContent = text || ''
+}
+
+function paintBookHead() {
+  const p = state.project
+  const title = p?.title || '还没选书'
+  const done = state.chapters.filter((c) => (c.chars || 0) > 0).length
+  const total = state.chapters.reduce((n, c) => n + (c.chars || 0), 0)
+  $('#book-title').textContent = title
+  $('#book-meta').textContent = `${state.chapters.length} 章 · ${done} 章有正文 · 共 ${total.toLocaleString()} 字`
+  $('#tb-sub').textContent = p ? `小说模式 · ${title}` : '小说模式'
+}
+
+// ------------------------------------------------------------------ 章节列表
+
+function renderChapters() {
+  const box = $('#ch-list')
+  if (!box) return
+  holdScroll(box)
+  box.innerHTML = ''
+  $('#ch-count').textContent = `${state.chapters.length} 章`
+  for (const c of state.chapters) {
+    const row = el('button', `sub-row${c.id === state.chapterId ? ' on' : ''}${(c.chars || 0) > 0 ? '' : ' empty'}`)
+    row.type = 'button'
+    row.dataset.id = c.id
+    row.appendChild(el('span', 'sub-row-name', c.name || c.id))
+    const vol = Number(c.volume) || 1
+    row.appendChild(el('span', 'sub-row-meta', `${vol > 1 ? `第${vol}卷 · ` : ''}${(c.chars || 0) > 0 ? String(c.chars) : '—'}`))
+    row.title = `${c.name || c.id}　第 ${vol} 卷　${c.chars || 0} 字${(c.chars || 0) > 0 ? '' : '（还没写）'}`
+    row.onclick = () => selectChapter(c.id)
+    box.appendChild(row)
+  }
+}
+
+/** 切章：先把当前这一章的改动写回去，再读新的。不写回就会丢字。 */
+async function selectChapter(chapterId) {
+  if (chapterId === state.chapterId) return
+  await flushAll()
+  state.chapterId = chapterId
+  const r = unwrap(await api.manuscriptRead(state.projectId, chapterId))
+  state.text = r.text || ''
+  state.dirty = false
+  const ch = state.chapters.find((c) => c.id === chapterId)
+  $('#ch-name').value = ch?.name || chapterId
+  const volEl = $('#ch-vol')
+  if (volEl) volEl.value = String(Number(ch?.volume) || 1)
+  $('#ch-text').value = state.text
+  $('#ch-summary').textContent = ch?.summary || ''
+  paintStat()
+  renderChapters()
+}
+
+function paintStat() {
+  const n = $('#ch-stat')
+  if (!n) return
+  const chars = countChars(state.text)
+  const paras = countParagraphs(state.text)
+  n.textContent = `${chars.toLocaleString()} 字 · ${paras} 段`
+}
+
+// ------------------------------------------------------------------ 存盘
+
+let saveTimer = 0
+// 存盘是一条队列，不是一堆并发的请求：上一笔没落地，后面的一律排队等它。
+let saveChain = Promise.resolve()
+
+/**
+ * 全页所有「防抖落盘」的统一登记处。
+ *
+ * 为什么要有这一层：这个页面里除了正文，还有六处各自防抖的写盘 ——
+ * 本书详情/大纲（docSaveTimer）、章节蓝图（bpSaveTimer）、文风（styleTimer）、
+ * 线索备注（noteWrap._t）、书名（paintDetailPane._t）、角色（charSaveTimer）。
+ * 它们各等 0.6~0.9 秒才动手，而关窗、切书、切章都不会等它们 ——
+ * 最后那不到一秒里改的东西就跟着页面一起没了，界面上还亮着「已保存」。
+ *
+ * 用法：每次排防抖时顺手 trackDebounce(key, timerId, run)，同一 key 再登记
+ * 就覆盖（重画面板时旧闭包自动作废，不会越攒越多）。要离开当前上下文之前调
+ * flushPendingSaves()（可 await）或 flushPendingSavesNow()（关窗用，不能等）。
+ */
+const debouncers = new Map()
+
+function trackDebounce(key, timerId, run) {
+  debouncers.set(key, { timer: timerId, run })
+}
+
+function dropDebounce(key) {
+  debouncers.delete(key)
+}
+
+/** 把还没到点的防抖任务立刻执行掉，并等它们真的写完。切书/切章/回主页前用。 */
+async function flushPendingSaves() {
+  const jobs = [...debouncers.values()]
+  debouncers.clear()
+  for (const j of jobs) clearTimeout(j.timer)
+  const out = []
+  for (const j of jobs) {
+    try {
+      out.push(await j.run())
+    } catch {
+      /* 单笔失败不拖累其它几笔 */
+    }
+  }
+  return out
+}
+
+/**
+ * 关窗专用：只把请求发出去，不等结果。
+ * beforeunload 里没有 await 的机会，页一销毁后面的代码就不跑了，
+ * 所以这里必须同步地把所有写请求都发完。
+ */
+function flushPendingSavesNow() {
+  const jobs = [...debouncers.values()]
+  debouncers.clear()
+  for (const j of jobs) {
+    clearTimeout(j.timer)
+    try {
+      void j.run()
+    } catch {
+      /* 尽力而为 */
+    }
+  }
+}
+
+/**
+ * 离开当前上下文（切章/换书/回主页/交给短剧/开书架）之前的统一收尾：
+ * 先把六处防抖写盘落地，再走正文的串行队列。
+ *
+ * 顺序不能反：flushPendingSaves 里可能有书名/角色的 patchProject，
+ * 它们和正文写的是同一个 project.json，让正文先跑完再 patch 才不会被覆盖。
+ */
+async function flushAll() {
+  await flushPendingSaves()
+  await flushSave()
+}
+
+function markDirty() {
+  state.dirty = true
+  paintSaveState('dirty', '未保存')
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => {
+    flushSave()
+  }, SAVE_DELAY)
+}
+
+/**
+ * 把编辑器里的正文写回磁盘。
+ *
+ * 为什么不是「每敲一个字就写」：一章几千字，每键一次就是一次整文件写 + 一次
+ * project.json 重写。停手 0.9 秒写一次，外加切章/关窗时兜底，足够安全也足够安静。
+ */
+function flushSave(opts = {}) {
+  clearTimeout(saveTimer)
+  // 排队，不并发。原来这里是 `if (state.saving) return true`：上一笔还在写，
+  // 这一笔直接被当成「已经存好了」返回，调用方（切章/换书/删章/关窗）接着往下走，
+  // 刚敲的字就跟着被换掉的 state.text 一起没了，而灯还亮着「已保存」。
+  // 现在每一笔都接在上一条链子后面，并且真的等它写完再 resolve。
+  const run = saveChain.then(() => saveNow(opts))
+  saveChain = run.then(
+    () => {},
+    () => {},
+  )
+  return run
+}
+
+async function saveNow(opts = {}) {
+  if (!state.dirty || !state.projectId || !state.chapterId) return true
+  // 把这一笔要写的东西先抓住：await 期间用户可能切章、可能继续打字，
+  // 拿全局 state 去写会写错章，写完再无条件 state.dirty=false 会吞掉新字。
+  const projectId = state.projectId
+  const chapterId = state.chapterId
+  const text = state.text
+  state.saving = true
+  paintSaveState('saving', '保存中…')
+  try {
+    const r = unwrap(await api.manuscriptWrite(projectId, chapterId, text))
+    // 只有「写的还是当前这一章、而且这一章在这期间没再改过」才算干净。
+    const stillHere = state.projectId === projectId && state.chapterId === chapterId
+    if (stillHere && state.text === text) state.dirty = false
+    const ch = state.chapters.find((c) => c.id === chapterId)
+    if (ch) {
+      ch.chars = r?.chars ?? countChars(text)
+      // status 不再存也不再改：界面一律用 (chars > 0) 现算。
+      delete ch.status
+    }
+    if (state.dirty) paintSaveState('dirty', '未保存')
+    else paintSaveState('saved', '已保存')
+    if (stillHere) {
+      paintStat()
+      // 只改这一行，不整栏重建：renderChapters() 会 box.innerHTML='' 重来一遍，
+      // 自动保存每 0.9 秒跑一次，章节列表就每 0.9 秒滚回顶部。
+      patchChapterRow(ch)
+      paintBookHead()
+    }
+    // 定稿后打开下一章：只有「编辑触发的自动保存」才翻页（opts.autoNext）。
+    // 切章、换书、关窗那些保存如果也翻，会连环跳；不生成正文，也不覆盖草稿。
+    if (opts.autoNext && uiCfg?.openNextAfterDone && stillHere && !state.dirty) {
+      const idx2 = state.chapters.findIndex((c) => c.id === state.chapterId)
+      const next2 = idx2 >= 0 ? state.chapters[idx2 + 1] : null
+      if (next2) await selectChapter(next2.id)
+    }
+    return true
+  } catch (e) {
+    paintSaveState('bad', '保存失败')
+    toast(`保存失败：${e.message}`, 'error')
+    return false
+  } finally {
+    state.saving = false
+  }
+}
+
+/**
+ * 章节列表里只刷新一行。
+ *
+ * 存盘成功后要让人看到「这一章多少字了」，但整栏重建会把滚动位置、焦点、
+ * 鼠标悬停全部打掉。这里按 data-id 找到那一行改文字就够了。
+ */
+function patchChapterRow(ch) {
+  if (!ch) return
+  const row = document.querySelector(`#ch-list .sub-row[data-id="${ch.id}"]`)
+  if (!row) return
+  const vol = Number(ch.volume) || 1
+  const chars = ch.chars || 0
+  const meta = row.querySelector('.sub-row-meta')
+  if (meta) meta.textContent = `${vol > 1 ? `第${vol}卷 · ` : ''}${chars > 0 ? String(chars) : '—'}`
+  row.title = `${ch.name || ch.id}　第 ${vol} 卷　${chars} 字${chars > 0 ? '' : '（还没写）'}`
+  row.classList.toggle('empty', chars === 0)
+}
+
+// ------------------------------------------------------------------ 打开一本书
+
+async function loadBook(projectId) {
+  await flushAll()
+  state.projectId = projectId
+  // 换书等于换一整套数据：蓝图、线索、资料库全部作废重读。
+  // 不清的话 A 书的伏笔会挂到 B 书的章纲上 —— 这种串书的错最难查。
+  state.bps = null
+  state.th = null
+  state.thPick = ''
+  state.lib = null
+  state.libPick = ''
+  // 大纲/设定（doc）也是「一本书一份」：不清的话 ensureDoc 看到 state.doc 有值
+  // 就不再读盘，B 书的大纲页会显示 A 书的内容，一改就把 A 书的东西写进 B 书。
+  state.doc = null
+  // 先对齐磁盘：旧布局迁移（chapters/ → 章节/，novel.json → 一堆 .md）、
+  // 补建缺的目录、把用户在外部编辑器里改过的人物读回来。
+  // 必须在 readProject 之前 —— 迁移会改人物，读到旧的就白跑一趟。
+  // 失败不阻断打开：盘上的东西可能有问题，但让人看到内容比卡在门口强。
+  try {
+    const prep = unwrap(await api.novelPrepare(projectId))
+    if (prep?.migrated && (prep.migrated.chapters || prep.migrated.doc)) {
+      const bits = []
+      if (prep.migrated.chapters) bits.push(`${prep.migrated.chapters} 章正文`)
+      if (prep.migrated.doc) bits.push('大纲与设定')
+      toast(`已把这本旧书的${bits.join('、')}搬进新目录`)
+    }
+  } catch (e) {
+    console.error('[novel] 开书前读取旧目录失败', e)
+  }
+  const p = unwrap(await api.readProject(projectId))
+  state.project = p
+  const list = unwrap(await api.manuscriptList(projectId))
+  state.chapters = list.chapters || []
+  paintBookHead()
+
+  // 选中的章：优先沿用上一次，否则第一章有正文的，再否则第一章。
+  const prefer =
+    (state.chapters.find((c) => c.id === state.chapterId) || null)?.id ||
+    (state.chapters.find((c) => (c.chars || 0) > 0) || state.chapters[0] || null)?.id ||
+    ''
+  state.chapterId = ''
+  if (prefer) await selectChapter(prefer)
+  else {
+    $('#ch-name').value = ''
+    $('#ch-text').value = ''
+    $('#ch-summary').textContent = ''
+    paintStat()
+  }
+  renderChapters()
+  paintProjects()
+  // 共写档位随书走：换一本就按那本自己的档位点亮按钮
+  writingTools?.refreshAfterLoad(p)
+  await loadAgentState()
+  // 把这本书的历史对话铺出来。
+  // 少了这一句，打开一本书看到的永远是 HTML 里那半张静态欢迎页 ——
+  // 上一轮聊过什么、它做过哪些步，全都看不见，人会以为记录没了。
+  // （之前只有 refreshAfterRun 里调它，所以只有跑完一轮当场才画得出来，
+  //   一关软件再打开就空了。）
+  renderMessages()
+  // 换书了：能力卡里的清单（按项目存）和下一步建议（按项目算）都得跟着换
+  capSide().refresh()
+}
+
+/** 顶栏下拉：所有小说模式的作品。 */
+function paintProjects() {
+  const sel = $('#proj-pick')
+  if (!sel) return
+  const all = state.allBooks || []
+  sel.innerHTML = ''
+  if (!all.length) {
+    const o = document.createElement('option')
+    o.value = ''
+    o.textContent = '还没有小说作品'
+    sel.appendChild(o)
+    return
+  }
+  for (const b of all) {
+    const o = document.createElement('option')
+    o.value = b.id
+    o.textContent = `${b.title}（${b.chapters} 章）`
+    if (b.id === state.projectId) o.selected = true
+    sel.appendChild(o)
+  }
+}
+
+async function loadBooks() {
+  try {
+    state.allBooks = unwrap(await api.listNovelBooks()) || []
+  } catch {
+    state.allBooks = []
+  }
+  paintProjects()
+}
+
+// ------------------------------------------------------------------ 书架
+//
+// 为什么要有这一屏：以前点「小说模式」进来，直接打开最近改过的那一本。
+// 人想写的是 B 书，屏幕上却是上次随手翻过的 A 书 —— 得先去顶栏那个下拉里找，
+// 而那个下拉藏在右上角，第一眼根本注意不到。所以把「挑一本 / 开一本新的」
+// 摆到门口：进去之前先看清有哪些书、各写到哪儿了。
+//
+// 它不是另一条打开书的路：点卡片就是 loadBook(id)，跟顶栏下拉、新建书走同一套。
+
+function shelfOf() {
+  return $('#shelf')
+}
+
+function renderShelf() {
+  const grid = $('#shelf-grid')
+  if (!grid) return
+  holdScroll(grid)
+  grid.innerHTML = ''
+  const all = state.allBooks || []
+  if (!all.length) {
+    const empty = el('div', 'shelf-empty')
+    empty.appendChild(document.createTextNode('还没有书。'))
+    empty.appendChild(document.createElement('br'))
+    empty.appendChild(document.createTextNode('左边「新开一本小说」起个名字就能开始写；已经有稿子的，点「导入已有小说」。'))
+    grid.appendChild(empty)
+    return
+  }
+  for (const b of all) {
+    const card = el('button', 'book-card')
+    card.type = 'button'
+    card.dataset.id = b.id
+    card.appendChild(el('div', 'book-card-title', b.title || '（没有书名）'))
+    // 作者与字数（2026-12-02 用户要求卡片信息详细一点）。
+    // 没填作者就写「未署名」，不拿书名或系统用户名凑数。
+    card.appendChild(el('div', 'book-card-author', b.author || '未署名'))
+
+    const stats = el('div', 'book-card-stats')
+    const ch = Number(b.chapters) || 0
+    stats.appendChild(el('span', null, ch ? `${ch} 章` : '还没分章'))
+    const words = Number(b.words) || 0
+    if (words > 0) {
+      stats.appendChild(el('span', null, words >= 10000 ? `${(words / 10000).toFixed(1)} 万字` : `${words} 字`))
+    }
+    card.appendChild(stats)
+
+    const foot = el('div', 'book-card-foot')
+    foot.appendChild(el('span', null, ago(b.updatedAt)))
+    const del = el('button', 'book-card-del', '删掉')
+    del.type = 'button'
+    del.title = '删掉这本书（正文文件一起删，问一次才动手）'
+    del.onclick = (ev) => {
+      // 别让「删」这一下顺手把卡片也点了、把书打开了
+      ev.stopPropagation()
+      deleteBookFromShelf(b)
+    }
+    foot.appendChild(del)
+    card.appendChild(foot)
+
+    card.onclick = () => enterBook(b.id)
+    grid.appendChild(card)
+  }
+}
+
+/** 相对时间。书架上看的是「哪本最近动过」，精确到分钟没意义。 */
+function ago(ts) {
+  const t = Number(ts) || 0
+  if (!t) return '还没动过'
+  const d = Date.now() - t
+  if (d < 60000) return '刚刚'
+  if (d < 3600000) return `${Math.floor(d / 60000)} 分钟前`
+  if (d < 86400000) return `${Math.floor(d / 3600000)} 小时前`
+  if (d < 86400000 * 30) return `${Math.floor(d / 86400000)} 天前`
+  return new Date(t).toLocaleDateString('zh-CN')
+}
+
+/** 打开书，然后把书架收起来。 */
+async function enterBook(id) {
+  const shelf = shelfOf()
+  try {
+    await loadBook(id)
+  } catch (e) {
+    toast(`打开失败：${e.message}`, 'error')
+    return
+  }
+  if (shelf) shelf.hidden = true
+  // 从书架进来时地址栏还带着 ?project=xxx；换成这本书的，刷新之后停在同一本
+  try {
+    const q = new URLSearchParams(location.search)
+    if (q.get('project') !== id) {
+      q.set('project', id)
+      history.replaceState(null, '', `${location.pathname}?${q.toString()}`)
+    }
+  } catch {
+    /* file:// 下 replaceState 偶尔会拒，无所谓，刷新回到书架而已 */
+  }
+  focusEditor()
+}
+
+/** 回书架（顶栏那个书名下拉旁边没有它的位置，靠这里统一出口）。 */
+function openShelf() {
+  renderShelf()
+  const shelf = shelfOf()
+  if (shelf) shelf.hidden = false
+}
+
+/**
+ * 从书架删一本书。
+ *
+ * 两段确认：第一次问「真要删」，第二次才是真删 —— 一本书可能是几十万字，
+ * 而这张卡在书架上是随手点得到的，误触代价太大。
+ */
+async function deleteBookFromShelf(b) {
+  const ok = await askConfirm({
+    title: `删掉《${b.title}》？`,
+    body: '这本书的章节、正文文件、大纲设定、角色，全部一起删。删了找不回来。',
+    okText: '删掉',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    unwrap(await api.deleteProject(b.id))
+    if (state.projectId === b.id) {
+      // 删的正是手上这本：清干净，退回书架
+      state.projectId = ''
+      state.project = null
+      state.chapters = []
+      state.chapterId = ''
+      $('#ch-list').innerHTML = ''
+      $('#ch-text').value = ''
+      $('#ch-name').value = ''
+      $('#nm-messages').innerHTML = ''
+      paintBookHead()
+    }
+    await loadBooks()
+    renderShelf()
+    toast(`删掉了《${b.title}》`)
+  } catch (e) {
+    toast(`删不掉：${e.message}`, 'error')
+  }
+}
+
+/**
+ * 问一句「真要做吗」。跟 askBookName 一样不能用 window.confirm ——
+ * Electron 里那个是原生模态，会把渲染进程整个卡住，而且样式跟软件不搭。
+ */
+function askConfirm({ title, body = '', okText = '确定', cancelText = '算了', danger = false }) {
+  return new Promise((resolve) => {
+    const box = $('#modal-confirm')
+    if (!box) return resolve(false)
+    // 关掉之后焦点要回到点开它的那个按钮，键盘用户才不用从头 Tab 一遍。
+    const prevFocus = document.activeElement
+    $('#confirm-title').textContent = title
+    $('#confirm-body').textContent = body
+    $('#confirm-body').hidden = !body
+    const ok = $('#btn-confirm-ok')
+    const cancel = $('#btn-confirm-cancel')
+    ok.textContent = okText
+    cancel.textContent = cancelText
+    ok.classList.toggle('danger', Boolean(danger))
+    // 告诉读屏软件这是个模态框，并且标题就是它的名字。
+    box.setAttribute('role', 'dialog')
+    box.setAttribute('aria-modal', 'true')
+    box.setAttribute('aria-labelledby', 'confirm-title')
+    box.classList.add('show')
+
+    const done = (v) => {
+      box.classList.remove('show')
+      box.removeAttribute('role')
+      box.removeAttribute('aria-modal')
+      box.removeAttribute('aria-labelledby')
+      ok.onclick = null
+      cancel.onclick = null
+      box.onclick = null
+      document.removeEventListener('keydown', onKey)
+      if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
+        try {
+          prevFocus.focus()
+        } catch {
+          // 那个按钮已经被重绘掉了，就算了
+        }
+      }
+      resolve(v)
+    }
+
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        done(false)
+        return
+      }
+      // 回车只认「焦点不在取消上」。原来是无条件 done(true)，
+      // 焦点停在「算了」上按回车照样确认 —— 删东西的框里这就是误删。
+      if (e.key === 'Enter') {
+        if (document.activeElement === cancel) return // 交给按钮自己的回车行为
+        e.preventDefault()
+        done(true)
+        return
+      }
+      // 焦点陷阱：Tab / Shift+Tab 只在两个按钮之间转，不会跑到背后的页面上去。
+      if (e.key === 'Tab') {
+        const ring = [cancel, ok]
+        const i = ring.indexOf(document.activeElement)
+        e.preventDefault()
+        const next = e.shiftKey
+          ? (i <= 0 ? ring.length - 1 : i - 1)
+          : (i === ring.length - 1 || i < 0 ? 0 : i + 1)
+        ring[next].focus()
+      }
+    }
+    ok.onclick = () => done(true)
+    cancel.onclick = () => done(false)
+    box.onclick = (e) => {
+      if (e.target === box) done(false)
+    }
+    document.addEventListener('keydown', onKey)
+    ok.focus()
+  })
+}
+
+// ------------------------------------------------------------------ 新建一本书
+
+/**
+ * 问一段长文本（资料库用它贴资料）。
+ *
+ * 和 askConfirm 同一套弹层规矩：回车提交、Esc 或点遮罩取消。
+ * 但这里回车要允许换行 —— 所以提交只认按钮和 Ctrl/Cmd+Enter。
+ * 一句话的资料和十段的资料都会进来，不能让人为了换行先点按钮。
+ */
+function askLongText({ title = '贴一段文本', hint = '', okText = '确定', value = '' }) {
+  return new Promise((resolve) => {
+    const box = $('#modal-text')
+    if (!box) return resolve(null)
+    $('#text-title').textContent = title
+    const hintEl = $('#text-hint')
+    hintEl.textContent = hint
+    hintEl.hidden = !hint
+    const ta = $('#text-value')
+    ta.value = value
+    const ok = $('#btn-text-ok')
+    const cancel = $('#btn-text-cancel')
+    ok.textContent = okText
+    box.classList.add('show')
+
+    const done = (v) => {
+      box.classList.remove('show')
+      ok.onclick = null
+      cancel.onclick = null
+      box.onclick = null
+      ta.onkeydown = null
+      document.removeEventListener('keydown', onKey)
+      resolve(v)
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') done(null)
+      else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) done(ta.value)
+    }
+    ok.onclick = () => done(ta.value)
+    cancel.onclick = () => done(null)
+    box.onclick = (e) => {
+      if (e.target === box) done(null)
+    }
+    document.addEventListener('keydown', onKey)
+    setTimeout(() => ta.focus(), 30)
+  })
+}
+
+async function newBook() {
+  // 2026-12-06 审计：原来连点两下「新开一本」会连开两个建书对话框，
+  // 两个都确认就会建出两本同名书（一个占着文件夹，另一个变成空壳）。
+  // 用一把一次性锁挡住：建完（成功或失败）才放开。
+  if (newBook.busy) return
+  const picked = await askBookName()
+  if (!picked || !picked.title) return
+  newBook.busy = true
+  try {
+    const r = unwrap(await api.newBook({ title: picked.title, author: picked.author || '', root: picked.root || '' }))
+    await loadBooks()
+    await loadBook(r.projectId)
+    // 书架还开着的话，把它收起来 —— 新书已经在下面铺好了
+    const shelf = shelfOf()
+    if (shelf) shelf.hidden = true
+    renderShelf()
+    toast(picked.root ? `建好了《${r.title}》，放在 ${picked.root}` : `建好了《${r.title}》`)
+  } catch (e) {
+    toast(`建书失败：${e.message}`, 'error')
+  } finally {
+    newBook.busy = false
+  }
+}
+
+/**
+ * 问书名 + 位置。
+ *
+ * **不能用 window.prompt** —— Electron 里它直接抛
+ * "prompt() is and will not be supported"，点了按钮像什么都没发生。
+ * 这里用页面里的一个小弹层，回车即提交，Esc 或点遮罩取消。
+ *
+ * 位置（2026-12-02 用户要求）：可以留空用默认位置，也可以自己选一个文件夹。
+ * 选了就把整本书落在那里 —— 资源管理器里能直接看到 本书详情.md、大纲/、章节/、
+ * 人物/、其他/，跟短剧模式「项目可以自选文件夹」完全一致。
+ * 文件夹对话框是系统模态框，只能由主进程开（api.pickProjectRoot）。
+ */
+function askBookName() {
+  return new Promise((resolve) => {
+    const box = $('#modal-book')
+    const input = $('#book-name-input')
+    const authorInput = $('#book-author-input')
+    const rootInput = $('#book-root-input')
+    const btnRoot = $('#btn-book-root')
+    const btnClear = $('#btn-book-root-clear')
+    if (!box || !input) return resolve(null)
+    input.value = ''
+    // 作者名每次重开都清空：上一次填的是上一本书的，留着会写错人。
+    if (authorInput) authorInput.value = ''
+    let root = ''
+    const paintRoot = () => {
+      rootInput.value = root
+      rootInput.title = root
+      btnClear.hidden = !root
+    }
+    paintRoot()
+    box.classList.add('show')
+    input.focus()
+
+    const done = (v) => {
+      box.classList.remove('show')
+      $('#btn-book-ok').onclick = null
+      $('#btn-book-cancel').onclick = null
+      const ib = $('#btn-book-import')
+      if (ib) ib.onclick = null
+      btnRoot.onclick = null
+      btnClear.onclick = null
+      input.onkeydown = null
+      box.onclick = null
+      resolve(v)
+    }
+    const ok = () => done({ title: input.value.trim(), author: (authorInput?.value || '').trim(), root })
+    $('#btn-book-ok').onclick = ok
+    $('#btn-book-cancel').onclick = () => done(null)
+    // 导入入口就在「建这本书」上面（用户指定位置）：点了先关掉取名框，
+    // 再走导入说明 —— 两条路选一条，不该让人在一个框里做两件事。
+    const importBtn = $('#btn-book-import')
+    if (importBtn) importBtn.onclick = () => { done(null); openImportHint() }
+    btnRoot.onclick = async () => {
+      try {
+        const r = unwrap(await api.pickProjectRoot({ title: '选一个文件夹放这本小说' }))
+        if (r && !r.canceled && r.dir) {
+          root = r.dir
+          paintRoot()
+        }
+      } catch (e) {
+        toast(`选文件夹失败：${e.message}`, 'error')
+      }
+    }
+    btnClear.onclick = () => {
+      root = ''
+      paintRoot()
+    }
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter') ok()
+      else if (e.key === 'Escape') done(null)
+    }
+    box.onclick = (e) => {
+      if (e.target === box) done(null)
+    }
+  })
+}
+
+/**
+ * 「导入已有小说」的说明框。
+ *
+ * 真流程（选文件 → 识别章标题 → 按章切开 → 落盘 → 补章纲/角色/文风）还没接上，
+ * 方案里排在 P3。这里不做死按钮：点下去要有一句人话，说清它将来做什么、
+ * 现在该走哪条路。等 openImportWizard 写好，把这个函数整体换掉即可。
+ */
+function openImportHint() {
+  const box = $('#modal-import')
+  if (!box) return
+  const fileEl = $('#imp-file')
+  const report = $('#imp-report')
+  const list = $('#imp-list')
+  const titleIn = $('#imp-title')
+  const authorIn = $('#imp-author')
+  const okBtn = $('#btn-imp-ok')
+  const pickBtn = $('#btn-imp-pick')
+  let picked = null
+  let preview = null
+
+  const close = () => {
+    box.classList.remove('show')
+    picked = null
+    preview = null
+    list.innerHTML = ''
+    report.textContent = ''
+    fileEl.textContent = '还没选'
+    titleIn.value = ''
+    authorIn.value = ''
+    okBtn.disabled = true
+  }
+
+  const render = () => {
+    list.innerHTML = ''
+    if (!preview) {
+      okBtn.disabled = true
+      return
+    }
+    report.textContent = [
+      `切成 ${preview.count} 章，共 ${preview.totalChars} 字`,
+      preview.rule ? `按「${preview.rule}」认的章标题` : '没认出章标题，整篇算一章',
+      ...(preview.warnings || []),
+    ].join(' · ')
+    for (const c of preview.chapters.slice(0, 12)) {
+      const row = el('div', 'imp-row')
+      row.appendChild(el('span', 'imp-t', c.title))
+      row.appendChild(el('span', 'imp-c', `${c.chars} 字`))
+      list.appendChild(row)
+    }
+    if (preview.chapters.length > 12) {
+      list.appendChild(el('div', 'imp-row imp-more', `…还有 ${preview.chapters.length - 12} 章没列`))
+    }
+    okBtn.disabled = false
+  }
+
+  pickBtn.onclick = async () => {
+    pickBtn.disabled = true
+    try {
+      // 返回 null = 人取消了选文件，不算错，什么都不做。
+      const r = unwrap(await api.importPickFile())
+      if (!r) return
+      picked = r
+      fileEl.textContent = `${r.name} · ${r.chars} 字`
+      if (!titleIn.value.trim()) titleIn.value = r.name
+      report.textContent = '正在看章标题…'
+      preview = unwrap(await api.importPreview(r.text))
+      render()
+    } catch (e) {
+      report.textContent = ''
+      toast(e.message, 'error')
+    } finally {
+      pickBtn.disabled = false
+    }
+  }
+
+  okBtn.onclick = async () => {
+    if (!picked) return toast('先选文件', 'error')
+    okBtn.disabled = true
+    okBtn.textContent = '建书里…'
+    try {
+      const r = unwrap(
+        await api.importCreate({
+          title: titleIn.value.trim() || picked.name,
+          author: authorIn.value.trim(),
+          text: picked.text,
+        }),
+      )
+      // 补料单独一步：章纲本地生成，角色要调一次模型 —— 慢的那件不拴在建书上，
+      // 抽不出来也照样是一本建好的书。
+      const wantChars = $('#imp-enrich')?.checked !== false
+      okBtn.textContent = wantChars ? '补章纲与角色…' : '补章纲…'
+      let en = null
+      try {
+        en = unwrap(await api.importEnrich(r.projectId, { characters: wantChars }))
+      } catch (e) {
+        en = { outlines: { added: 0, error: e.message }, characters: { added: 0, error: '' } }
+      }
+      close()
+      const bits = [`建好了《${r.title}》：${r.chapters.length} 章 ${r.chars} 字`]
+      if (en?.outlines?.added) bits.push(`补了 ${en.outlines.added} 条章纲`)
+      if (en?.outlines?.error) bits.push(`章纲没补上（${en.outlines.error}）`)
+      if (wantChars) {
+        if (en?.characters?.added) bits.push(`认出 ${en.characters.added} 个角色`)
+        else if (en?.characters?.error) bits.push(`角色没抽出来（${en.characters.error}）`)
+        else bits.push('没抽到新角色')
+      }
+      toast(bits.join('；'))
+      await loadBook(r.projectId)
+    } catch (e) {
+      toast(e.message, 'error')
+    } finally {
+      okBtn.textContent = '建这本书'
+      okBtn.disabled = !picked
+    }
+  }
+
+  $('#btn-imp-cancel').onclick = close
+  box.onclick = (e) => {
+    if (e.target === box) close()
+  }
+  titleIn.onkeydown = (e) => {
+    if (e.key === 'Escape') close()
+  }
+  box.classList.add('show')
+  setTimeout(() => pickBtn.focus(), 30)
+}
+
+// ------------------------------------------------------------------ 交给短剧模式
+
+// 小说工作台已删（2026-12-05 m04379 用户判定没什么用）：oh-story 平替的只读
+// 快览窗，与小说模式自己的正文/大纲视图 100% 重叠。入口（#btn-open-workbench）
+// 与 renderer/novel.html、workbench.js 一起撤了；小说模式直接看正文就是同一个东西。
+
+async function handoffToDrama() {
+  await flushAll()
+  const p = state.project
+  if (!p) return toast('先选一本书', 'error')
+  const done = state.chapters.filter((c) => (c.chars || 0) > 0).length
+  if (!done) return toast('这本书还没写正文，没东西可交', 'error')
+  const ok = await askConfirm({
+    title: `把《${p.title}》的 ${done} 章正文交给短剧模式？`,
+    body: '会新建一个短剧项目，正文按章切开、建好章节卡。\n原来这本书一个字都不改，随时还能回来接着写。',
+    okText: '交过去',
+  })
+  if (!ok) return
+  try {
+    // 先建一个短剧项目，再把正文识别进去 —— 两步都走已有的确定性接口，不调模型。
+    const created = unwrap(await api.createProject({ title: p.title, mode: 'drama' }))
+    const r = unwrap(
+      await api.recognizeNovel({ projectId: created.id, fromProjectId: state.projectId, replace: true }),
+    )
+    toast(`交给短剧模式了：${r.chapters.length} 章，${r.chars} 字`)
+  } catch (e) {
+    toast(`交接失败：${e.message}`, 'error')
+  }
+}
+
+// ------------------------------------------------------------------ 视图切换
+
+/**
+ * 把光标放进正文。
+ *
+ * 为什么要主动做：从书架点进来、或者切回正文视图时，编辑器是铺好的，
+ * 但焦点还在别处 —— 屏幕上一个闪烁的光标都没有，人第一反应是「这里打不进字」。
+ * 有光标就等于「可以写了」这句话本身，不用另外解释。
+ *
+ * 只在正文视图可见时聚焦；别的视图下抢焦点会把人正在写的字段打断。
+ */
+function focusEditor() {
+  const view = document.querySelector('.view[data-view="manuscript"]')
+  if (!view || !view.classList.contains('on')) return
+  const ta = $('#ch-text')
+  if (!ta || ta.disabled || ta.readOnly) return
+  // 人正在别的输入框里写东西时不要抢（比如刚点了章节重命名）
+  const active = document.activeElement
+  if (active && active !== ta && /^(INPUT|TEXTAREA)$/.test(active.tagName)) return
+  ta.focus()
+}
+
+function switchView(view) {
+  state.view = view
+  for (const b of document.querySelectorAll('.nav-item')) b.classList.toggle('on', b.dataset.view === view)
+  for (const s of document.querySelectorAll('.view')) s.classList.toggle('on', s.dataset.view === view)
+  // 视图是懒加载的：设定文档要读磁盘，切一次读一次没必要。
+  // 正文那屏不在这里（它有自己的一套：切章、存盘、字数），
+  // 而且它一直是初始视图，进来就已经铺好了。
+  if (view === 'detail' || view === 'outline' || view === 'other') {
+    loadDocView(view).catch((err) => toast(err.message, 'error'))
+  } else if (view === 'characters') {
+    renderCharView()
+  } else if (view === 'threads') {
+    // 线索板读的是线索.json，跟设定文档不是同一批文件，单独加载。
+    // 顺带把「当前看到第几章」算出来：状态（到期/逾期/休眠）全靠它判。
+    loadThreads().catch((err) => toast(err.message, 'error'))
+  } else if (view === 'library') {
+    loadLibrary().catch((err) => toast(err.message, 'error'))
+  } else if (view === 'stats') {
+    // 数据页每次都现量：字数/情绪是磁盘上的事实，缓存一份反而会旧
+    writingTools?.renderStats()
+  } else if (view === 'manuscript') {
+    // 切回正文就把光标放回去：不然屏幕上没有光标，看着像不能写。
+    focusEditor()
+  }
+}
+
+// ================================================================== 设定文档
+//
+// 本书详情 / 大纲 / 其他 三屏读的是同一批磁盘文件（core/novel-doc.js → core/novel-fs.js）：
+// 本书详情.md、大纲/、卷纲/、其他/。每个条目就是一个 .md 文件，用户可以拿 Typora
+// 直接改，改完回到软件里就是新的内容。
+// 角色屏读的是 project.characters（跟短剧模式共用一份，交接时才不用对名字），
+// 另外在 <项目>/人物/ 下镜像一份给人看。
+//
+// 为什么这一整块是「读出来铺、改完写回」而不是本地缓存再批量提交：
+// 这三屏没有「保存」按钮，用户改一个字就落盘一次（防抖 600ms）。理由跟正文一样
+// —— 写到一半关软件不该丢。代价是写盘次数多，但这几份 .md 加起来只有几十 KB，
+// 而 project.json 才是那个「改一个字整份重写」的大文件。
+
+const DOC_SAVE_DELAY = 600
+let docSchemaCache = null
+
+async function docSchema() {
+  if (docSchemaCache) return docSchemaCache
+  docSchemaCache = unwrap(await api.novelDocSchema())
+  return docSchemaCache
+}
+
+async function ensureDoc() {
+  if (!state.projectId) throw new Error('还没选书')
+  if (!state.doc) state.doc = unwrap(await api.novelDocRead(state.projectId))
+  return state.doc
+}
+
+let docSaveTimer = 0
+function queueDocSave() {
+  clearTimeout(docSaveTimer)
+  const run = async () => {
+    // 换书之后 state.doc 已经是另一本书的：这一笔属于旧书，宁可丢掉也不能写串。
+    if (!state.doc || !state.projectId) return
+    const pid = state.projectId
+    const doc = state.doc
+    try {
+      const saved = unwrap(await api.novelDocWrite(pid, doc))
+      // 只有还停在同一本书上才回填：否则会把 B 书的 doc 写成 A 书刚存的那份。
+      if (pid === state.projectId) state.doc = saved
+      paintSaveState('saved', '已保存')
+    } catch (e) {
+      paintSaveState('bad', '保存失败')
+      toast(e.message, 'error')
+    }
+  }
+  docSaveTimer = setTimeout(run, DOC_SAVE_DELAY)
+  trackDebounce('doc', docSaveTimer, run)
+}
+
+/** 一条设定/大纲条目的正文编辑区。改完写回 doc 并防抖落盘。 */
+function entryEditor(where, key, entry) {
+  // 注意这里**不带 pane-scroll**：#outline-body / #other-body 本身就是滚动容器，
+  // 再套一层 pane-scroll 就成了「滚动条里的滚动条」，内层拿不到确定高度，
+  // flex:1 的 textarea 也就撑不开，只剩 min-height 那 220px，
+  // 下面半屏空白看着像内容没写完。
+  const box = el('div', 'entry-box')
+  const head = el('div', 'entry-head')
+  const title = el('input', 'entry-title')
+  title.value = entry.title || ''
+  title.placeholder = '给它起个名字'
+  title.oninput = () => {
+    entry.title = title.value
+    queueDocSave()
+    refreshSubList()
+  }
+  const del = el('button', 'btn ghost mini', '删掉')
+  del.onclick = async () => {
+    const ok = await askConfirm({
+      title: `删掉「${entry.title || '这一条'}」？`,
+      body: '删了就没了，正文不受影响。',
+      okText: '删掉',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      unwrap(await api.novelDocRemoveEntry(state.projectId, where, key, entry.id))
+      const list = where === 'settings' ? state.doc.settings[key] : state.doc.outline[key]
+      const at = list.findIndex((x) => x.id === entry.id)
+      if (at >= 0) list.splice(at, 1)
+      state.pick[where === 'settings' ? 'setting' : 'outline'] = null
+      refreshSubList()
+      renderDocPane()
+      toast('删掉了')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+  head.appendChild(title)
+  head.appendChild(del)
+  box.appendChild(head)
+
+  // 示例字段：点一下把它插进正文当小标题，省得自己想结构。
+  // 只做「插入」，不强制填 —— 硬性模板会让人为了填满而编。
+  const segs = where === 'settings' ? (docSchemaCache?.settings || []) : (docSchemaCache?.outline || [])
+  const def = segs.find((s) => s.key === key)
+  if (def?.fields?.length) {
+    const chips = el('div', 'entry-fields')
+    for (const f of def.fields) {
+      const c = el('button', 'entry-chip', f)
+      c.onclick = () => {
+        const ta = box.querySelector('textarea')
+        const cur = ta.value
+        const line = `【${f}】\n`
+        ta.value = cur.includes(line) ? cur : (cur ? cur.replace(/\s*$/, '\n\n') : '') + line
+        entry.body = ta.value
+        queueDocSave()
+        ta.focus()
+        ta.setSelectionRange(ta.value.length, ta.value.length)
+      }
+      chips.appendChild(c)
+    }
+    box.appendChild(chips)
+  }
+
+  const ta = el('textarea', 'field-area tall')
+  ta.value = entry.body || ''
+  ta.placeholder = def?.hint || '写清楚就行，不用讲究格式。'
+  ta.oninput = () => {
+    entry.body = ta.value
+    queueDocSave()
+  }
+  box.appendChild(ta)
+
+  const meta = el('div', 'hint-sm')
+  meta.style.marginTop = '10px'
+  meta.textContent = entry.updatedAt ? `上次改：${new Date(entry.updatedAt).toLocaleString('zh-CN')}` : ''
+  box.appendChild(meta)
+  return box
+}
+
+/** 左栏：分组标题 + 条目行 + 「＋」。大纲与设定共用。 */
+function subList(box, groups, where, currentKey, onPick, onAdd) {
+  box.innerHTML = ''
+  let first = true
+  for (const g of groups) {
+    if (!first) box.appendChild(el('div', 'sub-sep'))
+    first = false
+    box.appendChild(el('div', 'sub-group', g.name))
+    const list = where === 'settings' ? state.doc.settings[g.key] : state.doc.outline[g.key]
+    for (const it of list) {
+      const row = el('button', `sub-row${currentKey === `${g.key}:${it.id}` ? ' on' : ''}${it.done ? ' done' : ''}`)
+      row.type = 'button'
+      row.appendChild(el('span', 'sub-row-name', it.title || '（未命名）'))
+      row.appendChild(el('span', 'sub-row-meta', it.body ? String(countChars(it.body)) : '—'))
+      row.onclick = () => onPick(g.key, it)
+      box.appendChild(row)
+    }
+    const add = el('button', 'sub-row')
+    add.type = 'button'
+    add.style.color = 'var(--fg-3)'
+    add.appendChild(el('span', 'sub-row-name', `＋ 加一条${g.name}`))
+    add.onclick = () => onAdd(g.key)
+    box.appendChild(add)
+  }
+}
+
+/** 左栏重画（改标题时要跟着变，所以单独抽出来）。 */
+function refreshSubList() {
+  const v = state.view
+  if (v === 'outline') paintOutlineNav()
+  else if (v === 'other') paintOtherNav()
+}
+
+function paintOutlineNav() {
+  const box = $('#outline-nav')
+  if (!box || !state.doc) return
+  const total = (docSchemaCache?.outline || []).reduce((n, s) => n + (state.doc.outline[s.key]?.length || 0), 0)
+  $('#outline-count').textContent = `${total} 条`
+  subList(
+    box,
+    docSchemaCache?.outline || [],
+    'outline',
+    state.pick.outline,
+    (key, it) => {
+      state.pick.outline = `${key}:${it.id}`
+      paintOutlineNav()
+      renderDocPane()
+    },
+    (key) => addEntry('outline', key),
+  )
+}
+
+function paintOtherNav() {
+  const box = $('#other-nav')
+  if (!box || !state.doc) return
+  const total = (docSchemaCache?.settings || []).reduce((n, s) => n + (state.doc.settings[s.key]?.length || 0), 0)
+  $('#other-count').textContent = `${total} 条`
+  subList(
+    box,
+    docSchemaCache?.settings || [],
+    'settings',
+    state.pick.setting,
+    (key, it) => {
+      state.pick.setting = `${key}:${it.id}`
+      paintOtherNav()
+      renderDocPane()
+    },
+    (key) => addEntry('settings', key),
+  )
+}
+
+async function addEntry(where, key) {
+  try {
+    const it = unwrap(await api.novelDocAddEntry(state.projectId, where, key, { title: '' }))
+    const list = where === 'settings' ? state.doc.settings[key] : state.doc.outline[key]
+    list.push(it)
+    if (where === 'settings') {
+      state.pick.setting = `${key}:${it.id}`
+      paintOtherNav()
+    } else {
+      state.pick.outline = `${key}:${it.id}`
+      paintOutlineNav()
+    }
+    renderDocPane()
+    // 新条目的标题框直接聚焦，少点一下
+    setTimeout(() => document.querySelector('.view.on .entry-title')?.focus(), 30)
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+/** 右面板：详情表单 / 大纲条目 / 设定条目。 */
+function renderDocPane() {
+  const v = state.view
+  if (v === 'outline') return paintEntryPane('#outline-body', 'outline', state.pick.outline)
+  if (v === 'other') return paintEntryPane('#other-body', 'settings', state.pick.setting)
+  if (v === 'detail') return paintDetailPane()
+}
+
+function paintEntryPane(sel, where, pick) {
+  const box = $(sel)
+  if (!box) return
+  box.innerHTML = ''
+  if (!pick) {
+    const segs = where === 'settings' ? (docSchemaCache?.settings || []) : (docSchemaCache?.outline || [])
+    const hint = el('div', 'empty-hint')
+    // 这里原来是整段模板串塞 innerHTML。segs 现在来自 core/novel-doc.js 的静态常量，
+    // 但「静态」是靠上游保证的，渲染层不该赌：将来谁把这段元信息改成可配置
+    // （它本来就长得像配置），一句 <img onerror> 就进 DOM 了。
+    // 用节点拼：文本走 textContent，换行用 <br>，零解析面。
+    const title = el('b', null, '左边选一条，或者点「＋」新加一条。')
+    hint.appendChild(title)
+    for (const s of segs) {
+      hint.appendChild(el('br'))
+      hint.appendChild(el('br'))
+      hint.appendChild(el('b', null, s.name))
+      hint.appendChild(document.createTextNode(`：${s.hint ?? ''}`))
+    }
+    box.appendChild(hint)
+    return
+  }
+  const [key, id] = String(pick).split(':')
+  const list = where === 'settings' ? state.doc?.settings?.[key] : state.doc?.outline?.[key]
+  const entry = list?.find((x) => x.id === id)
+  if (!entry) {
+    box.appendChild(el('div', 'empty-hint', '这条已经不在了（可能在别处删掉了）。'))
+    return
+  }
+  box.innerHTML = ''
+  box.appendChild(entryEditor(where, key, entry))
+  // 章纲这一条下面接「本章蓝图」。总纲、卷纲没有「本章」这回事，所以只认 chapter 这一段。
+  if (where === 'outline' && key === 'chapter') box.appendChild(blueprintBlock(entry))
+}
+
+// ================================================================== 章节蓝图
+//
+// 八格施工单，整本存在 <书>/蓝图.json。
+//
+// 为什么不塞进章纲的 front matter：那里现在只有 id/title/done/chapter 四个
+// 标量，而蓝图有「关键事件」「关系变化」这种多行、带 - 列表的内容 —— 写进
+// YAML 会被 Typora 这类编辑器压成一行字符串，改一次就废了。单独一份 JSON，
+// 谁都不会误伤。
+//
+// 它和章纲的分工：章纲是「这一章要说什么」（写给人看），
+// 蓝图是「这一章允许怎么写」（喂给模型的约束）。同一件事的两种写法。
+
+let bpFieldsCache = null
+let bpSaveTimer = 0
+const bpPending = new Map() // chapterId -> patch（防抖期间攒着）
+
+async function blueprintFields() {
+  if (bpFieldsCache) return bpFieldsCache
+  try {
+    bpFieldsCache = unwrap(await api.blueprintFields())
+  } catch {
+    bpFieldsCache = []
+  }
+  return bpFieldsCache
+}
+
+async function ensureBlueprints(force = false) {
+  if (!state.projectId) return {}
+  if (state.bps && !force) return state.bps
+  try {
+    const r = unwrap(await api.blueprintList(state.projectId))
+    state.bps = r?.byId || {}
+  } catch (e) {
+    state.bps = {}
+    toast(e.message || '蓝图读不出来', 'error')
+  }
+  return state.bps
+}
+
+function queueBpSave(chapterId, key, value) {
+  const cur = bpPending.get(chapterId) || {}
+  cur[key] = value
+  bpPending.set(chapterId, cur)
+  clearTimeout(bpSaveTimer)
+  const run = async () => {
+    const pid = state.projectId
+    const jobs = [...bpPending.entries()]
+    bpPending.clear()
+    if (!pid) return
+    for (const [id, patch] of jobs) {
+      try {
+        const r = unwrap(await api.blueprintSave(pid, id, patch))
+        // 换书了就别往新的 state.bps 里塞旧书的蓝图。
+        if (pid === state.projectId && state.bps && r?.blueprint) state.bps[id] = r.blueprint
+        paintSaveState('saved', '已保存')
+      } catch (e) {
+        paintSaveState('bad', '蓝图保存失败')
+        toast(e.message, 'error')
+      }
+    }
+  }
+  bpSaveTimer = setTimeout(run, 700)
+  trackDebounce('bp', bpSaveTimer, run)
+}
+
+/** 把「让 Agent 起草蓝图」的话填进对话框并发送 —— 复用现成的发送流程，不另起一条。 */
+function askAgentWith(text) {
+  const input = $('#input')
+  if (!input) return
+  input.value = text
+  input.focus()
+  $('#btn-send')?.click()
+}
+
+/**
+ * 章纲条目下面那块「本章蓝图」。
+ *
+ * 只在 大纲 → 章纲 出现：总纲和卷纲没有「本章」这个概念。
+ * 八格标签与占位从后端拿（core/blueprint.js 的 BLUEPRINT_FIELDS），
+ * 界面里不另抄一份 —— 两份迟早不一致。
+ */
+function blueprintBlock(entry) {
+  const box = el('div', 'bp-box')
+  const head = el('div', 'bp-head')
+  head.appendChild(el('div', 'bp-title', '本章蓝图'))
+  const tip = el('button', 'bp-tip', '这八格是什么？')
+  tip.onclick = () =>
+    askConfirm({
+      title: '本章蓝图',
+      body: '写这一章之前先填的施工单，不是正文缩写。它回答八件事：这一章起什么作用、要达到什么目的、发生哪几件关键事、谁在场、关系怎么变、结尾留什么钩子、章末主角处在什么状态、这一章要回收哪几条伏笔。\n\nAgent 写正文时按这八格来，写完照着核；「要回收的伏笔」会自动长到线索板上。',
+      okText: '知道了',
+      cancelText: '关闭',
+    })
+  head.appendChild(tip)
+  box.appendChild(head)
+  box.appendChild(
+    el(
+      'div',
+      'hint-sm',
+      '写这一章前的施工单。不是正文缩写，是给模型的约束 —— 只填你想管的，空着的它自己决定。',
+    ),
+  )
+
+  const body = el('div', 'bp-fields')
+  box.appendChild(body)
+
+  const foot = el('div', 'bp-foot')
+  const draft = el('button', 'btn ghost mini', '让 Agent 起草这一章蓝图')
+  draft.onclick = () => {
+    const name = entry.title || '这一章'
+    askAgentWith(
+      `帮我把「${name}」的本章蓝图填出来。按八格写：作用、目的、关键事件、出场人物、关系变化、结尾钩子、章末状态、要回收的伏笔。` +
+        `参考这本书的卷纲和已经写过的章节，别替我把正文写出来 —— 只给施工单。`,
+    )
+  }
+  foot.appendChild(draft)
+  const state1 = el('span', 'hint-sm bp-state')
+  foot.appendChild(state1)
+  box.appendChild(foot)
+
+  // 字段异步铺：先出骨架再填内容，免得章纲这一条点开后空白几百毫秒。
+  ;(async () => {
+    const fields = await blueprintFields()
+    const all = await ensureBlueprints()
+    const bp = all[String(entry.id)] || {}
+    body.innerHTML = ''
+    for (const f of fields) {
+      const row = el('div', `bp-field${f.single ? ' single' : ''}`)
+      row.appendChild(el('label', 'bp-label', f.label))
+      const ta = el('textarea', 'bp-input')
+      ta.value = bp[f.key] || ''
+      ta.placeholder = f.ph || ''
+      ta.rows = f.single ? 1 : 2
+      ta.oninput = () => queueBpSave(String(entry.id), f.key, ta.value)
+      row.appendChild(ta)
+      body.appendChild(row)
+    }
+    // 钩子空着要说一句：八格里只有它会影响「人翻不翻下一章」
+    if (!String(bp.hook || '').trim()) state1.textContent = '结尾钩子还空着'
+    else state1.textContent = ''
+  })().catch((e) => toast(e.message, 'error'))
+
+  return box
+}
+
+// ================================================================== 线索板
+//
+// 一条「线」＝一个伏笔。板子回答的问题永远只有一个：**这一章该回收哪几条**。
+// 状态是按「当前写到第几章」现算的，不存进文件 —— 存进去就会过期，
+// 而过期的线索板比没有更糟（人会照着它写）。
+//
+// 三条来源：蓝图里「要回收的伏笔」（同步进板子）、正文里选一句「埋成伏笔」、
+// 手写。这里先做前两条 + 手动加。
+
+/** 当前正在写的是第几章（1 起）。没在写正文时按「已写完的章数」算。 */
+function currentOrdinal() {
+  const i = state.chapters.findIndex((c) => c.id === state.chapterId)
+  if (i >= 0) return i + 1
+  return state.chapters.length || 1
+}
+
+// ---- 选中一句 → 记进线索板
+//
+// 伏笔是「写到一半才反应过来」的东西：那一刻人正在正文里，手停在一句话上。
+// 让他切到线索页、新建一条、再把这句话抄过去，等于要求他把刚想到的忘掉一次。
+//
+// 12-03 之前这是一个自己浮在选区旁边的 .quote-bar；后来正文浮条（扩/删/润/按标记改）
+// 也挂在同一个动作上，同一句话会同时冒出两个浮层，左上角还会叠成一块。
+// 现在合并成一个：入口是浮条里的「记伏笔」，这里只留动作本身。
+const plantThread = async (quote) => {
+  const q = String(quote || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+  if (!q) return
+  const cur = currentOrdinal()
+  try {
+    unwrap(
+      await api.threadsAdd(state.projectId, {
+        name: q.length > 24 ? `${q.slice(0, 24)}…` : q,
+        note: `第 ${cur} 章正文里的一句话：${q}`,
+        planted: cur,
+        // 默认三章内回收：埋下去的东西总得有人记着去收，具体第几章可以在板子上改。
+        due: cur + 3,
+      }),
+    )
+    if (state.th) state.th = null // 板子数据脏了，下次进线索页重新读
+    toast(`已记到线索板：三章内回收（想改到期就进线索页）`)
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+async function loadThreads(force = false) {
+  if (!state.projectId) throw new Error('还没选书')
+  state.thCur = currentOrdinal()
+  const r = unwrap(await api.threadsList(state.projectId, state.thCur))
+  state.th = r || { items: [], counts: {}, cur: state.thCur }
+  if (!state.thPick && state.th.items.length) state.thPick = state.th.items[0].id
+  paintThreadsNav()
+  paintThreadPane()
+}
+
+function paintThreadsNav() {
+  const box = $('#th-list')
+  const cnt = $('#th-count')
+  if (!box) return
+  const items = state.th?.items || []
+  if (cnt) cnt.textContent = `${items.length} 条线索`
+  box.innerHTML = ''
+  if (!items.length) {
+    const hint = el('div', 'hint-sm')
+    hint.style.padding = '10px 8px'
+    hint.textContent = '还没有线索。点「＋」加一条，或者填了章纲里的蓝图后点下面的「从蓝图同步」。'
+    box.appendChild(hint)
+    return
+  }
+  for (const it of items) {
+    const row = el('button', `sub-row thread-row${state.thPick === it.id ? ' on' : ''}${it.state === 'closed' ? ' closed' : ''}`)
+    row.type = 'button'
+    row.appendChild(el('span', 'sub-row-name th-name', it.name || '（未命名）'))
+    row.appendChild(el('span', `th-state ${it.state}`, it.stateLabel || ''))
+    row.onclick = () => {
+      state.thPick = it.id
+      paintThreadsNav()
+      paintThreadPane()
+    }
+    box.appendChild(row)
+  }
+}
+
+function paintThreadPane() {
+  const box = $('#th-body')
+  if (!box) return
+  box.innerHTML = ''
+  const items = state.th?.items || []
+  const it = items.find((x) => x.id === state.thPick)
+  const stat = $('#th-stat')
+  if (stat) {
+    const c = state.th?.counts || {}
+    const bits = []
+    if (c.due) bits.push(`${c.due} 条本章到期`)
+    if (c.overdue) bits.push(`${c.overdue} 条逾期`)
+    if (c.sleeping) bits.push(`${c.sleeping} 条休眠`)
+    stat.textContent = bits.length ? bits.join(' · ') : `按第 ${state.thCur} 章算`
+  }
+  if (!it) {
+    const e = el('div', 'empty-hint')
+    e.innerHTML =
+      '<b>左边选一条线。</b><br><br>板子上每条线记三件事：在哪一章埋的、打算在哪一章收、收没收。<br><br>' +
+      '状态是按「你现在写到第几章」现算的：<b>本章到期</b>（due 等于当前章）、<b>逾期</b>（过了两三章还没收）、<b>休眠</b>（拖太久，多半是想放掉）、<b>已收</b>。'
+    box.appendChild(e)
+    return
+  }
+
+  const head = el('div', 'th-head')
+  head.appendChild(el('h2', '', it.name || '（未命名）'))
+  head.appendChild(el('span', 'th-where', `第 ${it.planted} 章埋${it.due ? ` · 打算第 ${it.due} 章收` : ''}`))
+  box.appendChild(head)
+
+  const grid = el('div', 'field-grid')
+  const mk = (label, key, type, ph) => {
+    const wrap = el('div', 'field')
+    wrap.appendChild(el('label', 'field-label', label))
+    const inp = el('input', 'field-input')
+    inp.value = it[key] == null ? '' : String(it[key])
+    inp.placeholder = ph || ''
+    if (type === 'number') inp.inputMode = 'numeric'
+    inp.onchange = async () => {
+      const patch = {}
+      patch[key] = type === 'number' ? Number(inp.value) || null : inp.value
+      try {
+        unwrap(await api.threadsPatch(state.projectId, it.id, patch))
+        await loadThreads(true)
+      } catch (e) {
+        toast(e.message, 'error')
+      }
+    }
+    wrap.appendChild(inp)
+    grid.appendChild(wrap)
+  }
+  mk('这条线叫什么', 'name', 'text', '一句话能认出来就行')
+  mk('埋在第几章', 'planted', 'number')
+  mk('打算第几章收（留空＝还没定）', 'due', 'number')
+
+  const noteWrap = el('div', 'field bp-wide')
+  noteWrap.appendChild(el('label', 'field-label', '备注'))
+  const note = el('textarea', 'field-area')
+  note.value = it.note || ''
+  note.placeholder = '埋的时候是什么样子、要怎么收。'
+  note.oninput = () => {
+    clearTimeout(noteWrap._t)
+    const run = async () => {
+      const pid = state.projectId
+      if (!pid) return
+      try {
+        unwrap(await api.threadsPatch(pid, it.id, { note: note.value }))
+      } catch (e) {
+        toast(e.message, 'error')
+      }
+    }
+    noteWrap._t = setTimeout(run, 700)
+    trackDebounce('note:' + it.id, noteWrap._t, run)
+  }
+  noteWrap.appendChild(note)
+  grid.appendChild(noteWrap)
+  box.appendChild(grid)
+
+  const foot = el('div', 'tpl-actions')
+  const done = el('button', 'btn mini', it.done ? '取消「已收」' : '标记为已收')
+  done.onclick = async () => {
+    try {
+      unwrap(await api.threadsPatch(state.projectId, it.id, { done: !it.done }))
+      await loadThreads(true)
+      toast(it.done ? '已改回未收' : '收掉了')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+  const del = el('button', 'btn ghost mini', '删掉这条线')
+  del.onclick = async () => {
+    const ok = await askConfirm({
+      title: `删掉「${it.name || '这条线'}」？`,
+      body: '正文不受影响，只是板子上不再提醒你。',
+      okText: '删掉',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      unwrap(await api.threadsRemove(state.projectId, it.id))
+      state.thPick = ''
+      await loadThreads(true)
+      toast('删掉了')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+  foot.appendChild(done)
+  foot.appendChild(del)
+  box.appendChild(foot)
+}
+
+async function addThreadManually() {
+  if (!state.projectId) return toast('先选一本书', 'error')
+  try {
+    const r = unwrap(
+      await api.threadsAdd(state.projectId, { name: '新线索', planted: currentOrdinal() }),
+    )
+    state.thPick = r?.id || ''
+    await loadThreads(true)
+    setTimeout(() => document.querySelector('#th-body .field-input')?.focus(), 40)
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+async function syncThreadsFromBlueprint() {
+  if (!state.projectId) return toast('先选一本书', 'error')
+  try {
+    const r = unwrap(await api.threadsSync(state.projectId))
+    await loadThreads(true)
+    const n = r?.added?.length || 0
+    toast(n ? `从蓝图加了 ${n} 条` : '蓝图里没有新的伏笔')
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+// ================================================================== 资料库
+//
+// 「设定」是我规定这个世界是什么；「资料库」是外面的人怎么说过。
+// 所以这里的东西一律带出处（来源文件名），引用时才敢写进正文。
+//
+// 本轮是「读 + 攒 + 搜」，不做向量检索也不做自动切片 —— 一本书的资料
+// 通常几十万字以内，先把 目录 + 全文 + 关键词搜 做扎实，比接一个
+// 需要另装数据库的向量库更容易用起来。
+
+async function loadLibrary(force = false) {
+  if (!state.projectId) throw new Error('还没选书')
+  if (state.lib && !force) {
+    paintLibNav()
+    paintLibPane()
+    return
+  }
+  const r = unwrap(await api.libraryList(state.projectId))
+  state.lib = r || { docs: [], chars: 0 }
+  if (!state.libPick && state.lib.docs.length) state.libPick = state.lib.docs[0].id
+  paintLibNav()
+  paintLibPane()
+}
+
+function paintLibNav() {
+  const box = $('#lib-list')
+  if (!box) return
+  const docs = state.lib?.docs || []
+  const cnt = $('#lib-count')
+  if (cnt) cnt.textContent = `${docs.length} 份资料`
+  box.innerHTML = ''
+  if (!docs.length) {
+    const hint = el('div', 'hint-sm')
+    hint.style.padding = '10px 8px'
+    hint.textContent = '还没有资料。点「导入文件」把 md / txt 拿进来，或者点「＋」直接贴一段。'
+    box.appendChild(hint)
+    return
+  }
+  for (const d of docs) {
+    const row = el('button', `sub-row doc-row${state.libPick === d.id ? ' on' : ''}`)
+    row.type = 'button'
+    row.appendChild(el('span', 'sub-row-name', d.title || '（未命名）'))
+    row.appendChild(el('span', 'sub-row-meta', d.chars ? `${d.chars} 字` : '—'))
+    row.onclick = () => {
+      state.libPick = d.id
+      paintLibNav()
+      paintLibPane()
+    }
+    box.appendChild(row)
+  }
+}
+
+async function paintLibPane() {
+  const box = $('#lib-body')
+  if (!box) return
+  box.innerHTML = ''
+
+  // 搜索条常驻：查资料是这一屏最主要的动作。
+  const bar = el('div', 'tpl-bar')
+  const q = el('input', 'tpl-pick')
+  q.id = 'lib-q'
+  q.placeholder = '在这本书的资料里搜一句话（回车）'
+  const go = el('button', 'btn mini', '搜')
+  // 检索怎么走：关键词（字面、秒回、不花钱）／语义（同义不同词也能搜到，要先建索引）／混合
+  const mode = el('select', 'lib-mode')
+  mode.title = '关键词只认字面；语义要先在设置→检索模型里配好并建索引；混合把两路排名合起来'
+  for (const [v, t] of [
+    ['keyword', '关键词'],
+    ['semantic', '语义'],
+    ['hybrid', '混合'],
+  ]) {
+    const o = el('option', '', t)
+    o.value = v
+    mode.appendChild(o)
+  }
+  mode.value = state.libMode || 'keyword'
+  mode.onchange = () => {
+    state.libMode = mode.value
+  }
+  const judge = el('button', 'btn ghost mini', '判一次')
+  judge.title = '先用关键词初筛，再让模型读原文看哪段真的在讲你问的事（慢几秒，花一次调用）'
+  bar.appendChild(q)
+  bar.appendChild(mode)
+  bar.appendChild(go)
+  bar.appendChild(judge)
+  box.appendChild(bar)
+  const hits = el('div', 'lib-hits')
+  box.appendChild(hits)
+  const run = async () => {
+    const text = q.value.trim()
+    if (!text) {
+      hits.innerHTML = ''
+      return
+    }
+    try {
+      const raw = unwrap(await api.librarySearch(state.projectId, text, 20, state.libMode || 'keyword'))
+      // 混合模式回的是 { items, semOk, warning }（语义挂掉也要把关键词结果给出来）；
+      // 关键词/语义两种模式回的是纯数组，统一成数组再画。
+      const r = Array.isArray(raw) ? raw : raw?.items || []
+      const degraded = !Array.isArray(raw) ? String(raw?.warning || '') : ''
+      hits.innerHTML = ''
+      // 降级必须写在脸上：否则你会以为自己搜过语义
+      if (degraded) {
+        hits.appendChild(el('div', 'hint-sm lib-degraded', '这次只走了关键词：' + degraded))
+      }
+      if (!r?.length) {
+        const why =
+          state.libMode === 'semantic' || state.libMode === 'hybrid'
+            ? '没搜到。语义这条路要先在「设置 → 检索模型」里配 key 并建索引；没建索引时它一段都没有。'
+            : '没搜到。'
+        hits.appendChild(el('div', 'hint-sm', why))
+        return
+      }
+      for (const h of r) {
+        const row = el('button', 'sub-row doc-row')
+        row.type = 'button'
+        row.appendChild(el('span', 'sub-row-name', h.title))
+        // 关键词给「命中几处」，语义给「像不像」的百分比 —— 两个数不是一回事，标签要分开
+        const meta = h.semantic
+          ? `语义 ${Math.round((Number(h.score) || 0) * 100)}%`
+          : h.why === 'kw+sem'
+            ? `${h.hits} 处 · 两路都中`
+            : `${h.hits} 处`
+        row.appendChild(el('span', 'sub-row-meta', meta))
+        const sn = el('div', 'hint-sm lib-snippet', h.snippet)
+        row.onclick = () => {
+          state.libPick = h.docId || h.id
+          paintLibNav()
+          paintLibPane()
+        }
+        hits.appendChild(row)
+        hits.appendChild(sn)
+      }
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+  q.onkeydown = (e) => {
+    if (e.key === 'Enter') run()
+  }
+  go.onclick = run
+
+  /**
+   * 「判一次」的结果。和关键词结果长得很像，但两处不同：
+   * 名字后面带段号（同一份资料里哪一段对上了），右边是模型的分，不是命中次数。
+   */
+  const renderJudge = (items, meta) => {
+    hits.innerHTML = ''
+    const total = Number(meta?.total) || items.length
+    const judged = Number(meta?.judged) || items.length
+    hits.appendChild(
+      el(
+        'div',
+        'hint-sm',
+        `模型读了 ${judged} 段${total > judged ? `（初筛共 ${total}，只送了前 ${judged}）` : ''}，认为相关 ${items.length} 段`,
+      ),
+    )
+    if (!items.length) {
+      hits.appendChild(el('div', 'hint-sm', '模型说这些都不太相关。换个说法再搜一次，或者把资料范围放宽。'))
+      return
+    }
+    for (const it of items) {
+      const row = el('button', 'sub-row doc-row')
+      row.type = 'button'
+      row.appendChild(el('span', 'sub-row-name', `${it.title || '（未命名）'} · ${it.where || ''}`))
+      row.appendChild(el('span', 'sub-row-meta', `模型 ${it.judgeScore}/3`))
+      if (it.why) hits.appendChild(el('div', 'hint-sm lib-why', `为什么：${it.why}`))
+      const sn = el('div', 'hint-sm lib-snippet', it.snippet)
+      row.onclick = () => {
+        state.libPick = it.docId
+        paintLibNav()
+        paintLibPane()
+      }
+      hits.appendChild(row)
+      hits.appendChild(sn)
+    }
+  }
+
+  const runJudge = async () => {
+    const text = q.value.trim()
+    if (!text) {
+      toast('先输入要搜的东西')
+      return
+    }
+    const label = judge.textContent
+    judge.disabled = true
+    judge.textContent = '判着…'
+    hits.innerHTML = ''
+    hits.appendChild(el('div', 'hint-sm', '先关键词初筛，再让模型读原文…（几秒）'))
+    try {
+      const r = unwrap(await api.libraryRerank(state.projectId, text, { limit: 30 }))
+      renderJudge(r?.items || [], r)
+      if (r?.warning) toast(r.warning, 'error')
+    } catch (e) {
+      hits.innerHTML = ''
+      toast(e.message, 'error')
+    } finally {
+      judge.disabled = false
+      judge.textContent = label
+    }
+  }
+  judge.onclick = runJudge
+
+  if (!state.libPick) {
+    const e = el('div', 'empty-hint')
+    e.innerHTML =
+      '<b>资料库是「攒」出来的，不是生成的。</b><br><br>把查到的背景、别人写过的同类桥段、你自己的旧稿都丢进来，写的时候在上面搜。<br><br>它和「设定」的区别：<b>设定</b>是你规定这个世界是什么，<b>资料</b>是外面的人怎么说过 —— 引用的时候要能说出出处。'
+    box.appendChild(e)
+    return
+  }
+
+  try {
+    const doc = unwrap(await api.libraryRead(state.projectId, state.libPick))
+    const head = el('div', 'th-head')
+    head.appendChild(el('h2', '', doc.title || '（未命名）'))
+    head.appendChild(el('span', 'th-where', doc.source ? `来自 ${doc.source}` : '手动粘贴'))
+    box.appendChild(head)
+
+    const del = el('button', 'btn ghost mini', '删掉这份资料')
+    del.style.marginTop = '10px'
+    del.onclick = async () => {
+      const ok = await askConfirm({
+        title: `删掉「${doc.title}」？`,
+        body: '正文不受影响。',
+        okText: '删掉',
+        danger: true,
+      })
+      if (!ok) return
+      try {
+        unwrap(await api.libraryRemove(state.projectId, doc.id))
+        state.libPick = ''
+        await loadLibrary(true)
+        toast('删掉了')
+      } catch (e) {
+        toast(e.message, 'error')
+      }
+    }
+    box.appendChild(del)
+
+    const pre = el('div', 'lib-text', doc.text || '')
+    box.appendChild(pre)
+  } catch (e) {
+    box.appendChild(el('div', 'empty-hint', e.message || '读不出来'))
+  }
+}
+
+async function importLibraryFile() {
+  if (!state.projectId) return toast('先选一本书', 'error')
+  try {
+    const r = unwrap(await api.libraryImport(state.projectId))
+    if (r?.added?.length) {
+      await loadLibrary(true)
+      toast(`导入了 ${r.added.length} 份`)
+    }
+    for (const s of r?.skipped || []) toast(`${s.file}：${s.reason}`, 'error')
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+async function addLibraryText() {
+  if (!state.projectId) return toast('先选一本书', 'error')
+  const text = await askLongText({
+    title: '贴一段资料',
+    hint: '标题留空就取第一行。全文会原样存进这本书的 资料库/ 目录。',
+    okText: '存进来',
+  })
+  if (text == null) return
+  const body = String(text || '').trim()
+  if (!body) return
+  try {
+    const r = unwrap(await api.libraryAdd(state.projectId, { text: body }))
+    state.libPick = r?.id || ''
+    await loadLibrary(true)
+    toast('存进来了')
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+function paintDetailPane() {
+  const box = $('#detail-body')
+  if (!box || !state.doc) return
+  box.innerHTML = ''
+  const d = state.doc.detail
+
+  const title = el('div', 'pane-title', d.title || state.project?.title || '这本书')
+  box.appendChild(title)
+  box.appendChild(el('div', 'pane-sub', '这些是写给自己的备忘，Agent 会读到。改完自动保存。'))
+
+  const grid = el('div', 'field-grid')
+  for (const f of docSchemaCache?.detail || []) {
+    const wrap = el('div', 'field')
+    wrap.appendChild(el('label', 'field-label', f.label))
+    if (Array.isArray(f.seg) && f.seg.length) {
+      // 分段控件优先：给人两个选项比给他一个能打错的输入框好。
+      // 存的是按钮上的中文（「第三人称」/「第一人称」），docDigest 直接拿去拼句子。
+      const seg = el('div', 'nm-seg')
+      const cur = String(d[f.key] || '')
+      // 老书这里可能是「第三人称限知」这类长文本 —— 只按关键字给初始选中态，
+      // 不动原文（作者没点按钮之前，他写的东西一个字都不该被覆盖）。
+      // 完全没填过时默认高亮第一项（中文长篇默认第三人称），但**不落盘** ——
+      // 画一次界面就偷偷改用户数据，下次他会以为自己选过。
+      const guess = /第一/.test(cur) ? '第一人称' : '第三人称'
+      for (const opt of f.seg) {
+        const b = el('button', '')
+        b.type = 'button'
+        b.textContent = opt
+        if (opt === guess) b.classList.add('on')
+        b.onclick = () => {
+          d[f.key] = opt
+          for (const sib of seg.children) sib.classList.toggle('on', sib === b)
+          queueDocSave()
+        }
+        seg.appendChild(b)
+      }
+      wrap.appendChild(seg)
+    } else {
+      const inp = el('input', 'field-input')
+      inp.value = d[f.key] || ''
+      inp.placeholder = f.ph || ''
+      inp.oninput = () => {
+        d[f.key] = inp.value
+        queueDocSave()
+      }
+      wrap.appendChild(inp)
+    }
+    grid.appendChild(wrap)
+  }
+  box.appendChild(grid)
+
+  // 书名单独一行放最前面（它是这本项目的 title，改它要同时改 project.title）
+  const nameWrap = el('div', 'field')
+  nameWrap.appendChild(el('label', 'field-label', '书名'))
+  const nameInp = el('input', 'field-input')
+  nameInp.value = state.project?.title || ''
+  nameInp.placeholder = '这本书叫什么'
+  nameInp.oninput = () => {
+    // 防抖，避免每敲一个字写一次 project.json（那是整份重写的热文件）。
+    // 注意别在回调里读 nameInp.value：800ms 后这个元素可能已经被下一次
+    // 重画换掉了（重画时旧 input 脱离 DOM，读它还是旧值）。先把值取出来。
+    const typed = nameInp.value
+    clearTimeout(paintDetailPane._t)
+    const run = async () => {
+      const t = typed.trim()
+      const pid = state.projectId
+      if (!t || !pid) return
+      try {
+        await api.patchProject(pid, { title: t })
+        // 换书之后这一笔是旧书的书名，不能再写进当前这本书的界面。
+        if (pid !== state.projectId) return
+        if (state.project) state.project.title = t
+        paintBookHead()
+        await loadBooks()
+        paintProjects()
+      } catch (e) {
+        toast(e.message, 'error')
+      }
+    }
+    paintDetailPane._t = setTimeout(run, 800)
+    trackDebounce('title', paintDetailPane._t, run)
+  }
+  nameWrap.appendChild(nameInp)
+  box.insertBefore(nameWrap, grid)
+
+  for (const [key, label, ph, tall] of [
+    ['logline', '一句话简介', '一句话说清这本书讲什么。写不出来说明故事还没想清。', false],
+    ['synopsis', '简介', '给读者看的简介：交代局面、抛出问题、留个悬念。三五百字够了。', true],
+    ['sellpoint', '卖点', '这本书凭什么让人点开：设定新在哪、爽点在哪、情绪给什么。', false],
+    ['note', '备注', '写作时提醒自己的事：不能忘的设定、想试的写法、要避开的老套。', false],
+  ]) {
+    const wrap = el('div', 'field')
+    wrap.appendChild(el('label', 'field-label', label))
+    const ta = el('textarea', `field-area${tall ? ' tall' : ''}`)
+    ta.value = d[key] || ''
+    ta.placeholder = ph
+    ta.oninput = () => {
+      d[key] = ta.value
+      queueDocSave()
+    }
+    wrap.appendChild(ta)
+    box.appendChild(wrap)
+  }
+
+  // 文风档案放最后一栏：它是「写给模型的」，不是这本书的简介 —— 人看完简介才需要它。
+  box.appendChild(styleSection())
+}
+
+/**
+ * 详情页末尾那八格文风档案。
+ *
+ * 八格各自独立存、独立改，不做「整份覆盖」：抽一份不满意时人只想改其中两格，
+ * 一保存就把另外六格也写回去，等于把人刚手改的那两格冲掉。
+ */
+function styleSection() {
+  const wrap = el('div', 'bp-box style-box')
+  const head = el('div', 'bp-head')
+  head.appendChild(el('div', 'bp-title', '文风档案'))
+  const tip = el('button', 'bp-tip', '这是什么？')
+  tip.onclick = () =>
+    askConfirm({
+      title: '文风档案',
+      body: '八句话说明这本书怎么写：节奏、句式、对话密度、描写多少、场景怎么切、情绪怎么走、结构模板、哪些写法这本书里不能出现。写正文时整份注入给模型，所以它是「这本书的腔调」，不是文学评论。可以先点「从正文抽一份」让模型读最近五章，再自己改。',
+      okText: '知道了',
+      cancelText: '关闭',
+    })
+  head.appendChild(tip)
+  wrap.appendChild(head)
+  const lead = el(
+    'div',
+    'hint-sm',
+    '写正文时按这个走。留空的那一格就不提，填了的会被模型照做。',
+  )
+  wrap.appendChild(lead)
+  const body = el('div', 'bp-fields')
+  wrap.appendChild(body)
+  const foot = el('div', 'bp-foot')
+  const extract = el('button', 'btn ghost mini', '从正文抽一份')
+  const st = el('span', 'hint-sm bp-state')
+  foot.appendChild(extract)
+  foot.appendChild(st)
+  wrap.appendChild(foot)
+
+  const inputs = new Map()
+  const styleTimer = { t: 0, pending: {} }
+  const queueStyleSave = (k, v) => {
+    styleTimer.pending[k] = v
+    clearTimeout(styleTimer.t)
+    const run = async () => {
+      const patch = styleTimer.pending
+      styleTimer.pending = {}
+      const pid = state.projectId
+      if (!pid || !Object.keys(patch).length) return
+      try {
+        unwrap(await api.styleWrite(pid, patch))
+        paintSaveState('saved', '已保存')
+      } catch (e) {
+        paintSaveState('bad', '文风没存上')
+        toast(e.message, 'error')
+      }
+    }
+    styleTimer.t = setTimeout(run, 600)
+    trackDebounce('style', styleTimer.t, run)
+  }
+  const fill = (fields, prof) => {
+    body.innerHTML = ''
+    inputs.clear()
+    for (const f of fields || []) {
+      const row = el('div', 'bp-field')
+      row.appendChild(el('label', 'bp-label', f.label))
+      const ta = el('textarea', 'bp-input')
+      ta.value = prof?.[f.key] || ''
+      ta.placeholder = f.ph || ''
+      ta.rows = 2
+      ta.oninput = () => queueStyleSave(f.key, ta.value)
+      row.appendChild(ta)
+      body.appendChild(row)
+      inputs.set(f.key, ta)
+    }
+  }
+
+  extract.onclick = async () => {
+    if (!state.projectId) return
+    extract.disabled = true
+    st.textContent = '正在读样本…'
+    try {
+      const r = unwrap(await api.styleExtract(state.projectId))
+      fill(await styleFieldsCache(), r.fields)
+      st.textContent = `按 ${r.sampled.chapters} 章 / ${r.sampled.chars} 字抽好了，不对就再抽或直接改`
+      if (r.warning) toast(r.warning, 'error')
+    } catch (e) {
+      st.textContent = ''
+      toast(e.message, 'error')
+    } finally {
+      extract.disabled = false
+    }
+  }
+
+  ;(async () => {
+    try {
+      const [fields, prof] = await Promise.all([
+        styleFieldsCache(),
+        api.styleRead(state.projectId).then(unwrap),
+      ])
+      fill(fields, prof)
+      const n = (fields || []).filter((f) => String(prof?.[f.key] || '').trim()).length
+      st.textContent = n ? `填了 ${n}/${(fields || []).length} 格` : '还没填。可以从正文抽一份，也可以自己写。'
+    } catch (e) {
+      st.textContent = ''
+      toast(e.message, 'error')
+    }
+  })()
+
+  return wrap
+}
+
+let styleFieldsMem = null
+async function styleFieldsCache() {
+  if (styleFieldsMem) return styleFieldsMem
+  try {
+    styleFieldsMem = unwrap(await api.styleFields()) || []
+  } catch {
+    styleFieldsMem = []
+  }
+  return styleFieldsMem
+}
+
+async function loadDocView(view) {
+  if (!state.projectId) {
+    const box = $(
+      view === 'detail' ? '#detail-body' : view === 'outline' ? '#outline-body' : '#other-body',
+    )
+    if (box) {
+      box.innerHTML = ''
+      box.appendChild(el('div', 'empty-hint', '先在左边（或主页）选一本书。'))
+    }
+    return
+  }
+  await docSchema()
+  await ensureDoc()
+  if (view === 'detail') {
+    $('#detail-nav').innerHTML = ''
+    $('#detail-nav').appendChild(el('div', 'sub-group', '这本书'))
+    for (const [label] of [['书名与简介'], ['大纲'], ['角色'], ['设定']]) {
+      const row = el('button', 'sub-row')
+      row.type = 'button'
+      row.appendChild(el('span', 'sub-row-name', label))
+      row.onclick = () => {
+        if (label === '大纲') switchView('outline')
+        else if (label === '角色') switchView('characters')
+        else if (label === '设定') switchView('other')
+      }
+      $('#detail-nav').appendChild(row)
+    }
+    $('#detail-count').textContent = ''
+    paintDetailPane()
+  } else if (view === 'outline') {
+    paintOutlineNav()
+    renderDocPane()
+  } else {
+    paintOtherNav()
+    renderDocPane()
+  }
+}
+
+// ------------------------------------------------------------------ 角色
+//
+// 角色读的是 project.characters —— 跟短剧模式同一份数据。这里只挑写作要用的
+// 字段显示（身份、性格、说话方式、目标、怕什么、弧光、关系），出图用的
+// look/lookEn/outfit 不在这里改（那是短剧的活，改了会跟分镜打架）。
+
+const ROLE_TAGS = [
+  { key: 'main', name: '主要角色' },
+  { key: 'sub', name: '次要角色' },
+]
+
+function roleOf(c) {
+  const r = String(c.role || '').trim()
+  if (/^(主|主角|main)/i.test(r)) return 'main'
+  if (/^(次|配|sub)/i.test(r)) return 'sub'
+  // 没写 role 的按「主要」算：一本书里没标过的通常是主角团
+  return 'main'
+}
+
+// 把「主要角色 / 次要角色」两个 chip 的选中态画出来。
+// 只改 class，不重建节点 —— 重建会丢焦点，而且选中前后看起来一样，
+// 人就会以为这个选择器是死的。
+function paintRoleChips(chips, active) {
+  for (const b of chips) {
+    const on = b.dataset.role === active
+    b.classList.toggle('on', on)
+    b.setAttribute('aria-pressed', on ? 'true' : 'false')
+  }
+}
+
+function renderCharView() {
+  const nav = $('#char-nav')
+  const body = $('#char-body')
+  if (!nav || !body) return
+  nav.innerHTML = ''
+  body.innerHTML = ''
+  const chars = state.project?.characters || []
+  if (!chars.length) {
+    nav.appendChild(el('div', 'sub-group', '还没有角色'))
+    body.appendChild(
+      el(
+        'div',
+        'empty-hint',
+        '还没有角色。可以点左下「＋ 新角色」自己加，也可以直接跟右边的 Agent 说「按设定把主要人物列出来」。',
+      ),
+    )
+    return
+  }
+  for (const tag of ROLE_TAGS) {
+    const list = chars.filter((c) => roleOf(c) === tag.key)
+    if (!list.length) continue
+    nav.appendChild(el('div', 'sub-group', tag.name))
+    for (const c of list) {
+      const row = el('button', `sub-row${state.pick.char === c.id ? ' on' : ''}`)
+      row.type = 'button'
+      row.dataset.id = c.id
+      row.appendChild(el('span', 'sub-row-name', c.name || c.id))
+      row.appendChild(el('span', 'sub-row-meta', c.formLabel || ''))
+      row.onclick = () => {
+        state.pick.char = c.id
+        renderCharView()
+      }
+      nav.appendChild(row)
+    }
+  }
+  const cur = chars.find((c) => c.id === state.pick.char) || chars[0]
+  state.pick.char = cur.id
+  body.appendChild(charEditor(cur))
+}
+
+function charEditor(c) {
+  const box = el('div')
+  const head = el('div', 'entry-head')
+  const name = el('input', 'entry-title')
+  name.value = c.name || ''
+  name.placeholder = '角色名'
+  name.oninput = () => {
+    c.name = name.value
+    // 左栏那一行要跟着变，否则改完名字左边还写着「新角色」，
+    // 看上去像没改成。只改这一行的文字，不整栏重建 —— 重建会把焦点抢走。
+    const row = document.querySelector(`#char-nav .sub-row[data-id="${c.id}"] .sub-row-name`)
+    if (row) row.textContent = c.name || c.id
+    scheduleCharSave()
+  }
+  const del = el('button', 'btn ghost mini', '删掉')
+  del.onclick = async () => {
+    const ok = await askConfirm({
+      title: `删掉「${c.name || '这个角色'}」？`,
+      body: '跟短剧模式是同一份数据，那边也会没有。',
+      okText: '删掉',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      const list = (state.project.characters || []).filter((x) => x.id !== c.id)
+      await api.patchProject(state.projectId, { characters: list })
+      state.project.characters = list
+      state.pick.char = ''
+      renderCharView()
+      toast('删掉了')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+  head.appendChild(name)
+  head.appendChild(del)
+  box.appendChild(head)
+
+  // 主 / 次
+  //
+  // 点一下只改这两个 chip 自己的样式，不重建整栏 —— 以前这里调 renderCharView()，
+  // 整栏重建会把正在写的 textarea 和光标一起冲掉，而且 chip 的选中态只靠
+  // 内联 borderColor，重建前后几乎看不出差别，人就会以为「点了没反应、选不了」。
+  const seg = el('div', 'entry-fields')
+  const chips = []
+  for (const tag of ROLE_TAGS) {
+    const b = el('button', 'entry-chip', tag.name)
+    b.type = 'button'
+    b.dataset.role = tag.key
+    b.onclick = () => {
+      c.role = tag.key === 'main' ? '主角' : '配角'
+      paintRoleChips(chips, roleOf(c))
+      scheduleCharSave()
+      // 角色卡标题下的小字（如果有）也跟着走
+      const badge = box.querySelector('.char-role')
+      if (badge) badge.textContent = tag.name
+    }
+    chips.push(b)
+    seg.appendChild(b)
+  }
+  paintRoleChips(chips, roleOf(c))
+  box.appendChild(seg)
+
+  for (const [key, label, ph] of [
+    ['identity', '身份', '她是谁、干什么的、在这个故事里站在哪一边'],
+    ['personality', '性格', '别写形容词堆砌，写他在压力下会怎么做'],
+    ['speakingStyle', '说话方式', '口头禅、句子长短、爱不爱绕弯子'],
+    ['goal', '想要什么', '他主动追求的东西（推动情节）'],
+    ['fear', '怕什么', '他最不想失去的东西（制造张力）'],
+    ['arc', '弧光', '从什么样变成什么样'],
+    ['relations', '关系', '跟谁什么关系，一行一条'],
+  ]) {
+    const wrap = el('div', 'field')
+    wrap.appendChild(el('label', 'field-label', label))
+    const ta = el('textarea', 'field-area')
+    const cur = key === 'relations'
+      ? (Array.isArray(c.relations) ? c.relations.map((r) => (typeof r === 'string' ? r : r?.name || '')).join('\n') : '')
+      : c[key] || ''
+    ta.value = cur
+    ta.placeholder = ph
+    ta.oninput = () => {
+      if (key === 'relations') c.relations = ta.value.split('\n').map((s) => s.trim()).filter(Boolean)
+      else c[key] = ta.value
+      scheduleCharSave()
+    }
+    wrap.appendChild(ta)
+    box.appendChild(wrap)
+  }
+  return box
+}
+
+let charSaveTimer = 0
+function scheduleCharSave() {
+  clearTimeout(charSaveTimer)
+  const run = async () => {
+    const pid = state.projectId
+    if (!pid || !state.project) return
+    // 角色数组也先抓快照：写盘期间用户可能又加了一个人。
+    const characters = state.project.characters
+    try {
+      await api.patchProject(pid, { characters })
+      // 同步成 人物/主要角色/NN-名字.md。用户可能正在资源管理器里看着这个目录，
+      // 存了却不落文件，会让他以为没保存。
+      // 失败不算保存失败：角色数据已经在 project.json 里了，文件是给人看的镜像。
+      try {
+        await api.novelSyncCharacters(pid, characters || [])
+      } catch (e) {
+        console.error('[novel] 同步人物文件失败', e)
+      }
+      paintSaveState('saved', '已保存')
+    } catch (e) {
+      paintSaveState('bad', '保存失败')
+      toast(e.message, 'error')
+    }
+  }
+  charSaveTimer = setTimeout(run, 700)
+  trackDebounce('characters', charSaveTimer, run)
+}
+
+async function newCharacter() {
+  if (!state.projectId) return toast('还没选书', 'error')
+  const chars = state.project.characters || []
+  const maxN = chars.reduce((n, c) => {
+    const m = /^CH(\d+)$/.exec(String(c.id || ''))
+    return m ? Math.max(n, Number(m[1])) : n
+  }, 0)
+  const c = {
+    id: `CH${String(maxN + 1).padStart(2, '0')}`,
+    name: '新角色',
+    role: '主角',
+    look: '',
+    lookEn: '',
+    personality: '',
+    speakingStyle: '',
+    goal: '',
+    fear: '',
+    arc: '',
+    relations: [],
+    tags: [],
+    aliases: [],
+    form: '',
+    formLabel: '',
+  }
+  chars.push(c)
+  state.project.characters = chars
+  state.pick.char = c.id
+  await scheduleCharSave()
+  renderCharView()
+  setTimeout(() => document.querySelector('.view.on .entry-title')?.select(), 40)
+}
+
+// ================================================================== Agent 侧
+//
+// 这一半跟主界面（renderer/app.js）是同一套协议：主进程推 agent:event，
+// 我们照着画。**刻意没有抽成公共模块**：主界面那份和卡牌、画布、剪辑师
+// 缠在一起，抽出来要动 17000 行里的几十处；这里重写一份 200 行的，
+// 反而更安全 —— 要改行为时两处都改就是了，反正只有两个入口。
+
+const TRACE = []
+const TRACE_DONE = []
+const TRACE_LIMIT = 40
+
+const TOOL_LABEL = {}
+let agentMode = 'step'
+// 写不写盘。和 agentMode 正交：一个管「问不问」，一个管「写不写」。
+// commit = 老行为（工具直接改 project.json）；candidate = 只把字画在对话框里，等人点「采用」。
+let draftTarget = 'commit'
+
+function pushTrace(entry) {
+  const at = TRACE.findIndex((x) => x.key && x.key === entry.key)
+  if (at >= 0) TRACE[at] = { ...TRACE[at], ...entry }
+  else TRACE.push(entry)
+  while (TRACE.length > TRACE_LIMIT) TRACE.shift()
+  // 过程条是常驻的，得跟着每次事件走 —— 只靠 repaintTrace 的话，
+  // 那些不重画对话流的步骤（比如连续两次思考）在条上就不动了。
+  paintTraceBar()
+}
+
+function settleTrace(reason) {
+  // reason：为什么停的（比如「已暂停」）。早先这里没有参数，调用处传了也白传，
+  // 于是按暂停之后标签只是灰掉，看不出是「跑完了」还是「被人掐了」。
+  // 现在把它挂成摘要，只在那一行还没有摘要时才写，不覆盖真正干成了什么。
+  const why = String(reason || '').trim()
+  for (const t of TRACE) {
+    if (t.state !== 'doing') continue
+    t.state = 'done'
+    if (why && !t.summary) t.summary = why
+  }
+}
+function archiveTrace() {
+  settleTrace()
+  TRACE_DONE.length = 0
+  TRACE_DONE.push(...TRACE)
+  TRACE.length = 0
+  paintTraceBar()
+}
+
+function traceLine(t) {
+  const row = el('div', `atrace ${t.state || 'done'}${t.kind === 'skill' ? ' skill' : ''}`)
+  row.appendChild(el('i', 'atrace-dot'))
+  row.appendChild(el('span', 'atrace-text', t.text))
+  if (t.summary) row.appendChild(el('span', 'atrace-sum', t.summary))
+  return row
+}
+
+function mountTrace(box, anchor) {
+  if (!box) return
+  for (const n of box.querySelectorAll('.atrace-box')) n.remove()
+  if (TRACE_DONE.length) {
+    const wrap = el('div', 'atrace-box')
+    for (const t of TRACE_DONE) wrap.appendChild(traceLine(t))
+    if (anchor && anchor.parentNode === box) box.insertBefore(wrap, anchor)
+    else box.appendChild(wrap)
+  }
+  if (TRACE.length) {
+    const wrap = el('div', 'atrace-box')
+    // 同 app.js：只有确实有一行在动时才亮，全部收工就熄掉。
+    if (TRACE.some((t) => t.state === 'doing')) wrap.dataset.live = '1'
+    for (const t of TRACE) wrap.appendChild(traceLine(t))
+    box.appendChild(wrap)
+  }
+}
+
+function repaintTrace(box, anchor) {
+  if (!box) return
+  mountTrace(box, anchor ?? null)
+  paintTraceBar()
+  if (!anchor) box.scrollTop = box.scrollHeight
+}
+
+/* ---------------------------------------------------------------- 常驻过程条
+ *
+ * 上面那盒 .atrace-box 挂在 #messages 里，renderMessages() 一句
+ * box.innerHTML='' 就把它连根拔了 —— 一轮跑完、换一章、从别的页签切回来，
+ * 刚看到的「正在思考 / 加载 skill：X」全没了。作者眼里就是「什么都没发生」。
+ *
+ * 所以再画一条，放在 #messages 与 .composer 之间（#nm-tracebar），
+ * 谁重画都碰不到它。它只回答两个问题：现在在干什么、还活着吗。
+ * 干完 4 秒自动收起，把地方还给对话 —— 常驻不等于一直占着。
+ */
+const TRACE_BAR_IDLE_MS = 4000
+// 多久没有任何新事件就算「没动静」。模型是非流式调用，一轮两三分钟很正常，
+// 所以门槛给得宽；超过它还不吭声，多半是请求挂了 / 网断了 / 主进程没回。
+const TRACE_BAR_STALL_MS = 90000
+let traceBarStart = 0 // 这一轮开始干活的时刻，用来走秒
+let traceBarIdleAt = 0 // 收工的时刻，到点自动收起
+let traceBarTimer = 0
+let traceBarShown = '' // 上一次画出来的主标签，用来判断要不要重置秒数
+let traceBarLastAt = 0 // 最后一次收到事件（或开始干活）的时刻，用来判断有没有卡死
+
+function traceBarNode() {
+  return $('#nm-tracebar')
+}
+
+function traceBarTick() {
+  const bar = traceBarNode()
+  if (!bar) return
+  const n = bar.querySelector('.tracebar-time')
+  if (!n) return
+  if (!traceBarStart) {
+    n.hidden = true
+    return
+  }
+  const s = Math.max(0, Math.round((Date.now() - traceBarStart) / 1000))
+  n.hidden = false
+  n.textContent = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
+
+  // 静默太久：条还在转圈，但得说清楚「是我在等它，不是它没动」。
+  // 之前没有这段，流断在半路时条会一直转，比「什么都不显示」更吓人。
+  const stall = bar.querySelector('.tracebar-stall')
+  if (!stall) return
+  const quiet = traceBarLastAt ? Date.now() - traceBarLastAt : 0
+  if (bar.classList.contains('is-live') && !bar.classList.contains('is-warn')) {
+    if (quiet >= TRACE_BAR_STALL_MS) {
+      const q = Math.round(quiet / 1000)
+      // 「1 分钟」和「1 分 34 秒」差别很大：前者像刚等一会儿，后者才是真卡住了
+      const how = q < 60 ? `${q} 秒` : `${Math.floor(q / 60)} 分 ${String(q % 60).padStart(2, '0')} 秒`
+      stall.hidden = false
+      stall.textContent = `已经 ${how}没有新动静了，还在等模型回话`
+    } else {
+      stall.hidden = true
+      stall.textContent = ''
+    }
+  } else {
+    stall.hidden = true
+    stall.textContent = ''
+  }
+}
+
+function traceBarStopTimer() {
+  if (traceBarTimer) {
+    clearInterval(traceBarTimer)
+    traceBarTimer = 0
+  }
+}
+
+function paintTraceBar() {
+  const bar = traceBarNode()
+  if (!bar) return
+  const main = bar.querySelector('.tracebar-main')
+  const time = bar.querySelector('.tracebar-time')
+  const sum = bar.querySelector('.tracebar-sum')
+  if (!main) return
+
+  const doing = TRACE.filter((t) => t.state === 'doing')
+  const cur = doing.length ? doing[doing.length - 1] : null
+  const waiting = TRACE.some((t) => t.state === 'wait')
+  const busy = Boolean(state.agentBusy) || Boolean(cur) || waiting
+
+  let text = ''
+  let tone = '' // '' | 'live' | 'skill' | 'warn' | 'bad' | 'idle'
+  if (cur) {
+    text = String(cur.text || '正在干活')
+    tone = cur.kind === 'skill' ? 'skill' : 'live'
+  } else if (waiting) {
+    text = '等你点头：它停在这儿了'
+    tone = 'warn'
+  } else if (state.agentBusy) {
+    // 刚发出去、事件还没到的那一两秒：不能空着，否则点完发送像没反应
+    const last = TRACE[TRACE.length - 1]
+    text = last ? String(last.text || '正在干活') : '正在读你的话…'
+    tone = 'live'
+  } else {
+    text = '待命'
+    tone = 'idle'
+  }
+
+  // 换了一件事做 → 秒数重算，不然「加载 skill」会接着「思考」的时间往下走
+  if (text !== traceBarShown) {
+    traceBarShown = text
+    traceBarStart = busy ? Date.now() : 0
+    // 换了标签就是有新动静，卡死计时从头算
+    if (busy) traceBarLastAt = Date.now()
+  }
+  if (busy && !traceBarStart) traceBarStart = Date.now()
+  if (busy && !traceBarLastAt) traceBarLastAt = Date.now()
+  if (!busy) traceBarLastAt = 0
+
+  main.textContent = text
+  bar.className = `tracebar${tone ? ` is-${tone}` : ''}${busy ? ' is-live' : ''}`
+  if (tone === 'idle') bar.classList.add('is-idle')
+
+  // 摘要：最近一条带 summary 的步骤。跟主标签一字不差就不挂（skill 名重复的老毛病）
+  let s = ''
+  for (let i = TRACE.length - 1; i >= 0; i--) {
+    if (TRACE[i].summary) {
+      s = String(TRACE[i].summary)
+      break
+    }
+  }
+  if (s && s !== text && !text.includes(s)) {
+    sum.hidden = false
+    sum.textContent = s
+    bar.classList.add('has-sum')
+  } else {
+    sum.hidden = true
+    sum.textContent = ''
+    bar.classList.remove('has-sum')
+  }
+
+  if (busy) {
+    traceBarIdleAt = 0
+    bar.hidden = false
+    if (!traceBarTimer) traceBarTimer = setInterval(traceBarTick, 500)
+    traceBarTick()
+  } else {
+    traceBarStart = 0
+    if (time) time.hidden = true
+    traceBarStopTimer()
+    // 干完了先留 4 秒让最后一步能被看见，再收起
+    if (!traceBarIdleAt) traceBarIdleAt = Date.now()
+    if (Date.now() - traceBarIdleAt >= TRACE_BAR_IDLE_MS) bar.hidden = true
+    else {
+      bar.hidden = false
+      setTimeout(() => {
+        if (!state.agentBusy && !TRACE.some((t) => t.state === 'doing')) {
+          const b = traceBarNode()
+          if (b && traceBarIdleAt) b.hidden = true
+        }
+      }, TRACE_BAR_IDLE_MS + 50)
+    }
+  }
+}
+
+function traceSummary(text) {
+  const s = String(text || '').trim()
+  if (!s) return
+  for (let i = TRACE.length - 1; i >= 0; i--) {
+    if (TRACE[i].state === 'doing') {
+      TRACE[i].summary = s
+      return
+    }
+  }
+}
+
+function lastReply(box) {
+  const all = box.querySelectorAll('.bubble.assistant')
+  return all.length ? all[all.length - 1] : null
+}
+
+function setStatus(text, busy) {
+  const n = $('#agent-status')
+  if (!n) return
+  const on = Boolean(busy)
+  const t = String(text ?? '')
+  const lab = n.querySelector('.agent-status-text')
+  if (lab) {
+    if (lab.textContent !== t) lab.textContent = t
+  } else {
+    n.textContent = t
+  }
+  n.classList.toggle('busy', on)
+  if (on) n.dataset.live = '1'
+  else delete n.dataset.live
+}
+
+function stepTitle(e) {
+  // 优先用事件自带的 label（主进程在 tool-pick 里已经给了工具中文名），
+  // 再退回 TOOL_LABEL 表，最后才用英文工具名。早先只查 TOOL_LABEL，
+  // 而那张表要等 loadAgentState 拉完才填 —— 拉不到就满屏 read_chapter 这种。
+  const t = e?.label || (e?.tool ? TOOL_LABEL[e.tool] : '') || e?.tool || ''
+  return t || '一步'
+}
+
+function isSkillStep(e) {
+  return e?.tool === 'read_skill' || e?.tool === 'list_skills' || e?.kind === 'skill'
+}
+
+function pickLabel(e) {
+  if (isSkillStep(e)) {
+    const name = e?.args?.name || e?.args?.skill || ''
+    return name ? `加载 skill：${name}` : '看有哪些 skill'
+  }
+  return `用工具：${stepTitle(e)}`
+}
+
+/**
+ * 一组「真能点」的选项。
+ *
+ * 为什么要它：模型本来就爱在回复里写「A. 这样做 / B. 那样做，你说 A 还是 B」，
+ * 但那只是文字 —— 用户得自己敲一个「A」回过去，还得记住 A 到底是什么。
+ * 看着像能选，其实不能。
+ *
+ * 现在它可以在回复里附带 options（见 core/agent/continuation.js 的
+ * normalizeOptions），这里照着实画按钮。点一下 = 把那句话替用户发出去。
+ *
+ * 点完整组锁死（用户 m05982 明确要求）：选项是「这个岔路口往哪走」，选完路口就
+ * 过去了。留着还能点，人会以为没生效、反复点同一条，屏幕上多出几条一模一样的话。
+ * 要换主意直接在输入框里说。
+ *
+ * @param {Array} opts      选项数组
+ * @param {Function} onPick 点了回调
+ * @param {boolean} used    这条回复已经被选过（历史重放时用），直接画成禁用态
+ */
+function optionsRow(opts, onPick, used = false) {
+  const wrap = el('div', 'bubble-options')
+  const buttons = []
+  if (used) wrap.classList.add('used')
+  for (const o of opts) {
+    const b = el('button', 'opt-btn')
+    b.type = 'button'
+    b.appendChild(el('span', 'opt-label', o.label || o.text || ''))
+    if (o.detail) b.appendChild(el('span', 'opt-detail', o.detail))
+    b.onclick = () => {
+      // 已经点过一次了：整组锁死，连点同一个也不再发第二遍
+      if (wrap.classList.contains('used')) return
+      wrap.classList.add('used')
+      for (const x of buttons) {
+        x.classList.remove('picked')
+        x.disabled = true
+      }
+      b.classList.add('picked')
+      onPick(o)
+    }
+    if (used) b.disabled = true
+    buttons.push(b)
+    wrap.appendChild(b)
+  }
+  return wrap
+}
+
+/**
+ * 这条回复的选项是不是已经被用过了。
+ *
+ * 判据：它后面还有用户消息 —— 说明人已经说过话了，这个岔路口过去了。
+ * 不在 history 里另记「选了哪个」字段：那会让 agent 状态多一个只有界面关心的键，
+ * 而「后面还有消息」本来就是「已经选过」的同义词，重开软件照样成立。
+ */
+function optionsUsed(messages, index) {
+  for (let i = index + 1; i < messages.length; i++) {
+    if (messages[i]?.role === 'user') return true
+  }
+  return false
+}
+
+function appendMessage(role, text, thought, options, used = false) {
+  const box = $('#nm-messages')
+  if (!box) return null
+  box.querySelector('.welcome')?.remove()
+  const b = el('div', `bubble ${role === 'user' ? 'user' : 'assistant'}`)
+  const t = el('div', 'bubble-text')
+  if (role === 'user') t.textContent = String(text || '')
+  else {
+    try {
+      t.appendChild(renderRich(String(text || '')))
+    } catch {
+      t.textContent = String(text || '')
+    }
+  }
+  b.appendChild(t)
+  if (thought) {
+    const th = el('div', 'bubble-thought')
+    th.appendChild(el('span', 'bubble-thought-t', '它的想法'))
+    th.appendChild(document.createTextNode(String(thought)))
+    b.appendChild(th)
+  }
+  // 它给了选项就画成按钮。没给就什么都不多画 —— 不是每条回复都该有选项。
+  // used=true 时直接画成禁用态：这条回复后面已经有人说过话，岔路口过去了。
+  const opts = Array.isArray(options) ? options : []
+  if (role !== 'user' && opts.length) {
+    b.appendChild(optionsRow(opts, (o) => pickOption(o, b), used))
+  }
+  box.appendChild(b)
+  box.scrollTop = box.scrollHeight
+  return b
+}
+
+/**
+ * 候选卡：模型在「候选」模式下写的东西，没落库，摊在这里给作者看。
+ *
+ * 它不进正文、不改蓝图 —— 只有点了「采用」才真写。所以这张卡必须自己带
+ * 一个采用按钮，而且采用走的是一条**旁路**（直接调 manuscript/blueprint/character
+ * 的写接口），不回去再跑一遍模型：模型已经在上面把字吐完了，再跑一遍等于让它
+ * 重写一次，还多半写不一样。
+ */
+function appendCandidateCard(cand) {
+  const box = $('#nm-messages')
+  if (!box || !cand) return null
+  box.querySelector('.welcome')?.remove()
+  const b = el('div', 'bubble assistant candidate')
+  const head = el('div', 'cand-head')
+  head.appendChild(el('span', 'cand-tag', '候选'))
+  const where =
+    cand.kind === 'manuscript'
+      ? `「${cand.chapterName}」正文 · ${cand.chars || String(cand.text || '').length} 字`
+      : cand.kind === 'blueprint'
+        ? `「${cand.chapterName}」蓝图 · ${Object.keys(cand.patch || {}).length} 格`
+        : cand.kind === 'character'
+          ? `角色「${cand.characterName}」`
+          : `「${cand.chapterName}」`
+  head.appendChild(el('span', 'cand-where', where))
+  b.appendChild(head)
+
+  const body = el('div', 'bubble-text cand-body')
+  const full = String(cand.text || '')
+  const long = full.length > 600
+  try {
+    body.appendChild(renderRich(long ? `${full.slice(0, 600)}…` : full))
+  } catch {
+    body.textContent = long ? `${full.slice(0, 600)}…` : full
+  }
+  b.appendChild(body)
+
+  const row = el('div', 'cand-actions')
+  if (long) {
+    const more = el('button', 'btn ghost mini', '展开全文')
+    more.onclick = () => {
+      body.innerHTML = ''
+      try {
+        body.appendChild(renderRich(full))
+      } catch {
+        body.textContent = full
+      }
+      more.remove()
+    }
+    row.appendChild(more)
+  }
+  const take = el('button', 'btn mini', '采用')
+  const drop = el('button', 'btn ghost mini', '丢弃')
+  row.appendChild(take)
+  row.appendChild(drop)
+  b.appendChild(row)
+  box.appendChild(b)
+  box.scrollTop = box.scrollHeight
+
+  const lock = (label) => {
+    take.disabled = true
+    drop.disabled = true
+    row.textContent = ''
+    row.appendChild(el('span', 'cand-done', label))
+  }
+
+  take.onclick = async () => {
+    take.disabled = true
+    take.textContent = '写入中…'
+    try {
+      if (cand.kind === 'manuscript') {
+        unwrap(await api.manuscriptWrite(state.projectId, cand.chapterId, cand.text))
+        await refreshAfterRun()
+      } else if (cand.kind === 'blueprint') {
+        unwrap(await api.blueprintSave(state.projectId, cand.chapterId, cand.patch))
+        await refreshAfterRun()
+      } else if (cand.kind === 'character') {
+        unwrap(await api.patchCharacter(state.projectId, cand.characterId, cand.patch))
+        await refreshAfterRun()
+      } else if (cand.kind === 'chapter') {
+        unwrap(await api.manuscriptPatchChapter(state.projectId, cand.chapterId, cand.patch))
+        await refreshAfterRun()
+      }
+      lock('已采用，写进去了')
+      toast('已落库')
+    } catch (e) {
+      take.disabled = false
+      take.textContent = '采用'
+      toast(e.message, 'error')
+    }
+  }
+  drop.onclick = () => lock('已丢弃')
+  return b
+}
+
+/**
+ * 点了一个选项：把那句话替用户发出去。
+ *
+ * 走的是和输入框完全一样的路（appendMessage + sendNow + queuePump），
+ * 不另开一条「选项专用」的通道 —— 那样一来忙时排队、失败重试、状态栏
+ * 全都要再实现一遍，两套逻辑迟早会不一致。
+ *
+ * 忙的时候照样进队列：人在 Agent 跑着的时候改主意点了个选项，这是正常的，
+ * 不该弹一句「等它做完」把人挡回去。
+ */
+async function pickOption(o, bubbleNode) {
+  const text = String(o?.text || o?.label || '').trim()
+  if (!text) return
+  if (!state.projectId) return toast('先选一本书', 'error')
+  // 防手抖：同一个选项在 1.5 秒内点第二下不算数（第一次点已经把话说出去了）。
+  // 但**换一个选项**照常能点 —— 人完全可能点完 A 又觉得该选 B。
+  const now = Date.now()
+  if (bubbleNode) {
+    if (bubbleNode.dataset.pickText === text && now - Number(bubbleNode.dataset.pickAt || 0) < 1500) return
+    bubbleNode.dataset.pickText = text
+    bubbleNode.dataset.pickAt = String(now)
+  }
+  if (state.agentBusy) {
+    queuePush(text)
+    return
+  }
+  appendMessage('user', text)
+  await sendNow(text)
+  await queuePump()
+}
+
+// ---------------------------------------------------------------- 步骤卡
+//
+// 为什么要它：一轮里 Agent 可能连着调五六个工具，最后只说一句话。如果只铺
+// 最后那句话，作者看到的是一问一答，中间「它读了哪一章、改了哪一段、查了
+// 哪个 skill」全没了 —— 这就是「看上去像什么都没发生」。
+//
+// 短剧那边（renderer/app.js 的 stepCard / groupCard）早就这么做了，而且它读的
+// 是 agent.history 里 role==='tool' 的条目，所以**关掉软件再打开还在**。小说
+// 这边照抄一份，只是把镜头相关的措辞换掉。
+
+// 工具名 → 一行短语。TOOL_LABEL 由 loadAgentState 从主进程灌进来。
+// （stepTitle / isSkillStep 定义在上面 pickLabel 那边，两处共用一份，
+//  这里不再重复定义 —— 重复定义会被后一个静默覆盖，改一处忘另一处就是 bug。）
+
+function kvRow(k, v) {
+  const row = el('div', 'astep-kv')
+  row.appendChild(el('b', null, k))
+  const val = el('span', null, String(v ?? ''))
+  // 「做了什么」这一格经常是 JSON / 多行摘要，用等宽字排出来更像回事，
+  // 否则一段缩进全被抹平，读起来像一团糊在一起的字。
+  if (k === '做了什么' || k === '参数') val.classList.add('mono')
+  row.appendChild(val)
+  return row
+}
+
+/**
+ * 把工具参数排成人能读的样子。
+ *
+ * 原来直接 JSON.stringify 塞进去，结果改成了一行里全是 `\n` 和转义引号 ——
+ * 模型传进来的是整章正文，屏幕上出现的就是几百字的 `"...\n\n..."`，
+ * 既是「排版乱」的来源，也把真正有用的字段（改成哪一章）挤没了。
+ *
+ * 规则：短标量原样；长字符串折行并给字数；对象里有正文类的键就只报字数 + 开头一句。
+ * 只做展示，不改任何数据。
+ */
+const TEXTY_KEYS = ['text', 'source', 'content', 'body', 'summary', 'prompt']
+
+function clipArg(s, n = 240) {
+  const t = String(s ?? '')
+  if (t.length <= n) return t
+  return `${t.slice(0, n)}\n……（共 ${t.length} 字，后面省略）`
+}
+
+function fmtArgs(args) {
+  if (!args || !Object.keys(args).length) return '（没带参数）'
+  const lines = []
+  for (const [k, v] of Object.entries(args)) {
+    if (v === null || v === undefined) {
+      lines.push(`${k}: —`)
+      continue
+    }
+    if (typeof v === 'string') {
+      lines.push(v.includes('\n') || v.length > 60 ? `${k}（${v.length} 字）:\n${clipArg(v)}` : `${k}: ${v}`)
+      continue
+    }
+    if (typeof v !== 'object') {
+      lines.push(`${k}: ${String(v)}`)
+      continue
+    }
+    // 对象：挑出正文类的键单独报字数，其余字段照常列
+    const texty = TEXTY_KEYS.filter((tk) => typeof v[tk] === 'string')
+    const rest = Object.keys(v).filter((ik) => !texty.includes(ik))
+    if (texty.length) {
+      for (const tk of texty) lines.push(`${k}.${tk}（${v[tk].length} 字）:\n${clipArg(v[tk])}`)
+      if (rest.length) lines.push(`${k}: ${rest.map((ik) => `${ik}=${JSON.stringify(v[ik])}`).join('、')}`)
+    } else {
+      const s = JSON.stringify(v)
+      lines.push(`${k}: ${s.length > 200 ? `${s.slice(0, 200)}…` : s}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+/** 一张可折叠的步骤卡：头上一行「读了第 1 章 · 102 字」，点开看参数与它的想法。 */
+function stepCard(h) {
+  const wrap = el('div', `astep ${h.ok === false ? 'bad' : 'ok'}${isSkillStep(h) ? ' skill' : ''}`)
+  const head = el('div', 'astep-head')
+  head.appendChild(el('span', 'astep-dot'))
+  head.appendChild(el('span', 'astep-name', stepTitle(h)))
+  head.appendChild(el('span', 'astep-sum', String(h.text || h.summary || '').replace(/\n+/g, ' ')))
+  if (h.kind) {
+    head.appendChild(el('span', 'astep-kind', isSkillStep(h) ? '做法' : h.kind === 'text' ? '动笔' : '看'))
+  }
+  head.appendChild(el('span', 'astep-caret', '▾'))
+  head.onclick = () => wrap.classList.toggle('open')
+
+  const body = el('div', 'astep-body')
+  body.appendChild(kvRow('做了什么', fmtArgs(h.args)))
+  body.appendChild(kvRow('结果', String(h.text || h.summary || '（没给结果）')))
+  if (h.thought) body.appendChild(kvRow('它的想法', String(h.thought)))
+
+  wrap.appendChild(head)
+  wrap.appendChild(body)
+  return wrap
+}
+
+/**
+ * 等审批时的那张卡：它要动笔了，停在这儿等人点头。
+ *
+ * 为什么必须有按钮：主进程在 step 模式下，`kind !== 'read'` 的工具（改正文、加章）
+ * 一律先挂起，等前端调 agentApprove / agentSkip 才继续走。小说模式原来只往标签里
+ * 塞了一行「等你点头」，一个可点的东西都没有 —— 界面上写着在等你，却没法点头，
+ * 整个流程就死在这儿。短剧那边是 askCard()（app.js 的 .astep-act 两个按钮）。
+ */
+function askCard(p) {
+  const wrap = el('div', 'astep open ask')
+  const head = el('div', 'astep-head')
+  head.appendChild(el('span', 'astep-dot'))
+  head.appendChild(el('span', 'astep-name', stepTitle(p)))
+  head.appendChild(el('span', 'astep-sum', p.guard ? '它可能卡住了，等你决定' : '等你点头'))
+  wrap.appendChild(head)
+
+  const body = el('div', 'astep-body')
+  if (p.thought) body.appendChild(kvRow('它的想法', String(p.thought)))
+  if (p.guard) body.appendChild(kvRow('提醒', String(p.guard)))
+  // 能力层带回来的两句判断（见 core/agent/index.js 里 pending 的组装）：
+  // reason = 为什么要问，review = 自查挑出的毛病。不画 = 能力层白判断。
+  if (p.reason) body.appendChild(kvRow('为什么要问', String(p.reason)))
+  if (p.review) body.appendChild(kvRow('自查建议', String(p.review)))
+  body.appendChild(kvRow('要做的', `${stepTitle(p)}　${p.cost || ''}`.trim()))
+  body.appendChild(kvRow('参数', fmtArgs(p.args)))
+
+  const act = el('div', 'astep-act')
+  const ok = el('button', 'btn primary accent-fill mini', p.guard ? '还是做吧' : '做吧')
+  ok.onclick = () => agentAct('approve')
+  const no = el('button', 'btn ghost mini', '跳过')
+  no.onclick = () => agentAct('skip')
+  act.appendChild(ok)
+  act.appendChild(no)
+  body.appendChild(act)
+  wrap.appendChild(body)
+  return wrap
+}
+
+/** 确认 / 跳过。跑起来的时候不让连点，避免同一步被做两遍。 */
+async function agentAct(kind) {
+  const id = state.projectId
+  if (!id) return
+  TRACE.length = 0
+  TRACE_DONE.length = 0
+  state.agentBusy = true
+  setStatus(kind === 'approve' ? '正在做…' : '跳过这一步…', true)
+  try {
+    const r = kind === 'approve' ? await api.agentApprove(id) : await api.agentSkip(id)
+    if (r && r.ok === false) toast(r.error || '没成功', 'error')
+  } catch (e) {
+    toast(String(e?.message || e), 'error')
+  } finally {
+    state.agentBusy = false
+    setStatus('待命', false)
+    await refreshAfterRun()
+    void queuePump()
+  }
+}
+
+/** 连着几步同类动作折成一行，点开看每一步 —— 五步「读一章」不该占五行。 */function groupCard(g) {
+  const wrap = el('div', `astep group ${g.items.some((x) => x.ok === false) ? 'bad' : 'ok'}`)
+  const head = el('div', 'astep-head')
+  head.appendChild(el('span', 'astep-dot'))
+  const verb = g.items.some((x) => x.kind === 'text') ? '动了' : '查了'
+  head.appendChild(el('span', 'astep-name', `${verb} ${g.items.length} 处`))
+  head.appendChild(
+    el('span', 'astep-sum', g.items.map((x) => stepTitle(x)).slice(0, 3).join(' · ')),
+  )
+  head.appendChild(el('span', 'astep-caret', '▸'))
+  head.onclick = () => wrap.classList.toggle('open')
+
+  const body = el('div', 'astep-body')
+  for (const h of g.items) {
+    const row = el('div', 'astep-short')
+    row.appendChild(el('i', null, h.ok === false ? '✗' : '·'))
+    row.appendChild(el('b', null, stepTitle(h)))
+    row.appendChild(el('span', null, String(h.text || h.summary || '').replace(/\n+/g, ' ')))
+    body.appendChild(row)
+    if (h.thought) body.appendChild(kvRow('它的想法', String(h.thought)))
+  }
+  wrap.appendChild(head)
+  wrap.appendChild(body)
+  return wrap
+}
+
+/** 把 agent.history 画成对话（打开书时先铺一遍）。 */
+function renderMessages() {
+  const box = $('#nm-messages')
+  if (!box) return
+  holdScroll(box)
+  box.innerHTML = ''
+  const hist = state.project?.agent?.history ?? []
+  if (!hist.length) {
+    const w = el('div', 'welcome')
+    w.innerHTML =
+      '<h2>从第一个字开始</h2><p>在下面跟小说家说说这本书要写成什么样。它可以帮你定设定、拉大纲、一章一章往下写。</p>'
+    box.appendChild(w)
+    // 已经跑过一轮但历史还是空的（比如刚清过记录、或者正在跑第一步），
+    // 标签也得挂上 —— 否则第一次运行时屏幕上就只有一句「从第一个字开始」，
+    // 它在干什么完全看不见。
+    mountTrace(box, null)
+    box.scrollTop = box.scrollHeight
+    return
+  }
+  // 连续的工具步归成一组：读一章 → 改一章 → 再读一章，本来就是同一件事的过程。
+  // 早先这里是「role==='tool' 一律不铺」，结果中间步骤全靠本轮 TRACE 表达，
+  // 而 TRACE 在重画时会被清掉 —— 关掉再打开就只剩一问一答。
+  const seq = []
+  for (const m of hist) {
+    // 候选卡自己占一格：它得留着按钮给作者点「采用」，塞进步骤组里就点不到了。
+    if (m.candidate) {
+      seq.push({ cand: m })
+      continue
+    }
+    const isTool = m.role === 'tool'
+    const last = seq[seq.length - 1]
+    if (isTool && last && last.group && last.items.length < 40) last.items.push(m)
+    else if (isTool) seq.push({ group: true, items: [m] })
+    else seq.push(m)
+  }
+  for (let i = 0; i < seq.length; i++) {
+    const it = seq[i]
+    if (it.cand) appendCandidateCard(it.cand.candidate)
+    else if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
+    else if (it.group) box.appendChild(stepCard(it.items[0]))
+    else if (it.role === 'user') appendMessage('user', it.text || '')
+    else
+      // 后面已经有人说过话 → 这条回复的选项早就选过了，画成禁用态
+      appendMessage('assistant', it.text || '', it.thought, it.options, optionsUsed(seq, i))
+  }
+  // 历史里如果有 pending（上一轮停下等人点头，人关了软件又打开），
+  // 必须把它画成可点的卡，否则这轮永远停在「等你点头」而没有任何按钮。
+  if (state.project?.agent?.pending) box.appendChild(askCard(state.project.agent.pending))
+  // 已经跑完的那几步，现在 history 里有对应的步骤卡了；本轮 TRACE 里同样那几步
+  // 再画一遍就是重复。只留还在跑的（doing / wait），其余的丢掉。
+  for (let i = TRACE.length - 1; i >= 0; i--) {
+    const st = TRACE[i].state
+    if (st !== 'doing' && st !== 'wait') TRACE.splice(i, 1)
+  }
+  // 历史里有工具行 → 上面已经铺成步骤卡了，本轮那份「刚跑完的 TRACE」就是同一批
+  // 动作的第二份拷贝，留着会在回复前面再挂一遍，清掉。
+  //
+  // 但历史里没有工具行时不能清：模型直接答了一句（没调工具），这一轮的过程就只有
+  // TRACE 里那几行「正在思考（第 1/200 步）」。清掉之后屏幕上只剩一问一答，
+  // 作者看到的就是「像什么都没发生」—— 这正是这条问题的成因，别再清一遍。
+  const histHasTools = hist.some((m) => m.role === 'tool')
+  if (histHasTools) TRACE_DONE.length = 0
+  // 过程标签必须在这里补回去。
+  // 上面 box.innerHTML='' 已经把标签一起清掉了，而这个函数在「一轮跑完」
+  // 之后会被 refreshAfterRun 调用 —— 只铺气泡不铺标签，屏幕上就只剩一问一答，
+  // 中间它想了什么、调了哪个工具、读了哪个 skill，全没了。作者看到的就是
+  // 「像什么都没发生」。短剧那边 renderMessages 每一条 return 前都补了
+  // mountTrace，这里漏了，补上。
+  mountTrace(box, lastReply(box))
+  box.scrollTop = box.scrollHeight
+}
+
+function renderQueue() {
+  // 暂停按钮跟着忙碌状态走：忙了才出现。挂在这里是因为 renderQueue 是
+  // 小说侧「忙/闲切换」必经的地方（sendNow、agentAct 的 finally 都调它）。
+  const stop = $('#btn-stop')
+  if (stop) {
+    stop.hidden = !state.agentBusy
+    stop.disabled = !state.agentBusy
+    stop.textContent = '暂停'
+  }
+  const boxEl = $('#queue-box')
+  const list = $('#queue-list')
+  const count = $('#queue-count')
+  if (!boxEl || !list || !count) return
+  holdScroll(list)
+  if (!QUEUE.length) {
+    boxEl.hidden = true
+    list.innerHTML = ''
+    return
+  }
+  boxEl.hidden = false
+  count.textContent = `${QUEUE.length} 条排队消息${state.agentBusy ? '（这一轮跑完就发）' : ''}`
+  list.innerHTML = ''
+  for (const q of QUEUE) {
+    const row = el('div', `queue-item${q.sending ? ' sending' : ''}`)
+    row.appendChild(el('span', null, q.text))
+    const del = el('button', 'queue-del', '✕')
+    del.title = '撤掉这条，不发出去'
+    del.onclick = (e) => {
+      e.stopPropagation()
+      const at = QUEUE.indexOf(q)
+      if (at >= 0) QUEUE.splice(at, 1)
+      renderQueue()
+    }
+    row.appendChild(del)
+    list.appendChild(row)
+  }
+}
+
+// 小说模式只有一个 Agent，不需要按 who 分拣（主界面那份要，因为有制作 + 剪辑师）。
+const QUEUE = []
+let queuePumping = false
+
+async function sendNow(text) {
+  // 新一轮开始了：上一轮的过程标签清掉，从这一轮重新记（跟 app.js 同一条规矩）。
+  TRACE_DONE.length = 0
+  TRACE.length = 0
+  state.agentBusy = true
+  setStatus('正在想…', true)
+  try {
+    const r = await api.agentSend(state.projectId, text)
+    if (r && r.ok === false) throw new Error(r.error || '发送失败')
+    return true
+  } catch (e) {
+    toast(e.message || '发送失败', 'error')
+    /*
+     * 发失败要让人看见这句话还在。
+     *
+     * 界面上的用户气泡是乐观画上去的：sendNow 一进来就把它铺进消息流，然后才
+     * 等主进程。主进程那边拒了（「Agent 正在做上一步」最常见），这句话没进
+     * history，refreshAfterRun() 一重画就没了 —— 用户看到的是「刚打完的字
+     * 自己消失了」，只能重打一遍。
+     *
+     * 放回输入框而不是硬塞进 history：history 是 Agent 的记忆，里面混进一条
+     * 从没被它读过的消息，下一轮它会以为「我说过了」。放回输入框，人一眼看得见、
+     * 改两个字就能重发。
+     */
+    const box = $('#input')
+    if (box && !box.value.trim()) {
+      box.value = text
+      try { box.focus() } catch { /* 输入框可能已被重画 */ }
+    }
+    return false
+  } finally {
+    state.agentBusy = false
+    setStatus('待命', false)
+    await refreshAfterRun()
+    /*
+     * 这一轮跑完，队列里可能还压着话 —— 必须在这里推一把。
+     *
+     * 只在 submit() 里调 queuePump 是不够的：用户是在 Agent 忙的时候把话塞进
+     * 队列的，那时 submit 走的是「push 完就 return」那条路，根本到不了 pump；
+     * 等这一轮结束时如果没人接，那几条就永远躺在队列里，界面上写着「2 条排队
+     * 消息（这一轮跑完就发）」却再也不会发出去。
+     *
+     * 用 void 不 await：pump 里会再调 sendNow，而 sendNow 又要回到这里 ——
+     * await 会互相等成死锁。queuePumping 标志保证同时只有一条 pump 在跑，
+     * 所以这里 fire-and-forget 是安全的。
+     */
+    void queuePump()
+  }
+}
+
+/** 一轮跑完：正文可能被它改过，重新读一遍，别让屏幕上留着旧稿。 */
+async function refreshAfterRun() {
+  capSide().refresh()
+  try {
+    const p = unwrap(await api.readProject(state.projectId))
+    state.project = p
+  } catch {
+    /* 读不到就保持现状 */
+  }
+  try {
+    const list = unwrap(await api.manuscriptList(state.projectId))
+    state.chapters = list.chapters || []
+    renderChapters()
+    paintBookHead()
+    // 它改的正好是当前这一章、而本地没有未保存改动 → 把新正文读进来
+    if (!state.dirty && state.chapterId) {
+      const r = unwrap(await api.manuscriptRead(state.projectId, state.chapterId))
+      if (String(r.text || '') !== state.text) {
+        state.text = r.text || ''
+        $('#ch-text').value = state.text
+        paintStat()
+      }
+    }
+  } catch {
+    /* 忽略 */
+  }
+  renderMessages()
+}
+
+async function queuePump() {
+  if (queuePumping) return
+  queuePumping = true
+  try {
+    /*
+     * while 里不要再判 state.agentBusy：走到这里说明上一轮已经结束了。
+     * 真正的重入保护是上面那个 queuePumping，它保证同一时刻只有一条泵在跑。
+     */
+    while (QUEUE.length) {
+      const item = QUEUE[0]
+      if (!item) break
+      item.sending = true
+      renderQueue()
+      const ok = await sendNow(item.text)
+      if (ok) QUEUE.splice(QUEUE.indexOf(item), 1)
+      else {
+        // 发失败就把它留在队里，别悄悄吞掉用户的话
+        item.sending = false
+        break
+      }
+      renderQueue()
+    }
+  } finally {
+    queuePumping = false
+    renderQueue()
+  }
+}
+
+function queuePush(text) {
+  const t = String(text || '').trim()
+  if (!t) return
+  QUEUE.push({ text: t })
+  renderQueue()
+}
+
+/** 发一条：忙就排队，不忙就直接发。 */
+async function submit() {
+  const input = $('#input')
+  const text = String(input.value || '').trim()
+  if (!text) return
+  if (!state.projectId) return toast('先选一本书', 'error')
+  input.value = ''
+  if (state.agentBusy) {
+    queuePush(text)
+    return
+  }
+  appendMessage('user', text)
+  await sendNow(text)
+  await queuePump()
+}
+
+// ------------------------------------------------------------------ 事件
+
+const AGENT_MODES = [
+  ['step', '每步问我', '每步问我：它每做一件事都停下来让你看一眼'],
+  ['auto', '半自动', '半自动：改字的动作不再问你；花钱的仍然停下来等你'],
+  ['full', '全自动', '全自动：一路做到底不再问'],
+]
+
+function syncAgentMode() {
+  const b = $('#agent-mode')
+  if (!b) return
+  const m = AGENT_MODES.find((x) => x[0] === agentMode) || AGENT_MODES[0]
+  b.dataset.mode = m[0]
+  b.textContent = m[1]
+  b.title = m[2]
+}
+
+const DRAFT_TARGETS = [
+  ['commit', '落库', '落库：它写的东西直接进正文/蓝图，立刻生效'],
+  ['candidate', '候选', '候选：只把字写在这里给你看，不落库；点「采用」才真写进去'],
+]
+
+function syncDraftTarget() {
+  const b = $('#draft-target')
+  if (!b) return
+  const t = DRAFT_TARGETS.find((x) => x[0] === draftTarget) || DRAFT_TARGETS[0]
+  b.dataset.target = t[0]
+  b.textContent = t[1]
+  b.title = t[2]
+}
+
+// ---------------------------------------------------------------- 选谁来写
+//
+// 跟短剧模式那个下拉是同一套 DOM/样式（.who-switch / .who-current / .who-menu），
+// 只是数据只取 runner === 'novel' 的预设 —— 剪辑师和制作 Agent 在小说模式里
+// 没有意义，列出来只会让人以为自己点错了模式。
+//
+// 「现在选的是谁」按 runner 分开存（core/agent-presets.js 的 activeByRunner）：
+// 在这儿换一个写作人格，不会把短剧模式的「制作 Agent」顶掉。
+
+const PRESET_RUNNER = 'novel'
+
+async function loadPresets() {
+  try {
+    const r = unwrap(await api.presetList(PRESET_RUNNER))
+    state.presets = r || { active: '', items: [] }
+  } catch {
+    state.presets = state.presets || { active: '', items: [] }
+  }
+  paintWho()
+  return state.presets
+}
+
+/** 把「现在是谁」写进按钮，并重画菜单。 */
+function paintWho() {
+  const items = state.presets?.items || []
+  const cur = items.find((p) => p.id === state.presets?.active)
+  const nameEl = $('#who-current-name')
+  if (nameEl) nameEl.textContent = cur?.name || '小说家'
+
+  const menu = $('#who-menu')
+  if (!menu) return
+  menu.replaceChildren()
+  if (!items.length) {
+    menu.appendChild(el('div', 'who-menu-empty', '还没读到写作人格'))
+  } else {
+    for (const p of items) {
+      const on = p.id === state.presets?.active
+      const b = el('button', `who-item${on ? ' active' : ''}`)
+      b.type = 'button'
+      b.setAttribute('role', 'option')
+      b.setAttribute('aria-selected', on ? 'true' : 'false')
+      b.appendChild(el('span', 'who-item-name', p.name + (p.builtin ? '' : ' · 自建')))
+      if (p.description) b.appendChild(el('span', 'who-item-desc', p.description))
+      b.onclick = () => {
+        closeWhoMenu()
+        pickPreset(p.id)
+      }
+      menu.appendChild(b)
+    }
+  }
+  // 底部这条不是摆设：光有名单没有入口，人想加一个自己的写作人格得自己猜
+  // 去设置页找；写在这儿等于把路指出来。
+  const foot = el('button', 'who-menu-foot', '＋ 加一个写作人格…（设置 → Agent 预设）')
+  foot.type = 'button'
+  foot.onclick = () => {
+    closeWhoMenu()
+    openSettings()
+  }
+  menu.appendChild(foot)
+}
+
+function openWhoMenu() {
+  const m = $('#who-menu')
+  const b = $('#who-current')
+  if (!m || !b) return
+  m.hidden = false
+  b.setAttribute('aria-expanded', 'true')
+}
+
+function closeWhoMenu() {
+  const m = $('#who-menu')
+  const b = $('#who-current')
+  if (!m || !b) return
+  m.hidden = true
+  b.setAttribute('aria-expanded', 'false')
+}
+
+function toggleWhoMenu() {
+  const m = $('#who-menu')
+  if (!m) return
+  if (m.hidden) openWhoMenu()
+  else closeWhoMenu()
+}
+
+/**
+ * 换一个写作人格。
+ *
+ * 先让主进程记住再改界面 —— 顺序反过来的话，存盘失败时界面已经在骗人了
+ * （写着「换好了」，下次开软件还是原来那位）。
+ *
+ * 不用重新加载项目：人设是每次 askModel 现读的（promptFileForRunner），
+ * 下一句话就用新人格，历史对话照旧留着。
+ */
+async function pickPreset(id) {
+  try {
+    unwrap(await api.presetSetActive(id))
+  } catch (e) {
+    toast(`换不了这个人：${e.message}`, 'error')
+    return
+  }
+  state.presets = { ...(state.presets || {}), active: id }
+  paintWho()
+  const p = (state.presets.items || []).find((x) => x.id === id)
+  toast(`换成「${p?.name || id}」了`)
+}
+
+async function loadAgentState() {
+  if (!state.projectId) return
+  try {
+    const st = unwrap(await api.agentState(state.projectId))
+    agentMode = st?.mode || 'step'
+    syncAgentMode()
+    draftTarget = st?.draftTarget === 'candidate' ? 'candidate' : 'commit'
+    syncDraftTarget()
+    if (Array.isArray(st?.tools)) {
+      for (const t of st.tools) TOOL_LABEL[t.name] = t.label || t.name
+    }
+    setStatus(st?.pending ? '等你点头' : '待命', false)
+  } catch {
+    /* 拉不到就按默认 */
+  }
+}
+
+function bindAgentEvents() {
+  if (!api.onAgentEvent) return
+  api.onAgentEvent(async (e) => {
+    if (e.who === 'editor') return // 剪辑师属于短剧模式，这里不看
+    const box = $('#nm-messages')
+    if (!box) return
+    box.querySelector('.welcome')?.remove()
+
+    if (e.type === 'thinking') {
+      // 不限步数时主进程发 Infinity —— 只报当前步，别拼出「第 3/Infinity 步」。
+      const cap = Number(e.maxSteps)
+      const label = Number.isFinite(cap) && cap > 0
+        ? `正在思考（第 ${e.step}/${cap} 步）`
+        : `正在思考（第 ${e.step} 步）`
+      setStatus(label, true)
+      pushTrace({ key: 'think-live', state: 'doing', kind: 'think', text: label })
+      repaintTrace(box)
+      return
+    }
+
+    if (e.type === 'tool-pick') {
+      setStatus(`正在：${stepTitle(e)}`, true)
+      settleTrace()
+      pushTrace({
+        key: `tool-${TRACE.length}`,
+        state: 'doing',
+        kind: isSkillStep(e) ? 'skill' : 'tool',
+        text: pickLabel(e),
+      })
+      repaintTrace(box)
+      return
+    }
+
+    if (e.type === 'tool-done') {
+      for (let i = TRACE.length - 1; i >= 0; i--) {
+        if (TRACE[i].state === 'doing') {
+          TRACE[i].state = e.ok === false ? 'bad' : 'done'
+          // 摘要是「这一步做成了什么」。读 skill 时主进程回的摘要就是 skill 名，
+          // 而标签本身已经写着「加载 skill：<名>」—— 再挂一遍就是同一个名字
+          // 在窄栏里排两行。
+          //
+          // 早先这里判的是 text.includes(sum)，可摘要前缀是「skill · 」，名字前面
+          // 还挂着标签本身，永远比不中 → 照样重复。现在把摘要拆成词逐个看：
+          // 只要摘要里的实词已经出现在标签里，就整条不挂。
+          const sum = String(e.summary || '').replace(/\n+/g, ' ').trim()
+          if (sum) {
+            const bare = sum.replace(/^skill\s*[·:：-]\s*/i, '').trim()
+            const label = String(TRACE[i].text || '')
+            const dup = label.includes(sum) || (bare && label.includes(bare))
+            if (!dup) TRACE[i].summary = sum
+            else if (bare && bare !== sum) TRACE[i].summary = '' // 只留名字的部分已经被标签说过
+          }
+          break
+        }
+      }
+      repaintTrace(box)
+      // 候选模式：东西没落库，摊一张卡出来等作者点「采用」。
+      // 这时候**不能**去读正文 —— 一读就会把没改过的旧正文刷上来，
+      // 作者会以为「它写失败了」。
+      if (e.candidate) {
+        appendCandidateCard(e.candidate)
+        return
+      }
+      // 写正文的工具跑完，立刻把这一章读回来 —— 不然作者会以为没写进去
+      if (e.ok !== false && /manuscript|chapter/.test(String(e.tool || ''))) {
+        await refreshAfterRun()
+      }
+      return
+    }
+
+    if (e.type === 'progress') {
+      const msg = String(e.progressText || e.message || e.text || '')
+      if (msg) {
+        setStatus(msg, true)
+        traceSummary(msg)
+        repaintTrace(box)
+      }
+      return
+    }
+
+    if (e.type === 'need-confirm') {
+      setStatus('等你点头', false)
+      settleTrace()
+      pushTrace({ key: 'wait', state: 'wait', kind: 'wait', text: '等你点头：它停在这儿了' })
+      await refreshAfterRun()
+      // 刷新会把历史重画一遍，pending 那张可点的卡就在重画里出现。
+      // 指针指向最后一条消息，别让它挂在页面中间。
+      repaintTrace(box, lastReply(box))
+      box.scrollTop = box.scrollHeight
+      return
+    }
+
+    if (e.type === 'reply') {
+      archiveTrace()
+      appendMessage('assistant', e.text || '', e.thought, e.options)
+      repaintTrace(box, lastReply(box))
+      setStatus('待命', false)
+      await refreshAfterRun()
+      return
+    }
+
+    if (e.type === 'error') {
+      settleTrace()
+      archiveTrace()
+      toast(e.message || '出错了', 'error')
+      setStatus('出错了', false)
+      repaintTrace(box)
+      return
+    }
+
+    if (e.type === 'aborted') {
+      // 人自己按的暂停。标签定格成灰、写一句停在哪，不用红字吓人；
+      // 已经写好的正文一个字都没动，所以这里也不重画正文。
+      settleTrace('已暂停')
+      archiveTrace()
+      pushTrace({ key: 'stop', state: 'bad', kind: 'tool', text: '已暂停 · 停在这一步，写好的都留着' })
+      repaintTrace(box)
+      setStatus('已暂停', false)
+      // 本地忙碌标记也要归位：sendNow 的 finally 要等 IPC 那条长连接返回才跑到，
+      // 而有些工具（出图轮询、子进程）不理会中断，能拖好几分钟。不在这里松手，
+      // 暂停按钮就一直停在「正在停…」且点不动。
+      state.agentBusy = false
+      renderQueue()
+      await refreshAfterRun()
+      return
+    }
+
+    if (e.type === 'idle') {
+      // 主进程那一轮已经退出（runOnce 的 finally 推的）。它比 IPC 返回值早，
+      // 用它把界面先放开，别让人对着「正在停…」干等。
+      if (state.agentBusy) {
+        state.agentBusy = false
+        setStatus('待命', false)
+        renderQueue()
+      }
+      return
+    }
+  })
+}
+
+// ------------------------------------------------------------------ 主题
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'
+  const next = cur === 'dark' ? 'light' : 'dark'
+  document.documentElement.setAttribute('data-theme', next)
+  try {
+    localStorage.setItem('manju.theme', next)
+  } catch {
+    /* 存不下也不挡 */
+  }
+  api.patchConfig?.({ ui: { themeMode: next } })?.catch?.(() => {})
+  api.syncTitleBar?.(next === 'dark')?.catch?.(() => {})
+}
+
+// ------------------------------------------------------------------ 右栏宽度
+//
+// 为什么必须能拖：这个页面三栏都在抢同一块 3840px 屏幕。正文要 720 字宽才读得舒服，
+// 但对话区也要够宽 —— 一张三列表格在 356px 里必然横向滚，怎么调字号都救不回来。
+// 谁更急需空间，只有正在用的人知道，所以把这条边界交给用户，并且记住。
+const AGENT_W_MIN = 320
+const AGENT_W_MAX = 760
+const AGENT_W_KEY = 'manju.novelAgentWidth'
+
+// 左侧导航栏的宽度。导航里最长的一行是「本书详情」四个字，
+// 但下面还有书名（可能很长）和三个按钮，所以默认给 216。
+const NAV_W_MIN = 168
+const NAV_W_MAX = 380
+const NAV_W_KEY = 'manju.novelNavWidth'
+
+/** 启动时读到的那份 config.ui —— 栏宽的兜底值从这儿来（见 navWidth/agentWidth）。 */
+let uiCfg = {}
+
+/**
+ * 右栏收着还是展开着。
+ *
+ * 收起时不能只把宽度设 0：五列网格里第 4/5 列还在（6px + 0），中间会留一条缝，
+ * 而且那根 6px 的拖拽条还留在屏幕上、看着像一条没用的竖线。所以收起态是
+ * 「列模板整条换掉 + 两个元素 display:none」，见 novel-mode.css 的 #nm-app.agent-folded。
+ *
+ * 收起不动 --nm-agent-width：用户拖出来的宽度是偏好，收起只是暂时不占地方，
+ * 展开时要原样回来（短剧那边 savedChat 也是这个道理）。
+ */
+let agentCollapsed = false
+
+function agentWidth() {
+  const n = Number(localStorage.getItem(AGENT_W_KEY))
+  if (Number.isFinite(n) && n >= AGENT_W_MIN && n <= AGENT_W_MAX) return n
+  // localStorage 丢了就用「保存界面」写进 config.json 的那份
+  const c = Number(uiCfg?.novelAgentWidth)
+  return Number.isFinite(c) && c >= AGENT_W_MIN && c <= AGENT_W_MAX ? c : 420
+}
+
+/**
+ * 「保存界面」：把两栏宽度 + 窗口位置大小写进 config.json。
+ *
+ * 为什么不只 localStorage：任务管理器强杀 / 崩溃退出时，localStorage 的那次写盘会丢；
+ * config.json 是同步写的文件，重启必在（短剧那条「保存界面」也是同一个理由）。
+ */
+async function saveUiLayout() {
+  const btn = $('#btn-save-ui')
+  if (btn) btn.disabled = true
+  try {
+    const wb = await api.getWindowBounds().catch(() => null)
+    // 存 CSS 变量而不是元素的 getBoundingClientRect：rect 会被当前窗口再夹一次，
+    // 窗口小的时候保存一次，宽度就永久钉在边界上了（短剧那边踩过这个坑）。
+    const cssVar = (name, fallback) => {
+      const n = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name))
+      return Number.isFinite(n) && n > 0 ? n : fallback
+    }
+    // 拿不到真实矩形就干脆不传 window：传 null 会被主进程当成「清空」，
+    // 存成 0 之后窗口下次就开在屏幕左上角（P1-7）。
+    const patch = {
+      novelNavWidth: Math.round(cssVar('--nm-nav-width', navWidth())),
+      novelAgentWidth: Math.round(cssVar('--nm-agent-width', agentWidth())),
+      // 收起态也要存：否则重开一次「收起来的右栏」又自己摊开了
+      novelAgentCollapsed: agentCollapsed,
+    }
+    if (wb?.ok && wb.data) {
+      patch.window = {
+        x: wb.data.x,
+        y: wb.data.y,
+        width: wb.data.width,
+        height: wb.data.height,
+        maximized: wb.data.maximized,
+      }
+    }
+    const r = await api.saveUiLayout(patch)
+    if (!r?.ok) throw new Error(r?.error || '保存失败')
+    toast('界面大小已保存，下次打开原样还原')
+  } catch (e) {
+    toast(friendly(e), 'error')
+  } finally {
+    if (btn) btn.disabled = false
+  }
+}
+
+function applyAgentWidth(px) {
+  const w = Math.max(AGENT_W_MIN, Math.min(AGENT_W_MAX, Math.round(px)))
+  // 收起态下不写变量：写进去虽然被列模板盖住了，但展开那一刻会先闪一下旧值。
+  // 收起时想改宽度本来也不可能（拖拽条已经 display:none）。
+  if (!agentCollapsed) document.documentElement.style.setProperty('--nm-agent-width', `${w}px`)
+  return w
+}
+
+/** 把收起态同步到 DOM：网格列模板、拖拽条、两个按钮。 */
+function applyAgentFold() {
+  $('#nm-app')?.classList.toggle('agent-folded', agentCollapsed)
+  const unfold = $('#btn-unfold-agent')
+  if (unfold) unfold.hidden = !agentCollapsed
+  const fold = $('#btn-fold-agent')
+  if (fold) {
+    fold.textContent = agentCollapsed ? '‹' : '›'
+    fold.title = agentCollapsed ? '展开 Agent 区' : '收起 Agent 区，把宽度还给正文'
+  }
+  // 收起时右栏是 display:none，展开要确保宽度变量是用户上次拖出来的那个值
+  if (!agentCollapsed) applyAgentWidth(agentWidth())
+}
+
+function setAgentCollapsed(v) {
+  agentCollapsed = Boolean(v)
+  applyAgentFold()
+}
+
+function bindAgentResizer() {
+  applyAgentWidth(agentWidth())
+  bindNavResizer()
+  const bar = $('#nm-agent-resizer')
+  if (!bar) return
+
+  let dragging = false
+  let startX = 0
+  let startW = 0
+
+  const onDown = (ev) => {
+    dragging = true
+    startX = ev.clientX
+    startW = $('#nm-agent')?.getBoundingClientRect().width || agentWidth()
+    bar.classList.add('dragging')
+    document.body.classList.add('nm-dragging')
+    ev.preventDefault()
+  }
+  const onMove = (ev) => {
+    if (!dragging) return
+    // 往左拖 → 右栏变宽，所以是「起点 - 当前」
+    applyAgentWidth(startW - (ev.clientX - startX))
+  }
+  const onUp = (ev) => {
+    if (!dragging) return
+    dragging = false
+    bar.classList.remove('dragging')
+    document.body.classList.remove('nm-dragging')
+    const w = Math.round($('#nm-agent')?.getBoundingClientRect().width || 0)
+    if (w > 0) {
+      try {
+        localStorage.setItem(AGENT_W_KEY, String(w))
+      } catch {
+        /* 存不下不挡 */
+      }
+    }
+  }
+
+  // move/up 挂 window：鼠标一快就滑出这根 6px 的条，
+  // 挂在条上事件立刻断掉，用户看到的是"拖不动"。
+  bar.addEventListener('pointerdown', onDown)
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+  // 双击复位：拖歪了（比如拖到 760 又嫌太宽）不用去翻设置
+  bar.addEventListener('dblclick', () => {
+    applyAgentWidth(420)
+    try {
+      localStorage.setItem(AGENT_W_KEY, '420')
+    } catch {
+      /* 同上 */
+    }
+  })
+
+  // 收起 / 展开。展开把手挂在 #nm-main 上，收起后才出现（见 applyAgentFold）。
+  $('#btn-fold-agent')?.addEventListener('click', () => setAgentCollapsed(true))
+  $('#btn-unfold-agent')?.addEventListener('click', () => setAgentCollapsed(false))
+}
+
+/**
+ * 各视图左栏的宽度，各记各的。
+ *
+ * 为什么不共用一份：正文的章节栏放的是「第 12 章」这种短名，208 就够；
+ * 设定的条目栏放的是「雾港海关旧仓库」这种长名，208 会一直截断。共用一个
+ * 宽度必然有一边难受，而用户调宽一次就该一直管用 —— 所以按视图分开存。
+ */
+const SUB_W_KEY = 'manju.novelSubWidths'
+const SUB_W_DEFAULT = { manuscript: 208, outline: 208, characters: 208, other: 208, detail: 208 }
+const SUB_W_MIN = 140
+const SUB_W_MAX = 460
+
+function subWidths() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SUB_W_KEY) || '{}')
+    if (!raw || typeof raw !== 'object') return { ...SUB_W_DEFAULT }
+    return { ...SUB_W_DEFAULT, ...raw }
+  } catch {
+    return { ...SUB_W_DEFAULT }
+  }
+}
+
+function applySubWidth(view, px) {
+  const w = Math.max(SUB_W_MIN, Math.min(SUB_W_MAX, Math.round(px)))
+  const box = document.querySelector(`.view[data-view="${view}"] .split`)
+  if (box) box.style.setProperty('--sub-w', `${w}px`)
+  return w
+}
+
+function bindSplitResizers() {
+  const store = subWidths()
+  // 先把记下来的宽度全部铺一遍（切视图时才不会先闪一下默认宽度）
+  for (const [view, px] of Object.entries(store)) applySubWidth(view, px)
+
+  for (const bar of document.querySelectorAll('.vresizer')) {
+    const view = bar.dataset.for
+    const split = bar.closest('.split')
+    if (!view || !split) continue
+
+    let dragging = false
+    let startX = 0
+    let startW = 0
+
+    const onDown = (ev) => {
+      dragging = true
+      startX = ev.clientX
+      startW = split.querySelector('.sub')?.getBoundingClientRect().width || 208
+      bar.classList.add('dragging')
+      document.body.classList.add('nm-dragging')
+      ev.preventDefault()
+    }
+    const onMove = (ev) => {
+      if (!dragging) return
+      // 左栏：往右拖变宽，所以是「起点 + 位移」
+      applySubWidth(view, startW + (ev.clientX - startX))
+    }
+    const onUp = (ev) => {
+      if (!dragging) return
+      dragging = false
+      bar.classList.remove('dragging')
+      document.body.classList.remove('nm-dragging')
+      const w = Math.round(split.querySelector('.sub')?.getBoundingClientRect().width || 0)
+      if (w > 0) {
+        try {
+          localStorage.setItem(SUB_W_KEY, JSON.stringify({ ...subWidths(), [view]: w }))
+        } catch {
+          /* 存不下不挡 */
+        }
+      }
+      void ev
+    }
+
+    // move/up 挂在 window 上，不挂在这根 5px 的条上。
+    // 挂条上看着更"局部"，实际一拖鼠标就跑出条外，事件立刻断掉 ——
+    // setPointerCapture 能救，但合成事件与某些情况下 capture 会失败，
+    // 失败了用户看到的就是"拖不动"。挂 window 是这件事的标准做法。
+    bar.addEventListener('pointerdown', onDown)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    // 双击复位这个视图的左栏
+    bar.addEventListener('dblclick', () => {
+      applySubWidth(view, SUB_W_DEFAULT[view] || 208)
+      try {
+        localStorage.setItem(SUB_W_KEY, JSON.stringify({ ...subWidths(), [view]: SUB_W_DEFAULT[view] || 208 }))
+      } catch {
+        /* 同上 */
+      }
+    })
+  }
+}
+
+function navWidth() {
+  const n = Number(localStorage.getItem(NAV_W_KEY))
+  if (Number.isFinite(n) && n >= NAV_W_MIN && n <= NAV_W_MAX) return n
+  const c = Number(uiCfg?.novelNavWidth)
+  if (Number.isFinite(c) && c >= NAV_W_MIN && c <= NAV_W_MAX) return c
+  return 216
+}
+
+function applyNavWidth(px) {
+  const w = Math.max(NAV_W_MIN, Math.min(NAV_W_MAX, Math.round(px)))
+  document.documentElement.style.setProperty('--nm-nav-width', `${w}px`)
+  return w
+}
+
+function bindNavResizer() {
+  const bar = $('#nm-nav-resizer')
+  if (!bar) return
+  applyNavWidth(navWidth())
+
+  let dragging = false
+  let startX = 0
+  let startW = 0
+
+  const onDown = (ev) => {
+    dragging = true
+    startX = ev.clientX
+    startW = $('#nm-nav')?.getBoundingClientRect().width || navWidth()
+    bar.classList.add('dragging')
+    document.body.classList.add('nm-dragging')
+    ev.preventDefault()
+  }
+  const onMove = (ev) => {
+    if (!dragging) return
+    // 往右拖 → 导航变宽，所以是「起点 + 位移」
+    applyNavWidth(startW + (ev.clientX - startX))
+  }
+  const onUp = () => {
+    if (!dragging) return
+    dragging = false
+    bar.classList.remove('dragging')
+    document.body.classList.remove('nm-dragging')
+    const w = Math.round($('#nm-nav')?.getBoundingClientRect().width || 0)
+    if (w > 0) {
+      try {
+        localStorage.setItem(NAV_W_KEY, String(w))
+      } catch {
+        /* 存不下不挡 */
+      }
+    }
+  }
+
+  bar.addEventListener('pointerdown', onDown)
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+  bar.addEventListener('dblclick', () => {
+    applyNavWidth(216)
+    try {
+      localStorage.setItem(NAV_W_KEY, '216')
+    } catch {
+      /* 同上 */
+    }
+  })
+}
+
+// ------------------------------------------------------------------ 启动
+
+function bind() {
+  bindAgentResizer()
+  bindSplitResizers()
+  $('#btn-home').onclick = async () => {
+    await flushAll()
+    location.replace('home.html')
+  }
+  // 直接换到短剧模式：先存一次正文再走（不然刚打的字会跟着页面一起没）。
+  // replace 不留历史 —— 否则返回键会在两个模式页之间来回跳。
+  const toDrama = $('#btn-goto-drama')
+  if (toDrama)
+    toDrama.onclick = async () => {
+      await flushAll()
+      location.replace('index.html')
+    }
+  $('#btn-theme').onclick = toggleTheme
+  $('#btn-settings').onclick = openSettings
+  $('#btn-save-ui').onclick = saveUiLayout
+  // 选谁来写：点按钮开菜单；点页面别处、按 Esc 都要收起来
+  $('#who-current').onclick = (e) => {
+    e.stopPropagation()
+    toggleWhoMenu()
+  }
+  document.addEventListener('click', (e) => {
+    const box = $('#who-switch')
+    if (box && !box.contains(e.target)) closeWhoMenu()
+  })
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeWhoMenu()
+  })
+  // 书架左竖栏（2026-12-02 改版）：新开 / 导入 / 回主页三个动作都收在这里，
+// 右侧只留书卡。id 从 btn-shelf-new / btn-shelf-home 改名，别处没有引用。
+  $('#btn-rail-new').onclick = newBook
+  $('#btn-rail-import').onclick = openImportHint
+  $('#btn-rail-home').onclick = async () => {
+    await flushAll()
+    location.replace('home.html')
+  }
+  $('#proj-pick').onchange = (e) => {
+    const id = e.target.value
+    if (id && id !== state.projectId) loadBook(id).catch((err) => toast(err.message, 'error'))
+  }
+
+  for (const b of document.querySelectorAll('.nav-item')) {
+    b.onclick = () => switchView(b.dataset.view)
+  }
+
+  // 线索板与资料库的按钮没进 nav-foot（那里六个已经满了，第七个会挤掉
+  // 「回主页」的位置），各自挂在自己那一屏的 sub-head / sub-foot 里。
+  $('#btn-add-thread').onclick = () => addThreadManually()
+  $('#btn-sync-threads').onclick = () => syncThreadsFromBlueprint()
+  $('#btn-add-doc').onclick = () => addLibraryText()
+  $('#btn-import-doc').onclick = () => importLibraryFile()
+
+  $('#btn-add-chapter').onclick = async () => {
+    if (!state.projectId) return toast('先选一本书', 'error')
+    await flushAll()
+    try {
+      const ch = unwrap(await api.manuscriptAddChapter(state.projectId, { name: `第 ${state.chapters.length + 1} 章` }))
+      const list = unwrap(await api.manuscriptList(state.projectId))
+      state.chapters = list.chapters || []
+      renderChapters()
+      await selectChapter(ch.id)
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+
+  $('#btn-ch-del').onclick = async () => {
+    if (!state.chapterId) return
+    const ch = state.chapters.find((c) => c.id === state.chapterId)
+    const ok = await askConfirm({
+      title: `删掉「${ch?.name || state.chapterId}」？`,
+      body: '正文文件一起删，找不回来。',
+      okText: '删掉',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      unwrap(await api.manuscriptRemoveChapter(state.projectId, state.chapterId))
+      state.dirty = false
+      const list = unwrap(await api.manuscriptList(state.projectId))
+      state.chapters = list.chapters || []
+      const next = state.chapters[0]?.id || ''
+      state.chapterId = ''
+      if (next) await selectChapter(next)
+      renderChapters()
+      paintBookHead()
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+
+  $('#ch-vol').onchange = async () => {
+    const vol = Math.max(1, Number($('#ch-vol').value) || 1)
+    if (!state.chapterId) return
+    const cur = state.chapters.find((c) => c.id === state.chapterId)
+    if ((Number(cur?.volume) || 1) === vol) return
+    try {
+      await flushAll()
+      unwrap(await api.manuscriptPatchChapter(state.projectId, state.chapterId, { volume: vol }))
+      const list = unwrap(await api.manuscriptList(state.projectId))
+      state.chapters = list.chapters || []
+      renderChapters()
+    } catch (e) {
+      toast(e.message, 'error')
+      if (cur) $('#ch-vol').value = String(Number(cur.volume) || 1)
+    }
+  }
+
+  $('#ch-name').onchange = async () => {
+    const name = $('#ch-name').value.trim()
+    if (!name || !state.chapterId) return
+    try {
+      await api.manuscriptPatchChapter(state.projectId, state.chapterId, { name })
+      const ch = state.chapters.find((c) => c.id === state.chapterId)
+      if (ch) ch.name = name
+      renderChapters()
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+
+  const ta = $('#ch-text')
+  ta.oninput = () => {
+    state.text = ta.value
+    paintStat()
+    markDirty()
+  }
+  // Ctrl/Cmd+S：手动存一次，不等那 0.9 秒
+  ta.onkeydown = (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault()
+      flushSave()
+    }
+  }
+
+
+  // 点正文区任何空白处都落到编辑器里。
+  //
+  // 章名那一栏和下面的字数是两行窄带，中间大片是 textarea —— 但人真正会点的是
+  // 「看起来像纸的那块区域」，包括 textarea 四周的留白。留白不属于 textarea，
+  // 点上去光标不动，看上去就像「这个区域打不进字」。这里把点击兜住。
+  const editorPane = document.querySelector('.pane.editor')
+  if (editorPane) {
+    editorPane.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return
+      const t = e.target
+      if (t.closest('button, input, textarea, a, .editor-head, .editor-foot')) return
+      e.preventDefault()
+      ta.focus()
+      // 点在正文下方 → 光标落到末尾；点在正文上方 → 落到开头。
+      // 这比「永远落到末尾」符合直觉，也不会把正在看的地方滚走。
+      const r = ta.getBoundingClientRect()
+      const at = e.clientY > r.top + r.height / 2 ? ta.value.length : 0
+      ta.setSelectionRange(at, at)
+    })
+  }
+
+  $('#btn-open-shelf').onclick = async () => {
+    await flushAll()
+    openShelf()
+  }
+  // 「新建一本书」「交给短剧模式」两个按钮已从左栏撤掉（m27756）：
+  // 前者属于书架的功能，后者属于工作台的动作。按钮没了，这两行绑定也必须删，
+  // 否则 $('#btn-new-book') 拿到 null，null.onclick 直接抛错、后面所有绑定全断。
+  // 「小说工作台」也删了（m04379），同理不留绑定。
+  $('#btn-add-char').onclick = newCharacter
+
+  const input = $('#input')
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      submit()
+    }
+  }
+  $('#btn-send').onclick = submit
+  // 暂停：掐掉正在等的那次模型请求，并阻止下一步动手。
+  // 只在忙的时候有反应（按钮本身也是忙了才显示，见 renderQueue）。
+  const stopBtn = $('#btn-stop')
+  if (stopBtn) {
+    stopBtn.onclick = async () => {
+      if (!state.agentBusy) return
+      stopBtn.disabled = true
+      stopBtn.textContent = '正在停…'
+      setStatus('正在停…', true)
+      // 看门狗：主进程如果连「我停了」都回不来（IPC 本身出错、窗口正在关），
+      // 按钮不能永远停在「正在停…」。20 秒后强制归位并如实说一句。
+      const watchdog = setTimeout(() => {
+        if (!state.agentBusy) return
+        state.agentBusy = false
+        setStatus('已暂停（收尾可能还在后台跑）', false)
+        renderQueue()
+        toast('暂停信号发了，但主进程还没回话。收尾可能仍在后台跑，稍等一下再看。', 'info')
+      }, 20000)
+      try {
+        const r = await api.agentAbort(state.projectId)
+        if (r && r.ok === false) toast(r.error || '没停下来', 'error')
+        else if (r?.data && r.data.stopped === false) {
+          // 主进程那边没在跑：本地状态归位，否则按钮永远卡在「正在停…」且点不动
+          state.agentBusy = false
+          setStatus('待命', false)
+          renderQueue()
+        }
+      } catch (e) {
+        toast(String(e?.message || e), 'error')
+        // 请求本身失败也要归位，不然按钮就废了
+        state.agentBusy = false
+        setStatus('待命', false)
+        renderQueue()
+      } finally {
+        clearTimeout(watchdog)
+        renderQueue()
+      }
+    }
+  }
+  $('#queue-head').onclick = () => $('#queue-box').classList.toggle('open')
+  $('#btn-clear-chat').onclick = async () => {
+    if (!state.projectId) return
+    const ok = await askConfirm({
+      title: '删掉这本书的对话记录？',
+      body: '正文和章节一个都不动。',
+      okText: '删掉',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      unwrap(await api.agentReset(state.projectId))
+      TRACE.length = 0
+      TRACE_DONE.length = 0
+      await refreshAfterRun()
+      toast('记录删了')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+  $('#btn-agent-reset').onclick = () => $('#btn-clear-chat').onclick()
+
+  $('#agent-mode').onclick = async () => {
+    const order = ['step', 'auto', 'full']
+    const next = order[(order.indexOf(agentMode) + 1) % order.length]
+    agentMode = next
+    syncAgentMode()
+    try {
+      unwrap(await api.agentSetMode(state.projectId, next))
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+
+  $('#draft-target').onclick = async () => {
+    const next = draftTarget === 'commit' ? 'candidate' : 'commit'
+    draftTarget = next
+    syncDraftTarget()
+    try {
+      unwrap(await api.agentSetDraftTarget(state.projectId, next))
+      toast(next === 'candidate' ? '候选模式：写的东西只给你看，不落库' : '落库模式：写的东西直接进正文')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+
+  for (const c of document.querySelectorAll('.chip[data-fill]')) {
+    c.onclick = () => {
+      input.value = c.dataset.fill || ''
+      input.focus()
+    }
+  }
+
+  // 关窗前兜底存一次（切章/切书已经存过，但直接点 X 的情况也常有）
+  window.addEventListener('beforeunload', () => {
+    // 正文：没到点的防抖先落
+    if (state.dirty) {
+      // beforeunload 里不能 await：只能把写请求发出去，让主进程去落盘
+      try {
+        api.manuscriptWrite(state.projectId, state.chapterId, state.text)
+      } catch {
+        /* 尽力而为 */
+      }
+    }
+    // 另外六处（大纲/蓝图/文风/线索备注/书名/角色）各等 0.6~0.9 秒才写盘，
+    // 不等它们就会把最后不到一秒的改动连同页面一起丢掉。这里同步发完所有请求。
+    try {
+      flushPendingSavesNow()
+    } catch {
+      /* 尽力而为 */
+    }
+  })
+}
+
+/**
+ * 侧栏能力卡（目标 / 换人重跑 / 子任务树 / 清单 / 下一步建议 / 用量）。
+ * 实现全在 renderer/cap-side.js，短剧模式用同一份。
+ */
+let capSideRef = null
+function capSide() {
+  if (!capSideRef) {
+    capSideRef = mountCapSide({
+      api,
+      el,
+      toast,
+      root: '#nm-cap-side',
+      project: () => state.project,
+      projectId: () => state.projectId,
+    })
+  }
+  return capSideRef
+}
+
+async function boot() {
+  bind()
+  bindSettings()
+  attachToast(toast)
+  attachProject(() => state.projectId)
+  bindAgentEvents()
+  capSide()
+
+  // 写作工具条：档位、急救、标记、事件卡、进度页。装配一次，之后按书/按章取当前值。
+  writingTools = bindWritingTools({
+    getProjectId: () => state.projectId,
+    getBook: () => state.project?.title || $('#book-title')?.textContent || '',
+    getChapter: () => ({
+      id: state.chapterId,
+      name: $('#ch-name')?.value || '',
+      text: $('#ch-text')?.value ?? state.text,
+    }),
+    // 发进对话：跟手打一句话走同一条路（排队、乐观气泡、失败回填输入框都在这里）
+    askAgent: async (text) => {
+      const t = String(text || '').trim()
+      if (!t) return
+      if (!state.projectId) return toast('先选一本书', 'error')
+      if (state.agentBusy) return queuePush(t)
+      appendMessage('user', t)
+      await sendNow(t)
+      await queuePump()
+    },
+    toast,
+    openChapter: async (id) => {
+      switchView('manuscript')
+      await selectChapter(id).catch((e) => toast(e.message, 'error'))
+    },
+    reloadOutline: () => {
+      if (state.view === 'outline') loadDocView('outline').catch((e) => toast(e.message, 'error'))
+    },
+    // 浮条里的「记伏笔」：同一句话不再另开一个浮层
+    plantThread,
+  })
+
+  /*
+   * 文本模型线：不经 Agent，一次调用直接出结果。
+   *
+   * 和上面那条 Agent 线是并列的两条路，不是替代关系 —— 压简报、直写一章、
+   * 查矛盾、照意见改，这四件都是「一次就完」的笨活，走 Agent 反而慢。
+   * 提示词和 Agent 共用同一份模板，所以在设置页改「写正文」，两条线一起变。
+   */
+  bindTextLine({
+    getProjectId: () => state.projectId,
+    getChapter: () => ({
+      id: state.chapterId,
+      name: $('#ch-name')?.value || '',
+      text: $('#ch-text')?.value ?? state.text,
+    }),
+    toast,
+    confirm: (o) => askConfirm(o),
+    // 跑完把正文重新读进来：这条线是主进程直接写盘的，本地 state 还停在旧稿上
+    reloadChapter: async () => {
+      if (!state.projectId || !state.chapterId) return
+      const r = unwrap(await api.manuscriptRead(state.projectId, state.chapterId))
+      const incoming = r.text || ''
+      /*
+       * 2026-12-06 审计：AI 写一章要几十秒，这期间编辑器没锁，用户很可能还在打字。
+       * 原来这里无条件 state.text = incoming + state.dirty = false + 覆盖输入框 ——
+       * 等于把用户刚打的字直接扔掉，还把「未保存」灯灭掉（看着像已经存好了），
+       * 于是「我明明改过，怎么没了」。
+       * 现在：发现本地有没存的改动就停下来问一句，两边都留着让人自己选。
+       */
+      if (state.dirty && String(state.text || '') && state.text !== incoming) {
+        const useAi = await askConfirm({
+          title: 'AI 在写的时候你也改了字',
+          body: '两边只能显示一份。选「用 AI 写的」会把你刚打的字扔掉；选「留我打的字」就先显示你的版本（AI 那份已经写在磁盘上了，这一章重新点开就能看到）。',
+          okText: '用 AI 写的',
+          cancelText: '留我打的字',
+          danger: true,
+        })
+        if (!useAi) {
+          // 保留本地改动，也不灭「未保存」灯 —— 灯灭了用户会以为已经存过。
+          paintStat()
+          toast('留着你的版本。AI 那份在磁盘上，重新点开这一章就能看到', 'warn')
+          return
+        }
+      }
+      state.text = incoming
+      state.dirty = false
+      $('#ch-text').value = state.text
+      paintStat()
+    },
+    refreshBook: () => refreshAfterRun(),
+  })
+
+  // 主题：跟主界面同一把 localStorage 钥匙。
+  // 外观三件套（深浅 / 主题色 / 字号 / 圆角）走 applyAppearance 同一套算法 ——
+  // 两个模式的「通用」看起来一样，算法也必须一样，否则同一个色值两边深浅不同。
+  try {
+    const cfg = unwrap(await api.getConfig())
+    uiCfg = cfg?.ui || {}
+    applyAppearance(uiCfg)
+    // 正文字号与行距是小说模式自己的两个偏好，只作用在编辑器上
+    applyNovelType(Number(cfg?.ui?.novelFontSize) || 15, (Number(cfg?.ui?.novelLineHeight) || 195) / 100)
+    // 界面字体 / 写作字体 / 整页缩放：三样都只影响显示
+    applyNovelFonts(uiCfg.novelUiFont, uiCfg.novelWriteFont)
+    applyZoom(uiCfg.zoom || 100)
+    // 之前 bindAgentResizer 先跑过一遍（那时 uiCfg 还是空），这里按配置再套一次栏宽
+    if (Number.isFinite(Number(uiCfg.novelNavWidth))) applyNavWidth(Number(uiCfg.novelNavWidth))
+    if (Number.isFinite(Number(uiCfg.novelAgentWidth))) applyAgentWidth(Number(uiCfg.novelAgentWidth))
+  } catch {
+    /* 读不到就用 theme-boot.js 判的 */
+  }
+  // 设置里点「恢复默认设置」后由 novel-settings.js 发这个事件：
+  // 不重载页面也能把主题/字号重刷一遍（正文还没保存的部分不会丢）
+  window.addEventListener('manju:settings-reset', async () => {
+    try {
+      const cfg = unwrap(await api.getConfig())
+      uiCfg = cfg?.ui || {}
+      applyAppearance(uiCfg)
+      applyNovelType(Number(uiCfg.novelFontSize) || 15, (Number(uiCfg.novelLineHeight) || 195) / 100)
+      applyNovelFonts(uiCfg.novelUiFont, uiCfg.novelWriteFont)
+      applyZoom(uiCfg.zoom || 100)
+      applyNavWidth(navWidth())
+      applyAgentWidth(agentWidth())
+      // 上次收着就收着：applyAgentFold 会连按钮文案一起同步
+      setAgentCollapsed(Boolean(uiCfg.novelAgentCollapsed))
+    } catch {
+      /* 读不到就保持现状 */
+    }
+  })
+
+  await loadBooks()
+  // 写作人格名单：书架那一屏也要能看见「现在是谁」，所以不等进书就先读
+  await loadPresets()
+
+  // 进哪一本：地址里点名了哪本就进哪本（从主页那张卡点进来会带 ?project=），
+  // 没点名就停在书架上让人挑 —— 不再「自动打开最近改过的那本」。
+  // 理由是那个默认会骗人：想写 B 书，屏幕上却是上次随手翻过的 A 书。
+  const q = new URLSearchParams(location.search)
+  const want = q.get('project') || ''
+  const target = want && state.allBooks.some((b) => b.id === want) ? want : ''
+  if (target) {
+    try {
+      await loadBook(target)
+      const shelf = shelfOf()
+      if (shelf) shelf.hidden = true
+      focusEditor()
+    } catch (e) {
+      toast(`打开失败：${e.message}`, 'error')
+      openShelf()
+    }
+  } else {
+    paintBookHead()
+    setStatus('还没书', false)
+    openShelf()
+  }
+}
+
+/*
+ * 测试钩子。
+ *
+ * 跟主界面 app.js 的 __manjuTestHooks 同一个名字、同一个用意：外面的自动化脚本
+ * 要能看见队列里到底压着什么、能不能真的把话发出去，而不是只能靠肉眼盯界面。
+ * 只暴露状态与几个函数，不暴露改数据的入口。
+ */
+window.__nmHooks = {
+  get queue() {
+    return QUEUE.map((q) => ({ text: q.text, sending: Boolean(q.sending) }))
+  },
+  get busy() {
+    return state.agentBusy
+  },
+  get projectId() {
+    return state.projectId
+  },
+  get chapterId() {
+    return state.chapterId
+  },
+  get trace() {
+    return TRACE
+  },
+  get traceDone() {
+    return TRACE_DONE
+  },
+  setStatus,
+  pushTrace,
+  settleTrace,
+  repaintTrace,
+  queuePush,
+  queuePump,
+  renderQueue,
+  flushSave,
+  // 选项按钮的测试入口：造一条带 options 的回复，不经过模型。
+  // 这是唯一能验证「点了之后到底发出去什么」的办法 —— 真跑一轮要等模型。
+  appendMessage,
+  pickOption,
+}
+
+/**
+ * 启动 + 收开屏。
+ *
+ * 开屏由 splash.js 挂（环里的进度是「缓爬到 78% 停住，真好了再补满」），
+ * 所以这里只负责在 boot 结束时说一声 done。boot 自己会 toast 报错，
+ * 不让它把开屏卡住 —— 出错了也得让人看见界面。
+ */
+boot().then(
+  () => window.__markBooted?.(),
+  () => window.__markBooted?.(),
+).finally(() => {
+  if (window.WishSplash) window.WishSplash.done()
+})

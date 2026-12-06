@@ -1,0 +1,1510 @@
+/* 小说模式 —— 只写这一屏独有的东西。
+ *
+ * 原则：
+ *   · 颜色一律用 style.css 里的变量，深色模式自动跟随，不在这里写死色值；
+ *   · 对话区、输入框、排队条、消息气泡**全部复用 style.css**（.messages / .composer /
+ *     .queue-box / .astep / .atrace）—— 那些是 Agent 界面的公共资产，抄一份过来
+ *     等于以后两处都要改；
+ *   · 这里只负责三栏骨架 + 章节列表 + 编辑器。
+ */
+
+html, body.nm-body { height: 100%; }
+body.nm-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+/* ── 顶栏 ─────────────────────────────────────────────── */
+.nm-titlebar { flex: none; }
+.nm-titlebar .tb-spacer { flex: 1; }
+.nm-titlebar .tb-icon { -webkit-app-region: no-drag; }
+.nm-pick {
+  -webkit-app-region: no-drag;
+  max-width: 260px;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+  color: var(--fg-2);
+  background: var(--bg-3);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  outline: none;
+}
+.nm-pick:focus { border-color: var(--accent-line); }
+.nm-save {
+  font-size: 11.5px;
+  color: var(--fg-3);
+  min-width: 66px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.nm-save.dirty { color: var(--fg-2); }
+.nm-save.saving { color: var(--warn); }
+.nm-save.saved { color: var(--ok); }
+.nm-save.bad { color: var(--err); }
+
+/* ── 书架（进小说模式的第一屏） ───────────────────────── */
+/* 它铺在 #nm-app 上面，而不是替掉 #nm-app：选完书直接把它收起来，
+   下面的三栏早就在那儿等着，不用重排、不会闪一下。
+    hidden 属性由 style.css 的全局 [hidden]{display:none!important} 兜住。 */
+.shelf {
+  /* fixed 而不是 absolute：body 是 flex 容器、不是定位祖先，
+     absolute 会去找最近的定位祖先，找不到就落到初始包含块上，
+     一旦以后有人给某个祖先加了 position:relative，这块就跟着跑偏。 */
+  position: fixed;
+  inset: 38px 0 0 0;
+  z-index: var(--z-dropdown);
+  /* 2026-12-02 用户要求：左竖栏 + 右侧卡片，别再让内容缩在中间一列。
+     用 grid 而不是 flex：两栏宽度一个是定值、一个是弹性，grid 一句话说清。 */
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+/* ── 书架左竖栏：动作全在这一列 ────────────────────────── */
+.shelf-rail {
+  display: flex;
+  flex-direction: column;
+  padding: 26px 12px 16px;
+  border-right: 1px solid var(--line);
+  background: var(--bg-2);
+  overflow-y: auto;
+}
+.rail-brand {
+  padding: 0 10px 16px;
+  font-size: 12px;
+  letter-spacing: .08em;
+  color: var(--fg-3);
+}
+.rail-nav { display: flex; flex-direction: column; gap: 2px; }
+.rail-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: none;
+  text-align: left;
+  font: inherit;
+  font-size: 13.5px;
+  color: var(--fg);
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+.rail-item:hover { background: var(--bg-3); border-color: var(--line); }
+.rail-ico { width: 14px; flex: none; text-align: center; color: var(--fg-3); font-size: 13px; }
+.rail-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
+
+/* ── 书架右侧：只有卡片 ────────────────────────────────── */
+.shelf-main { overflow-y: auto; padding: 26px 28px 40px; }
+.shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(246px, 1fr));
+  gap: 14px;
+  align-content: start;
+}
+.book-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 18px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-3);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color .12s, box-shadow .12s, transform .12s;
+}
+.book-card:hover {
+  border-color: var(--accent-line);
+  box-shadow: var(--shadow-hover);
+  transform: translateY(-1px);
+}
+.book-card-title {
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.45;
+  /* 书名可能很长：两行封顶，别让一张卡把整行撑变形 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+/* 书名底下两行：作者 / 章数 · 字数。以前是一条进度条 —— 那玩意儿一直是 100%，
+   看着像进度其实什么都没说；换成能读的字。 */
+.book-card-author {
+  font-size: 12.5px;
+  color: var(--fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.book-card-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.book-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+}
+.book-card-del {
+  margin-left: auto;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .12s, color .12s, border-color .12s;
+}
+.book-card:hover .book-card-del { opacity: 1; }
+.book-card-del:hover { color: var(--err); border-color: var(--err); }
+.shelf-empty {
+  /* 空态是一条提示，不该占一格；跨满整行 */
+  grid-column: 1 / -1;
+  padding: 56px 0 0;
+  font-size: 13.5px;
+  color: var(--fg-3);
+  line-height: 1.9;
+}
+
+/* ── 三栏骨架 ─────────────────────────────────────────── */
+/* 左导航 216px（跟青青写作一致）/ 拖拽条 6px / 中弹性 / 右 Agent（默认 420px）。
+   右栏宽度写在 --nm-agent-width 上，用户拖过之后会记住（见 novel-mode.js）。
+   默认值从 384 提到 420：384 减去对话区 14px×2 的内边距只剩 356，
+   13px 字一行才二十来个，表格必然贴边 —— 这是「排版看着乱」的物理原因，
+   不是字体或行高的问题。 */
+#nm-app {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  /* 五列：导航 · 条 · 正文 · 条 · Agent。
+     两根条各管各的边界 —— 之前只有一根条却放在第 2 列，视觉上卡在
+     导航和正文之间，拖它改的却是 Agent 栏宽度，手感完全是错的。 */
+  grid-template-columns:
+    var(--nm-nav-width, 216px) 6px minmax(0, 1fr) 6px var(--nm-agent-width, 420px);
+  gap: 0;
+}
+
+/* ── 左导航 ───────────────────────────────────────────── */
+#nm-nav {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-2);
+  border-right: 1px solid var(--line);
+}
+.nav-book {
+  padding: 14px 14px 10px;
+  border-bottom: 1px solid var(--line);
+}.nav-book-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--fg);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.nav-book-meta {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  color: var(--fg-2);
+  background: transparent;
+  border: 0;
+  border-radius: 9px;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+.nav-item:hover { background: var(--bg-3); color: var(--fg); }
+.nav-item.on {
+  background: var(--bg-3);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.nav-item .ni {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  flex: none;
+  background: var(--line-2);
+}
+.nav-item.on .ni { background: var(--accent); }
+
+.nav-foot {
+  padding: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nav-foot .wide { width: 100%; justify-content: center; }
+
+/* ── 中栏 ─────────────────────────────────────────────── */
+#nm-main {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg);
+}
+.view { display: none; flex: 1; min-width: 0; min-height: 0; }
+.view.on { display: flex; }
+
+/*
+ * 每个视图都是「左窄栏 + 可拖的竖条 + 主面板」。
+ *
+ * 为什么统一成 .split：原来只有正文视图有左右两栏，其余四个视图都是整块占位。
+ * 现在五个视图结构一致（左栏选条目、右栏看/改内容），拖宽的逻辑也就只写一份。
+ * 左栏宽度记在 --sub-w 上，各视图各记各的（正文的章节栏和设定的条目栏不该互相
+ * 影响 —— 章节名短、设定名长，共用一个宽度必然有一边不舒服）。
+ */
+.split {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--sub-w, 208px) 5px minmax(0, 1fr);
+}
+
+.sub {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+}
+.sub-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 10px 8px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.sub-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sub-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+.sub-foot {
+  flex: none;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  gap: 6px;
+}
+.hint-sm { font-size: 11px; color: var(--fg-3); line-height: 1.5; }
+
+/* 竖条：5px 宽，鼠标移上去才亮，不占视觉重量 */
+.vresizer {
+  position: relative;
+  cursor: col-resize;
+  background: transparent;
+}
+.vresizer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: transparent;
+  transition: background .12s;
+}
+.vresizer:hover::after,
+.vresizer.dragging::after { background: var(--accent-line); }
+body.nm-dragging { cursor: col-resize; user-select: none; }
+body.nm-dragging * { cursor: col-resize !important; }
+
+/* 主面板：内容区滚动，自己管内边距 */
+.pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.pane-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 22px max(24px, calc((100% - 760px) / 2)) 48px;
+}
+
+/*
+ * 编辑类视图（大纲 / 设定 / 角色）不要阅读栏宽。
+ *
+ * 760px 的夹宽是给「本书详情」那种要一行一行读的表单用的；大纲和设定的
+ * 正文框也套上它，2560 屏上左右各空掉 320px，中间一条窄条 —— 输入框看着
+ * 又小又空。这里把边距收成普通 26px，并让内容纵向铺满：
+ * flex 列 + 子项 flex:1，textarea 才能吃掉剩余高度，而不是停在 220px。
+ */
+.pane-scroll.wide {
+  display: flex;
+  flex-direction: column;
+  padding: 18px 26px 34px;
+}
+.pane-scroll.wide > .entry-box {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/*
+ * 「本书详情」：整页是一个要填的表单，不是一篇要读的文章 ——
+ * 早先套了 760px 的阅读栏宽，2560 屏上左右各空出 320px，九个格子被压成三列窄条。
+ * 现在铺满，九宫格随宽度自己长出第四列。
+ * （正文 .ch-text 的 720px 是另一回事，那是读长文，留着。）
+ */
+.pane-scroll.detail { padding: 26px 34px 56px; }
+
+/* 左栏里的一条：章节、大纲条目、设定条目共用 */
+.sub-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-2);
+  font-family: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.sub-row:hover { background: var(--bg-2); color: var(--fg); }
+.sub-row.on { background: var(--bg-3); color: var(--accent); font-weight: 600; }
+.sub-row .sub-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sub-row .sub-row-meta {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--fg-3);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.sub-row.empty .sub-row-name { opacity: .55; }
+.sub-row.done .sub-row-name { text-decoration: line-through; opacity: .6; }
+
+/* 分组标题（大纲的「总纲/卷纲/章纲」、设定的四类） */
+.sub-group {
+  padding: 12px 10px 5px;
+  font-size: 10.5px;
+  letter-spacing: .06em;
+  color: var(--fg-3);
+  text-transform: uppercase;
+}
+.sub-group:first-child { padding-top: 6px; }
+.sub-sep { height: 1px; margin: 6px 8px; background: var(--line); }
+
+/* 右面板里的编辑区通用件 */
+.pane-title {
+  font-size: 20px;
+  font-weight: 650;
+  color: var(--fg);
+  margin-bottom: 4px;
+}
+.pane-sub {
+  font-size: 12.5px;
+  color: var(--fg-3);
+  margin-bottom: 22px;
+  line-height: 1.7;
+}
+.field { margin-bottom: 18px; }
+.field-label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg-2);
+  margin-bottom: 7px;
+  letter-spacing: .01em;
+}
+/* 大纲 / 设定条目：编辑区撑满面板，正文框吃掉剩下的高度。
+   原来 textarea 只有 220px，下面半屏是空的，看着像内容没写完 ——
+   其实是容器没给高度。
+   #outline-body / #other-body 是 .pane-scroll（flex:1 + overflow-y:auto），
+   它给子元素的高度是「内容高度」，flex:1 在这里撑不开，
+   所以 entry-box 自己撑满、里面的 textarea 用 flex 吃掉剩余高度。 */
+.entry-box { position: relative; height: 100%; display: flex; flex-direction: column; }
+.entry-box .field-area {
+  flex: 1 1 auto;
+  min-height: 220px;
+  resize: none;
+  line-height: 1.85;
+  font-size: 14px;
+}
+
+/*
+ * 表单框。
+ * 早先 .field-input 和 .entry-box 挤在同一条声明里，input 被套上了
+ * position:relative / height:100% / display:flex —— 单行框吃不到任何好处，
+ * 反而在 grid 里被拉得忽高忽低。两者现在分开写。
+ * 描边用 --line-2 而不是 --line：深色底上 --line 几乎看不见边界，
+ * 一屏九个框全糊成一片，人就分不清哪里能填。
+ */
+.field-input,
+.field-area {
+  width: 100%;
+  padding: 11px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--bg-2);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.7;
+  outline: none;
+  transition: border-color .15s, box-shadow .15s, background .15s;
+}
+.field-input { height: 42px; }
+.field-input:hover,
+.field-area:hover { border-color: var(--fg-3); }
+.field-input:focus,
+.field-area:focus {
+  border-color: var(--accent);
+  background: var(--bg-3);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.field-input::placeholder,
+.field-area::placeholder { color: var(--fg-3); opacity: .8; }
+.field-area { resize: vertical; min-height: 96px; }
+.field-area.tall { min-height: 220px; }
+.field-grid {
+  display: grid;
+  /* auto-fill 而不是 auto-fit：书只有一本，格子数固定九个，
+     用 auto-fit 会把空轨道折叠掉，最后一行被拉成两个巨宽的框。 */
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px 18px;
+}
+.field-grid .field { margin-bottom: 0; }
+
+/* 空状态 */
+.empty-hint {
+  padding: 40px 4px;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1.85;
+  max-width: 560px;
+}
+.empty-hint b { color: var(--fg-2); font-weight: 600; }
+
+.entry-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.entry-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--fg);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  outline: none;
+  font-family: inherit;
+  padding: 3px 0;
+}
+.entry-title:focus { border-bottom-color: var(--accent-line); }
+.entry-fields { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.entry-chip {
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-3);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.entry-chip:hover { border-color: var(--accent-line); color: var(--accent); }
+
+/*
+ * 选中的 chip。
+ *
+ * 以前只有 JS 里一句内联 borderColor，边框色变了但底色、字重都没动，
+ * 深色主题下几乎看不出来 —— 「主要角色 / 次要角色」点完像没反应。
+ * 这里给足三重信号：底色、边框、字色，外加一个对勾。
+ */
+.entry-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.entry-chip.on::after { content: '✓'; margin-left: 5px; font-size: 10px; opacity: 0.9; }
+.entry-chip:focus-visible { outline: 2px solid var(--accent-line) !important; outline-offset: 1px !important; }
+
+.editor {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  /* 标题栏 / 正文 / 底栏共用的左右基准。
+   *
+   * 这三块必须是同一个值：早先标题栏按「夹到 1484px 居中」算、正文按「满宽留 34px」算，
+   * 宽屏上标题就跟正文错开好几百像素，看着像两个不相干的界面。
+   * 现在统一成「窄窗口就是 34px；宽到超过 1432px 就把内容夹住居中」。
+   * 用 var 而不是三处各写一遍，是为了以后只改这一个数。 */
+  --nm-gutter: max(34px, calc((100% - 1500px) / 2 + 34px));
+}
+.editor-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /* 跟正文同一个栏宽，标题才不会孤零零贴在左边缘（见 .editor 的 --nm-gutter） */
+  padding: 12px var(--nm-gutter);
+  border-bottom: 1px solid var(--line);
+}
+.ch-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--fg);
+  background: transparent;
+  border: 0;
+  outline: none;
+  font-family: inherit;
+  padding: 2px 0;
+}
+.ch-name:focus { border-bottom: 1px solid var(--accent-line); }
+/* 卷号：就放在章名左边，四十几像素宽，不抢位置 —— 一多半的书只有一卷，那时显示 1 也不碍事 */
+.ch-vol {
+  flex: none;
+  width: 46px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-3);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px dashed transparent;
+  padding: 2px 0;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  -moz-appearance: textfield;
+}
+.ch-vol::-webkit-outer-spin-button,
+.ch-vol::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.ch-vol:focus { color: var(--fg); border-bottom-color: var(--accent-line); outline: none; }
+.ch-stat {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.ch-text {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  /*
+   * 正文宽度。
+   *
+   * 这里是**写字的地方**，不是读书的地方 —— 早先按「一行三十来字最舒服」把正文夹到
+   * 720px 居中，2560 宽的屏上左右各空 500 像素，看着像只有中间一小片能输入。
+   *
+   * 改成满宽：左右各留 34px（够放下光标和首字缩进），中文长行本来就有换行，
+   * 宽屏上写起来反而快。真嫌一行太长的人会把窗口拖窄，那是他自己的选择；
+   * 不该替他先定死一个「应该读多宽」。
+   */
+  padding: 22px var(--nm-gutter) 44px;
+  border: 0;
+  outline: none;
+  resize: none;
+  /* 长英文串 / 连续标点 / 一整段没有空格的 URL 不许把编辑区撑出横向滚动条 */
+  overflow-wrap: anywhere;
+  background: transparent;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 15.5px;
+  line-height: 1.95;
+  letter-spacing: .01em;
+}
+.ch-text::placeholder { color: var(--fg-3); opacity: .7; }
+.editor-foot {
+  flex: none;
+  padding: 8px var(--nm-gutter);
+  border-top: 1px solid var(--line);
+  min-height: 34px;
+}
+.ch-summary {
+  font-size: 11.5px;
+  color: var(--fg-3);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+/* 占位视图（暂时没用的，留着给以后加东西） */
+.ph {
+  margin: auto;
+  max-width: 520px;
+  padding: 40px;
+  text-align: left;
+}
+.ph h2 { font-size: 17px; font-weight: 650; margin-bottom: 10px; color: var(--fg); }
+.ph p { font-size: 13px; line-height: 1.8; color: var(--fg-2); }
+
+/* ── 右栏 Agent ───────────────────────────────────────── */
+/* 对话区/输入框/排队条全部复用 style.css 的 .messages/.composer/.queue-box，
+   这里只补「它是一个独立栏」需要的边线与头部。 */
+#nm-agent {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line);
+  background: var(--bg-2);
+}
+.nm-agent-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.nm-agent-head .agent-status { font-size: 12px; display:flex; align-items:center; gap:6px; min-width:0; }
+.nm-agent-head .agent-status-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#nm-agent .atrace-box { border-radius:0 7px 7px 0; }
+/* 预设下拉回到右栏标题行（跟短剧模式同一个位置）。右栏窄，名字长了要能截，
+   但胶囊本身别被压成一条缝 —— min-width 给一个下限，剩下的交给 flex。 */
+.nm-agent-head .nm-who { margin-bottom: 0; flex: none; }
+.nm-agent-head .nm-who .who-current { max-width: 168px; }
+.nm-agent-head .nm-who .who-current #who-current-name {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.nm-agent-head .nm-who .who-menu { min-width: 210px; right: auto; left: 0; }
+/* 收起按钮贴在最右：标题行里状态、换人、模式、重置已经排满，
+   它是「把这整栏收掉」的动作，放末端才符合从右往左读的操作层级。 */
+.nm-agent-head .pane-fold { margin-left: auto; }
+/* 收起之后右栏整块没了，得留一个能把它叫回来的把手。
+   挂在 #nm-main 右上角（它是 flex 容器，加 position:relative 做定位祖先），
+   只在收起时显示 —— 与短剧模式的 #btn-unfold-chat 同一个范式。 */
+#nm-main { position: relative; }
+.nm-unfold-agent {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: var(--z-badge);
+  padding: 5px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--bg-2);
+  color: var(--fg-2);
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+  transition: all .15s;
+}
+.nm-unfold-agent:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+#nm-agent .messages { background: var(--bg-2); }
+#nm-agent .composer { background: var(--bg-2); border-top: 1px solid var(--line); }
+
+/* 拖拽分隔条：占网格第 2 列。
+   不要写成 position:absolute —— #nm-app 不是定位祖先，absolute 会挂到
+   body 上，跟着整页滚动跑偏；而且要预留 6px 列宽，写成绝对定位
+   那 6px 还是会被 grid 吃掉，中间的正文区就窄了 6px。 */
+#nm-nav-resizer,
+#nm-agent-resizer {
+  grid-row: 1;
+  position: relative;
+  cursor: col-resize;
+  background: var(--line);
+  transition: background .15s ease;
+}
+#nm-nav-resizer { grid-column: 2; }
+#nm-agent-resizer { grid-column: 4; }
+
+/* 收起右栏：不能只 display:none —— #nm-app 是五列网格，
+   第 4/5 列的 6px 与 --nm-agent-width 还在，中间会留一条空白。
+   所以列模板整条换掉，右两列归零，正文吃掉整块宽度。
+   拖拽条必须一起藏：留着它 6px 的列就等于「收起后还剩一根能拖的缝」。 */
+#nm-app.agent-folded { grid-template-columns: var(--nm-nav-width, 216px) 6px minmax(0, 1fr) 0 0; }
+#nm-app.agent-folded #nm-agent-resizer,
+#nm-app.agent-folded #nm-agent { display: none; }
+#nm-nav-resizer::after,
+#nm-agent-resizer::after {
+  /* 只在悬停/拖动时给一条明显的提示条，平时就是一条 1px 的分界线 */
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  right: 2px;
+  background: transparent;
+  transition: background .15s ease;
+}
+#nm-nav-resizer:hover::after,
+#nm-nav-resizer.dragging::after,
+#nm-agent-resizer:hover::after,
+#nm-agent-resizer.dragging::after { background: var(--accent-line); }
+body.nm-dragging { cursor: col-resize; user-select: none; }
+body.nm-dragging * { cursor: col-resize !important; }
+
+/* ── toast ────────────────────────────────────────────── */
+.home-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%);
+  padding: 9px 16px;
+  border-radius: 10px;
+  background: var(--fg);
+  color: var(--bg);
+  font-size: 12.5px;
+  box-shadow: var(--shadow-pop);
+  z-index: var(--z-overlay);
+  max-width: 70vw;
+}
+.home-toast.bad { background: var(--err); color: var(--on-accent); }
+
+/* ── 设置抽屉 ──────────────────────────────────────────── */
+/* 抽屉本体复用 style.css 的 .drawer / .drawer-main / .settings-nav / .settings-section，
+   这里只补小说模式特有的两样：分段选择器、清单行。 */
+
+.nm-seg {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--bg-2);
+}
+.nm-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 6px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background .14s, color .14s;
+}
+.nm-seg button:hover { color: var(--fg); }
+.nm-seg button.on {
+  background: var(--bg-3);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(74, 58, 46, .10);
+}
+
+/* 放进「本书详情」的格子里时：撑满整格、和旁边的输入框等高（42px），
+   不然一排四个格子里它是唯一一个矮一截的，看着像没对齐。
+   flex:1 让两个按钮平分宽度 —— 人称只有两个选项，右边留白很难看。
+   inline-flex 是默认值，这里必须显式改成 flex，否则 width:100% 也不生效。 */
+.field .nm-seg {
+  display: flex;
+  width: 100%;
+  height: 42px;
+  padding: 4px;
+  gap: 4px;
+  align-items: stretch;
+}
+.field .nm-seg button {
+  flex: 1;
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+/* Agent 预设卡（.preset-card 一族在 style.css 里，短剧那边也在用）：
+   这里只补小说页需要的两点 —— 卡片铺两列以上、展开区的人设框要够高。
+   两块（小说专属 / 通用）共用同一套卡片样式，所以选择器写成两个 id。 */
+#preset-cards,
+#preset-cards-any { grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); }
+#preset-cards .pc-prompt,
+#preset-cards-any .pc-prompt {
+  min-height: 220px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+  background: var(--bg-3);
+  color: var(--fg);
+  font-size: 12.5px;
+  line-height: 1.75;
+  outline: none;
+}
+#preset-cards .pc-prompt:focus,
+#preset-cards-any .pc-prompt:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+.nm-skill-list,
+.nm-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.nm-list-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-2);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+.nm-list-row:hover { border-color: var(--line-2); }
+.nm-list-row.on { border-color: var(--accent-line); background: var(--accent-soft); }
+.nm-list-row .nmr-name { font-weight: 600; font-size: 12.5px; color: var(--fg); flex: none; }
+.nm-list-row .nmr-desc {
+  font-size: 11.5px;
+  color: var(--fg-3);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nm-list-row .nmr-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line-2);
+  color: var(--fg-3);
+  flex: none;
+}
+.nm-list-row.on .nmr-tag { color: var(--accent); border-color: var(--accent-line); }
+.nm-empty { font-size: 12px; color: var(--fg-3); padding: 10px 2px; }
+
+.nm-drawer .drawer-body code {
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+}
+
+/* ── 右栏里的对话：按 384px 这个真实宽度重排 ───────────────
+ *
+ * 对话区的样式是从 style.css 借的，那套是按主界面 380~520px 的聊天栏调过的，
+ * 但小说模式这栏被三栏骨架压到 384px，再减去 .messages 的 28px 26px 内边距，
+ * 真正能排字的只有 331px。结果就是：一行二十来个字、表格贴边、过程标签的
+ * 摘要被省略号吃掉一大半，看着"乱"。
+ *
+ * 这里不改公共样式（主界面还要用），只在 #nm-agent 范围内收紧：
+ *   · 内边距和间距让出来给正文
+ *   · 气泡不再留 14% 的空（窄栏里那 14% 是浪费，不是呼吸感）
+ *   · 字号降半号、行高略增，一行能多放三四个字而不显挤
+ *   · 表格允许换行（nowrap 在 331px 里必然横向滚动）
+ *   · 过程标签的摘要允许折行，别一进来就被截成省略号
+ */
+#nm-agent .messages {
+  padding: 16px 14px;
+  gap: 12px;
+}
+#nm-agent .bubble { max-width: 100%; }
+#nm-agent .bubble.assistant .bubble-text { max-width: none; }
+#nm-agent .bubble-text {
+  padding: 10px 13px;
+  font-size: 13px;
+  line-height: 1.78;
+}
+#nm-agent .md-h { font-size: 13.5px; }
+#nm-agent .md-p { margin: 0 0 .6em; }
+#nm-agent .md-list { padding-left: 1.2em; }
+#nm-agent .md-pre { padding: 8px 10px; }
+#nm-agent .md-table { font-size: 12px; }
+/* nowrap 是给宽栏准备的：331px 里一张三列表必然横向滚动，读者得左右拖着看 */
+#nm-agent .md-table th,
+#nm-agent .md-table td { white-space: normal; }
+
+/* 过程标签：工具名（flex:none）会先把摘要挤没，摘要又强制单行省略号。
+ * 窄栏里改成「名字一行、摘要另起一行」—— 早先只让摘要折行，但名字本身
+ * 就能占满整行宽（「加载 skill：novel-chapter-sop」），剩给摘要的只有
+ * 十几像素，于是它被挤成一列竖排的字。 */
+#nm-agent .atrace { align-items: flex-start; line-height: 1.6; flex-wrap: wrap; row-gap: 1px; }
+#nm-agent .atrace-text { flex: 0 1 auto; min-width: 0; }
+#nm-agent .atrace-sum {
+  flex: 1 0 100%;
+  min-width: 0;
+  /* 缩进对齐到文字起点（点 6px + gap 7px），读起来才是这一行的补充说明 */
+  padding-left: 13px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+}
+
+/* 欢迎页在窄栏里不需要 560px 上限 */
+#nm-agent .welcome { max-width: none; padding-top: 12px; }
+#nm-agent .welcome h2 { font-size: 17px; margin-bottom: 10px; }
+#nm-agent .welcome p { font-size: 13px; line-height: 1.75; margin-bottom: 14px; }
+
+/* 步骤卡里的参数 / 结果：384~420px 的栏里，一段 JSON 用正文比例排出来
+   会挤成一片灰。等宽 + 小一号 + 左缩进，读起来像「一段引用」，层次立刻出来。 */
+#nm-agent .astep { padding: 6px 9px; }
+#nm-agent .astep-name { font-size: 12.5px; }
+#nm-agent .astep-kv b { width: 40px; font-size: 11.5px; }
+#nm-agent .astep-kv span.mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--fg-2);
+}
+/* 参数里的整章正文很长：给个上限，超出滚动，别把对话拉成一条长布 */
+#nm-agent .astep-kv span.mono { max-height: 220px; overflow-y: auto; }
+/* 「等你点头」那张卡要一眼能认出来是它在等你，不是又一条过程 */
+#nm-agent .astep.ask { border-color: var(--warn); }
+#nm-agent .astep.ask .astep-sum { color: var(--warn); }
+#nm-agent .astep.ask .astep-dot { background: var(--warn); }
+
+/* ── 窄屏兜底 ─────────────────────────────────────────── */
+/* 窄屏这套必须连拖拽条那 6px 一起写，否则网格只有 3 列、第 4 个格子
+   （aside#nm-agent）会被挤到第二行，整页塌成上下两半。 */
+@media (max-width: 1120px) {
+  #nm-app { grid-template-columns: var(--nm-nav-width, 176px) 6px minmax(0, 1fr) 6px 330px; }
+  #nm-app.agent-folded { grid-template-columns: var(--nm-nav-width, 176px) 6px minmax(0, 1fr) 0 0; }
+  .split { grid-template-columns: var(--sub-w, 172px) 5px minmax(0, 1fr); }
+}
+@media (max-width: 920px) {
+  #nm-app { grid-template-columns: var(--nm-nav-width, 156px) 6px minmax(0, 1fr) 6px 300px; }
+  #nm-app.agent-folded { grid-template-columns: var(--nm-nav-width, 156px) 6px minmax(0, 1fr) 0 0; }
+  .split { grid-template-columns: var(--sub-w, 152px) 5px minmax(0, 1fr); }
+  .ch-text { padding: 16px 16px 32px; font-size: 14.5px; }
+}
+
+/* ---------------------------------------------------------------- 插件（MCP）清单
+   跟短剧那份 .mcp-row 长得像，但只列小说模式能用的服务。
+   宽度按抽屉算（抽屉 460 左右），所以名字允许省略、测按钮不换行。 */
+.nm-mcp-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.nm-mcp-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-3);
+}
+.nm-mcp-row.off { opacity: .55; }
+.nm-mcp-dot {
+  width: 7px; height: 7px; flex: none;
+  border-radius: 50%;
+  background: var(--line-2);
+}
+.nm-mcp-dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.nm-mcp-dot.bad { background: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
+.nm-mcp-name {
+  flex: 1; min-width: 0;
+  font-size: 13px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.nm-mcp-kind {
+  flex: none;
+  font-size: 11px; color: var(--fg-3);
+  padding: 1px 6px; border-radius: 5px; background: var(--mat);
+}
+.nm-mcp-meta {
+  flex: none; max-width: 150px;
+  font-size: 11.5px; color: var(--fg-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* 起不来时那句原因：整行宽、浅红底。抽屉只有 460 宽，所以字号压到 11，
+   行高放开到 1.6 —— 一句「缺哪个包、该 pip install 什么」不能折成一团。 */
+.nm-mcp-row { flex-wrap: wrap; row-gap: 6px; }
+.nm-mcp-why {
+  flex: 1 1 100%;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--err) 10%, transparent);
+  color: var(--err);
+  font-size: 11px;
+  line-height: 1.6;
+}
+/* 解析成功的替换说明（node → 真路径）：默认收起，点开才看 */
+.nm-mcp-notes {
+  flex: 1 1 100%;
+  margin: 0;
+  color: var(--fg-3);
+  font-size: 11px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+.nm-mcp-notes summary { cursor: pointer; }
+/* ── 设置抽屉：把清单行换成短剧那套 .skill-row ──────────────
+ *
+ * 短剧模式设置里的 Skill / 插件 / 预设都是 .skill-row（名字 + 描述 + 右侧小字），
+ * 小说这边原来用自造的 .nm-list-row（更宽、有边框、像卡片）。用户要求
+ * 「设置里面的排版全都按短剧来」，所以清单行统一回 .skill-row，
+ * 这里只补一个选中态 —— 短剧那份没有 .on（它没有"当前在用"这回事）。
+ */
+#drawer .skill-row { cursor: pointer; }
+#drawer .skill-row.on { border-color: var(--accent-line); background: var(--accent-soft); }
+#drawer .skill-row.on .sk-name { color: var(--accent); }
+/* 列表本身不再自己滚：设置抽屉（.drawer-body）已经是滚动容器，
+   这里再套一层 340px 的小窗，174 条就只剩 5 条可见，看着像「显示不全」。 */
+#drawer #skill-list { margin: 10px 0 4px; }
+
+
+/* ── 抽屉必须压在书架上面 ─────────────────────────────
+ *
+ * 书架是 position:fixed + z-index:40，抽屉是 style.css 里共用的 z-index:30。
+ * 结果：在书架这一屏点「设置」，抽屉确实滑出来了，但整个人被书架盖住 ——
+ * 看起来就是"点了设置什么都没发生"（实测截图确认过）。
+ * 这里把小说模式的抽屉抬到 70：高于书架(40)、高于通用 modal(40)。
+ */
+.nm-drawer { z-index: var(--z-drawer); }
+
+/* ────────────────────────────────────────────────────────────────
+ * 2026-12-02 新增：线索板 / 资料库 / 提示词模板 / 模型分工
+ *
+ * 线索行的状态徽章只占一行右侧一点点：人扫列表时先看名字，状态是第二眼的
+ * 信息。所以徽章比名字小两号，颜色也不叫喊 —— 只有「逾期」用主题色，
+ * 那是唯一需要当场处理的。
+ * ──────────────────────────────────────────────────────────────── */
+
+.thread-row .th-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-row .th-state {
+  flex: none; font-size: 10.5px; line-height: 1.5; padding: 0 6px;
+  border: 1px solid var(--line-2); border-radius: 999px; color: var(--fg-3);
+}
+.thread-row .th-state.due { color: var(--ok); border-color: var(--ok-line); background: var(--ok-soft); }
+.thread-row .th-state.overdue { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
+.thread-row .th-state.sleeping { color: var(--warn); border-color: var(--line-2); background: var(--warn-soft); }
+/* 剩下三态（P1-10）：core/threads.js 的 THREAD_STATES 有六种，
+   以前只有 due/overdue/sleeping 有样式，closed/open/later 全长得跟默认一样。
+   dim = 已经不在你眼前、不需要你动手的，压到最轻；later 是「还早」，干脆不加壳。 */
+.thread-row .th-state.closed,
+.thread-row .th-state.open { color: var(--fg-3); border-color: var(--line); background: transparent; opacity: .72; }
+.thread-row .th-state.later { color: var(--fg-2); border-color: var(--line); background: transparent; }
+.thread-row.closed .th-name { opacity: .55; }
+
+/* 右栏的线索头：标题 + 一行出处，下面才是可改的字段。 */
+.th-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.th-head h2 { margin: 0; font-size: 17px; }
+.th-where { font-size: 12px; color: var(--fg-3); }
+
+/* 资料库：一条资料的名字下面挂一行摘要，扫一眼就知道是哪份。 */
+.doc-row .doc-meta { font-size: 11.5px; color: var(--fg-3); }
+
+.tpl-bar { display: flex; gap: 8px; align-items: center; margin: 4px 0 0; flex-wrap: wrap; }
+.tpl-pick {
+  flex: 1; min-width: 180px; height: 30px; padding: 0 8px; border-radius: 8px;
+  border: 1px solid var(--line-2); background: var(--bg-3); color: var(--fg);
+  font: inherit; font-size: 12.5px;
+}
+.tpl-scope { display: inline-flex; border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; }
+.tpl-scope .seg {
+  border: 0; background: transparent; color: var(--fg-2); font: inherit; font-size: 12px;
+  padding: 6px 10px; cursor: pointer;
+}
+.tpl-scope .seg + .seg { border-left: 1px solid var(--line-2); }
+.tpl-scope .seg.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+/* 没选书时「这本书」用不了：必须看得出来。之前只设了 disabled 属性、没画禁用态，
+   按钮长得和能点的一模一样，用户只会以为坏了。 */
+.tpl-scope .seg:disabled,
+.tpl-scope .seg[aria-disabled='true'] {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.tpl-scope .seg[aria-disabled='true']:hover { background: transparent; color: var(--fg-2); }
+/* 空壳模板：没有代码在用，改了不会生效。整卡压暗 + 一个「未启用」标签。 */
+.tpl-card.unwired { opacity: 0.62; }
+.tpl-card.unwired:hover { opacity: 0.82; }
+.tpl-card.unwired.on { opacity: 1; }
+.tpl-badge.unwired-tag {
+  background: transparent; border: 1px dashed var(--line-2); color: var(--fg-3);
+  font-weight: 400; margin-left: 4px;
+}
+.tpl-state { min-height: 18px; margin: 6px 0 0; font-size: 11.5px; color: var(--fg-3); }
+.tpl-state b { color: var(--accent); font-weight: 600; }
+.tpl-text {
+  width: 100%; min-height: 320px; margin: 8px 0 0; padding: 12px 14px;
+  border: 1px solid var(--line-2); border-radius: 10px; background: var(--bg-3); color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12.5px; line-height: 1.75; resize: vertical; outline: none;
+}
+.tpl-text:focus { border-color: var(--accent-line); }
+.tpl-actions { display: flex; gap: 8px; margin: 10px 0 0; }
+
+.route-grid { display: flex; flex-direction: column; gap: 8px; margin: 6px 0 0; }
+.route-row {
+  display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg-3);
+}
+.route-name { flex: 1; min-width: 0; font-size: 13px; display: flex; flex-direction: column; gap: 2px; }
+.route-name em { font-style: normal; font-size: 11.5px; color: var(--fg-3); }
+/* 高度给到 34：Chromium 在 height:28 + 固定 padding 下会把中文裁掉上下两截
+   （截图里「跟随默认」只剩中间一道）。line-height 显式给值，别让 select 自己猜。 */
+.route-pick {
+  flex: none; width: 232px; height: 34px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--line-2); background: var(--bg-2); color: var(--fg); font: inherit;
+  font-size: 12.5px; line-height: 1.45;
+}
+
+/* ── 章节蓝图：章纲条目下面那块「施工单」 ─────────────────────────
+ *
+ * 它和上面的章纲正文是同一条目的两半，所以用一条虚线分开、不另起一张卡片：
+ * 用卡片会让人以为是另一件事，而它其实就是「这一章的规矩」。
+ */
+.bp-box { margin-top: 20px; padding-top: 14px; border-top: 1px dashed var(--line-2); }
+.bp-head { display: flex; align-items: baseline; gap: 10px; }
+.bp-title { font-size: 14px; font-weight: 600; color: var(--fg); }
+.bp-tip {
+  border: 0; background: transparent; color: var(--accent); font: inherit; font-size: 11.5px;
+  padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px;
+}
+/* 右栏只有 320px 时，两列各剩 140px，中文标签要折成两三行（P1-9）。
+   改成按最小可用宽度自动收敛列数：宽了还是两列，窄了自动变一列。 */
+.bp-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); gap: 10px 14px; margin-top: 12px; }
+.bp-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+/* 跨满整行：列数会随宽度变，所以用 1/-1 而不是写死 span 2。 */
+.bp-field.single { grid-column: 1 / -1; }
+.bp-label { font-size: 11.5px; color: var(--fg-3); }
+.bp-input {
+  width: 100%; min-height: 46px; padding: 7px 10px; resize: vertical;
+  border: 1px solid var(--line-2); border-radius: 8px; background: var(--bg-3); color: var(--fg);
+  font: inherit; font-size: 12.5px; line-height: 1.7; outline: none;
+}
+.field.single .bp-input,
+.bp-field.single .bp-input { min-height: 32px; }
+.bp-input:focus { border-color: var(--accent-line); }
+.bp-foot { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.bp-state { color: var(--warn); }
+.field.bp-wide { grid-column: 1 / -1; }
+
+/* ── 资料库：只读正文，排版按「引用材料」的样子来 ────────────────
+ *
+ * 不用编辑器那种等宽小字：资料是拿来读的，读的时候要能一眼看出
+ * 「这是原文」，所以给它一块浅底、松行距、正文字号。
+ */
+.lib-hits { margin-top: 8px; }
+/* 检索降级提示：比普通 hint 更显眼一点，因为它说的是「你这次少了一路」 */
+.lib-degraded { color: var(--warn); padding: 4px 2px 8px; }
+.lib-snippet { padding: 0 4px 10px 22px; line-height: 1.75; }
+/* 「为什么相关」比正文摘要更要紧一点：模型判错的原因通常就写在它自己的理由里。 */
+.lib-why { padding: 0 4px 2px 22px; color: var(--warn); }
+/* 长资料会把上面的搜索条顶出可视区（P1-8）：正文自己滚，卡片高度封顶。
+   用 max-height 而不是固定 height —— 短资料还是原来自动撑开的样子。 */
+.lib-text {
+  margin-top: 14px; padding: 14px 18px; white-space: pre-wrap;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg-3);
+  font-size: 13.5px; line-height: 1.95; color: var(--fg-1);
+  max-height: min(52vh, 620px); overflow: auto; overscroll-behavior: contain;
+  /* pre-wrap 只认换行符，长 URL 这种没有断点的串还是会把卡片顶出横向滚动条 */
+  overflow-wrap: anywhere;
+}
+
+/* 正文里选中一句后浮出来的那条：只在选区旁边停一下，点空白就没了。 */
+.quote-bar {
+  position: fixed; z-index: var(--z-overlay); display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px 6px 12px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--bg-2);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .28);
+}
+.quote-text {
+  max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--fg-3);
+}
+.quote-bar .btn.mini { padding: 4px 10px; font-size: 12px; }
+
+/* 导入向导里切章结果的清单：一屏能扫完十几章就够，剩下的写「还有 N 章」。 */
+.imp-list {
+  margin-top: 8px; max-height: 190px; overflow-y: auto;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--bg-3);
+}
+.imp-list:empty { display: none; }
+.imp-row {
+  display: flex; align-items: baseline; gap: 10px; padding: 5px 10px;
+  font-size: 12.5px; border-bottom: 1px solid var(--line);
+}
+.imp-row:last-child { border-bottom: 0; }
+.imp-t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-1); }
+.imp-c { flex-shrink: 0; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.imp-more { color: var(--fg-3); font-size: 12px; }
+/* ── 字体与缩放：写作设置里那几行 ────────────────────────────────
+ * 界面字体挂到 body 上，写作字体只挂 #ch-text —— 两个需求不一样：
+ * 界面要被“看清”，正文要被“读进去”。混成一个设置会互相拖累。
+ */
+body.nm-body { font-family: var(--novel-ui-font, var(--font-ui)); }
+#ch-text { font-family: var(--novel-write-font, inherit); }
+
+.set-row {
+  display: flex; align-items: center; gap: 14px; padding: 11px 0;
+  border-top: 1px dashed var(--line);
+}
+.set-row:first-child { border-top: 0; padding-top: 2px; }
+.sr-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.sr-text b { font-size: 13px; font-weight: 600; }
+.sr-text span { font-size: 11.5px; color: var(--fg-3); line-height: 1.5; }
+.set-select {
+  flex: none; width: 188px; height: 32px; padding: 0 9px; border-radius: 9px;
+  border: 1px solid var(--line-2); background: var(--bg-2); color: var(--fg);
+  font: inherit; font-size: 12.5px; line-height: 1.45;
+}
+.font-preview {
+  margin: 8px 0 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg-3); font-size: 15px; line-height: 1.9;
+}
+.zoom-box { flex: none; display: flex; align-items: center; gap: 8px; }
+.zoom-box .zb {
+  width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--line-2);
+  background: var(--bg-2); color: var(--fg-1); font: inherit; font-size: 15px; line-height: 1;
+  cursor: pointer;
+}
+.zoom-box .zb:hover { background: var(--bg-3); }
+.zoom-val { min-width: 46px; text-align: center; font-size: 12.5px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.zoom-box .link { border: 0; background: none; color: var(--accent); font: inherit; font-size: 12px; cursor: pointer; padding: 0 2px; }
+
+/* ── 提示词模板：列表 + 编辑器（照 Pagekin 的摆法） ─────────────
+ * 原来是一个 28 项的下拉：选名字、看正文，看不出哪份被改过、也不知道这份
+ * 是干什么用的。改成一张张卡片，标题 + 来源标记 + 一句话说明，点开在右边改。
+ */
+.tpl-wrap { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 12px; margin: 12px 0 0; }
+@container drawer (max-width: 850px) { .tpl-wrap { grid-template-columns: 1fr; } }
+.tpl-list {
+  display: flex; flex-direction: column; gap: 6px; max-height: 460px; overflow-y: auto;
+  padding: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2);
+}
+.tpl-card {
+  display: flex; flex-direction: column; gap: 3px; padding: 9px 10px; text-align: left;
+  border: 1px solid transparent; border-radius: 8px; background: none; color: inherit;
+  font: inherit; cursor: pointer;
+}
+.tpl-card:hover { background: var(--bg-3); }
+.tpl-card.on { background: var(--accent-soft); border-color: var(--accent-line); }
+.tpl-card-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tpl-card-name { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpl-badge {
+  flex: none; font-size: 10.5px; padding: 1px 6px; border-radius: 20px;
+  background: var(--bg-3); color: var(--fg-3); border: 1px solid var(--line);
+}
+.tpl-badge.changed { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
+.tpl-card-desc { font-size: 11px; color: var(--fg-3); line-height: 1.5; }
+.tpl-editor { min-width: 0; }
+.tpl-editor .tpl-text { min-height: 300px; }
+
+/* ---- 检索模型页 ---- */
+.rt-state{margin:10px 0 2px;font-size:12px;color:var(--fg-2);line-height:1.6}
+/* 空间徽标：三态靠左色条区分，不靠颜色语言（色盲也读得出「就绪 / 不一致 / 未验证」三个词） */
+.rt-space{margin:10px 0 2px;padding:6px 10px;border-left:3px solid var(--line);
+  border-radius:4px;background:var(--bg-2);font-size:12px;color:var(--fg-2);line-height:1.6}
+.rt-space.ok{border-left-color:var(--ok)}
+.rt-space.warn{border-left-color:var(--warn);color:var(--fg-1);background:var(--bg-3)}
+.rt-index{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:10px;
+  padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg-2)}
+.rt-index-text{flex:1;min-width:220px;font-size:12px;color:var(--fg-2)}
+.lib-mode{height:28px;padding:0 8px;border-radius:7px;border:1px solid var(--line);
+  background:var(--bg-2);color:var(--fg-1);font-size:12px;flex:none}
+
+/* ---------------------------------------------------------------- 写作工具
+   共写档位 / 卡文急救 / 返修标记 / 事件卡 / 数据页。
+   全部用现有变量（--line/--fg-1/--bg-2/--accent），不引入新颜色 —— 这三栏界面已经有
+   一套配色，多一种颜色就会显得像外面插进来的东西。 */
+.write-tools{display:flex;align-items:center;gap:8px;flex:none}
+.cw-seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.cw-seg button{height:24px;padding:0 9px;border:0;background:transparent;color:var(--fg-2);
+  font-size:11px;cursor:pointer;line-height:1}
+.cw-seg button + button{border-left:1px solid var(--line)}
+.cw-seg button:hover{background:var(--bg-2)}
+.cw-seg button.on{background:var(--accent);color: var(--on-accent)}
+.mark-count{font-size:11px;color:var(--fg-2);white-space:nowrap}
+.mark-count b{color:var(--accent)}
+
+/* 选区浮条：绝对定位在 textarea 光标附近，点按钮就把选区包上标记。 */
+/* 浮条用卡片色（--bg-3）+ 细边，跟正文纸面同一族，不跳。
+   之前写的是 var(--bg-1,#1b1b1f)：--bg-1 这个变量根本不存在，
+   于是每台机器都拿到硬编码的深色，配上深咖文字就是黑底黑字。 */
+.mark-bar{position:fixed;z-index: var(--z-overlay);display:flex;align-items:center;gap:2px;padding:4px;
+  border:1px solid var(--line-2);border-radius:9px;background:var(--bg-3);
+  box-shadow:0 8px 24px rgba(67,52,42,.16)}
+.mark-bar button{height:26px;min-width:28px;padding:0 7px;border:0;border-radius:6px;
+  background:transparent;color:var(--fg-1);font-size:12px;cursor:pointer}
+.mark-bar button:hover{background:var(--bg-2)}
+.mark-bar .mini-run{padding:0 10px;background:var(--accent);color: var(--on-accent)}
+.mark-bar-sep{width:1px;height:16px;background:var(--line);margin:0 3px}
+
+.rescue-pop{position:fixed;z-index: var(--z-overlay);width:268px;padding:8px;border:1px solid var(--line);
+  border-radius:11px;background:var(--bg-3);box-shadow:0 10px 30px #0007}
+.rescue-title{font-size:11px;color:var(--fg-2);padding:2px 6px 6px}
+.rescue-pop button{display:block;width:100%;text-align:left;padding:8px 9px;border:0;border-radius:8px;
+  background:transparent;color:var(--fg-1);cursor:pointer}
+.rescue-pop button:hover{background:var(--bg-2)}
+.rescue-pop b{display:block;font-size:13px;margin-bottom:2px}
+.rescue-pop span{font-size:11px;color:var(--fg-2)}
+
+/* 事件卡：四步，每步一个输入区，底部三个键。 */
+.ec-steps{display:flex;gap:6px;margin:6px 0 12px}
+.ec-steps span{flex:1;height:3px;border-radius:2px;background:var(--line)}
+.ec-steps span.on{background:var(--accent)}
+.ec-label{display:block;font-size:13px;font-weight:600;margin-bottom:3px}
+.ec-hint{margin:0 0 8px;font-size:11px;color:var(--fg-2)}
+.ec-value{width:100%;box-sizing:border-box;min-height:132px;resize:vertical;padding:9px 11px;
+  border:1px solid var(--line);border-radius:9px;background:var(--bg-2);color:var(--fg-1);
+  font-size:13px;line-height:1.65;font-family:inherit}
+
+/* 数据页：四张数卡 + 一张按章的表。表用 div 拼，不引表格库。 */
+.stats-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.stats-card{padding:12px 14px;border:1px solid var(--line);border-radius:11px;background:var(--bg-2)}
+.stats-card .k{font-size:11px;color:var(--fg-2)}
+.stats-card .v{font-size:22px;font-weight:600;margin-top:4px}
+.stats-card .s{font-size:11px;color:var(--fg-2);margin-top:2px}
+.stats-note{margin:0 0 12px;font-size:12px;color:var(--fg-2);line-height:1.7}
+.stats-note b{color:var(--fg-1)}
+.st-row{display:grid;grid-template-columns:1.4fr 72px 76px 60px 1fr;gap:8px;align-items:center;
+  padding:6px 4px;border-bottom:1px solid var(--line);font-size:12px}
+.st-row.head{color:var(--fg-2);font-size:11px;border-bottom-color:var(--line)}
+.st-row .bar{height:6px;border-radius:3px;background:var(--bg-2);overflow:hidden}
+.st-row .bar i{display:block;height:100%;background:var(--accent)}
+.st-row .flat{color:var(--warn)}
+
+/* 编辑器底栏改成一行：左边章概要，右边工具条。原来只有一行文字，加 flex 不影响。 */
+.editor-foot{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.ch-summary{flex:1;min-width:0}
+
+/* 浮条收起时必须真的不占位（[hidden] 由 style.css 的全局规则兜底）。 */
+#modal-eventcard:not(.show){display:none}
+
+/* ---------------- 总览（小说模式） ----------------
+ * 短剧那边 .caps-grid 是 4 列，一张卡只占 1/4 宽，标签全被挤成竖排。
+ * 小说这页只有「文本」一类，一张卡铺满整行才读得下去。
+ */
+#caps-grid { grid-template-columns: minmax(0, 1fr); }
+
+/* ── 文本模型线：不经 Agent 的四个按钮 + 结果面板 ─────────────────
+ *
+ * 这条线跟 Agent 那条并排放，所以视觉上不能比 Agent 更抢眼：
+ * 按钮一律 ghost mini，跑起来时只把四个按钮一起禁掉、在工具条上写一句
+ * 「正在干什么」，不弹全屏遮罩 —— 用户还得能读正文、能滚。
+ */
+.pane-tools {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 12px 0; flex: none;
+}
+.wt-sep {
+  width: 1px; height: 16px; flex: none; margin: 0 2px;
+  background: var(--line-2); opacity: .7;
+}
+.line-busy {
+  font-size: 11.5px; color: var(--accent); white-space: nowrap;
+  animation: line-breathe 1.6s ease-in-out infinite;
+}
+@keyframes line-breathe { 0%,100% { opacity: .55 } 50% { opacity: 1 } }
+
+/* 结果面板：从右下角浮出来，不占正文宽度。
+   宽度用 min() 而不是固定值 —— 小窗口下要能收窄，否则会顶到屏幕外。 */
+.line-pop {
+  position: fixed; right: 24px; bottom: 24px; z-index: var(--z-overlay);
+  display: flex; flex-direction: column;
+  width: min(560px, calc(100vw - 48px)); max-height: min(70vh, 620px);
+  border: 1px solid var(--line); border-radius: 12px; background: var(--bg-2);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, .34); overflow: hidden;
+}
+.line-pop[hidden] { display: none; }
+.line-pop-head {
+  display: flex; align-items: center; gap: 10px; padding: 11px 12px 9px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.line-pop-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: var(--fg); }
+.line-pop-x {
+  flex: none; width: 24px; height: 24px; border: 0; border-radius: 7px;
+  background: none; color: var(--fg-3); font: inherit; font-size: 17px; line-height: 1;
+  cursor: pointer;
+}
+.line-pop-x:hover { background: var(--bg-3); color: var(--fg-1); }
+.line-pop-body {
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 12px 16px; display: flex; flex-direction: column; gap: 10px;
+}
+.line-pop-foot {
+  display: flex; justify-content: flex-end; gap: 8px;
+  padding: 10px 16px 12px; border-top: 1px solid var(--line);
+}
+.line-pop-foot:empty { display: none; }
+
+.line-p { font-size: 12.5px; line-height: 1.75; color: var(--fg-1); }
+/* 简报是整篇 Markdown 原文，换行必须留着 —— 压成一行就读不懂了 */
+.line-doc {
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  font-size: 12.5px; line-height: 1.85; color: var(--fg-1);
+  padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg-3); max-height: none;
+}
+.line-hint { font-size: 11.5px; color: var(--fg-3); line-height: 1.6; }
+
+/* 一条问题：严重度标签在左上，原文引用用引号框住、跟理由分开，
+   这样扫一遍就能看出「哪句话有问题」而不是读一整段分析。 */
+.line-issue {
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg-3); display: flex; flex-direction: column; gap: 5px;
+}
+.line-sev {
+  align-self: flex-start; font-size: 10.5px; font-weight: 600; letter-spacing: .04em;
+  padding: 1px 7px; border-radius: 20px; border: 1px solid var(--line-2); color: var(--fg-3);
+}
+.line-sev.sev-p0 { color: #d9534f; border-color: rgba(217, 83, 79, .5); background: rgba(217, 83, 79, .1); }
+.line-sev.sev-p1 { color: var(--warn); border-color: var(--line-2); background: transparent; }
+.line-sev.sev-p2 { color: var(--fg-3); }
+.line-dim { font-size: 11px; color: var(--fg-3); }
+.line-quote {
+  font-size: 12.5px; line-height: 1.7; color: var(--fg-2);
+  padding: 6px 10px; border-left: 2px solid var(--line-2); background: var(--bg-2);
+  border-radius: 0 6px 6px 0;
+}
+.line-reason { font-size: 12px; line-height: 1.7; color: var(--fg-1); }
+.line-fix { font-size: 12px; line-height: 1.7; color: var(--accent); }

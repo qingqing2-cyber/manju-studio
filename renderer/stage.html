@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' manju: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+<title>白模预演台</title>
+<link rel="stylesheet" href="./stage.css" />
+</head>
+<body>
+<div class="st-app">
+
+  <header class="st-bar">
+    <div class="st-title">
+      <span class="st-dot"></span>
+      <b id="st-name">白模预演台</b>
+      <span id="st-sub" class="st-sub">正在打开…</span>
+    </div>
+    <div class="st-actions">
+      <span id="st-stat" class="st-stat"></span>
+      <span id="st-state" class="st-badge">本地 · 零余额</span>
+      <button id="st-shot" class="btn ghost" title="把当前取景拍成一张 JPEG，存进项目的 images 目录">拍一张</button>
+      <button id="st-export" class="btn" title="按方案逐帧编码成 MP4，存进项目的 videos 目录">导出预演片</button>
+      <button id="st-close" class="btn ghost" title="关掉这个窗口（数据已经存过了）">关闭</button>
+    </div>
+  </header>
+
+  <div class="st-body">
+    <aside class="st-left">
+      <div class="st-group">
+        <div class="st-group-title">按这一章摆</div>
+        <div class="st-row">
+          <button id="st-from-chapter" class="btn mini" title="读这一章的分镜表：谁出场摆几个人偶，每镜按景别给机位、按运镜给关键帧">按分镜铺台子</button>
+        </div>
+        <div id="st-from-chapter-note" class="st-note">还没铺。点上面那颗按钮，用这一章的分镜先搭一版。</div>
+      </div>
+
+      <div class="st-group">
+        <div class="st-group-title">加物体</div>
+        <div class="st-grid">
+          <button class="btn ghost mini" data-add="mannequin">人偶</button>
+          <button class="btn ghost mini" data-add="box">立方体</button>
+          <button class="btn ghost mini" data-add="sphere">球</button>
+          <button class="btn ghost mini" data-add="cylinder">圆柱</button>
+          <button class="btn ghost mini" data-add="cone">圆锥</button>
+          <button class="btn ghost mini" data-add="plane">平面</button>
+          <button class="btn ghost mini" data-add="ring">圆环面</button>
+          <button class="btn ghost mini" data-add="torus">甜甜圈</button>
+          <button class="btn ghost mini" data-add="capsule">胶囊</button>
+        </div>
+      </div>
+
+      <div class="st-group">
+        <div class="st-group-title">场景里的东西</div>
+        <div id="st-list" class="st-list"><div class="st-empty">还没有东西。先加个人偶。</div></div>
+      </div>
+
+      <div class="st-group">
+        <div class="st-group-title">显示</div>
+        <label class="st-check"><input type="checkbox" id="st-grid" checked /> 地面网格</label>
+        <label class="st-check"><input type="checkbox" id="st-sky" checked /> 天空</label>
+      </div>
+    </aside>
+
+    <main class="st-stage">
+      <canvas id="st-canvas"></canvas>
+      <div id="st-hint" class="st-hint">左键拖动 = 转视角 · 滚轮 = 推拉 · 右键 = 记录取景 / 加关键帧 · WASD = 平移 · 空格/Shift = 升降</div>
+      <div id="st-toast" class="st-toast" hidden></div>
+      <div id="st-progress" class="st-progress" hidden>
+        <div class="st-progress-bar"><i id="st-progress-fill"></i></div>
+        <span id="st-progress-text">准备中…</span>
+      </div>
+    </main>
+
+    <aside class="st-right">
+      <div class="st-group">
+        <div class="st-group-title">选中</div>
+        <div id="st-inspect" class="st-inspect"><div class="st-empty">点左边列表里的东西。</div></div>
+      </div>
+
+      <div class="st-group">
+        <div class="st-group-title">运镜关键帧</div>
+        <div id="st-frames" class="st-list"><div class="st-empty">还没有关键帧。</div></div>
+        <div class="st-row">
+          <button id="st-addframe" class="btn ghost mini">把当前取景加成关键帧</button>
+        </div>
+      </div>
+
+      <div class="st-group">
+        <div class="st-group-title">时长与画幅</div>
+        <div class="st-row">
+          <label class="st-label">时长</label>
+          <input id="st-duration" class="st-input" type="number" min="0.2" max="300" step="0.5" value="3" />
+          <span class="st-unit">秒</span>
+        </div>
+        <div class="st-row">
+          <label class="st-label">画幅</label>
+          <select id="st-aspect" class="st-input">
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
+            <option value="1:1">1:1</option>
+            <option value="4:3">4:3</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="st-group">
+        <div class="st-group-title">灯光</div>
+        <div class="st-row"><label class="st-label">太阳方位</label><input id="st-azimuth" class="st-input" type="number" min="0" max="360" step="5" value="45" /></div>
+        <div class="st-row"><label class="st-label">太阳高度</label><input id="st-elevation" class="st-input" type="number" min="-10" max="90" step="5" value="45" /></div>
+        <div class="st-row"><label class="st-label">阳光强度</label><input id="st-sun" class="st-input" type="number" min="0" max="100" step="0.5" value="2" /></div>
+        <div class="st-row"><label class="st-label">环境光</label><input id="st-ambient" class="st-input" type="number" min="0" max="100" step="0.1" value="0.8" /></div>
+      </div>
+    </aside>
+  </div>
+</div>
+<script src="error-guard.js"></script>
+<script type="module" src="./stage.js"></script>
+</body>
+</html>

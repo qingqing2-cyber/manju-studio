@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' manju: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>内置工作区 · 许愿台</title>
+  <link rel="stylesheet" href="style.css" />
+  <style>
+    html { height: 100%; }
+    body {
+      min-height: 100%; height: auto; margin: 0;
+      overflow-y: auto; overflow-wrap: anywhere;
+      background: var(--bg);
+      color: var(--fg);
+      font: 14px/1.7 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    }
+    .ws-shell { max-width: 1120px; margin: 0 auto; padding: 28px 30px 44px; }
+    .ws-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 18px; }
+    .ws-kicker { color: var(--accent); font-size: 12px; letter-spacing: .12em; font-weight: 700; }
+    .ws-head h1 { margin: 4px 0 6px; font-size: 24px; line-height: 1.3; }
+    .ws-sub { margin: 0; color: var(--fg-2); max-width: 780px; }
+    .ws-meta {
+      display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 18px;
+      color: var(--fg-2); font-size: 12px;
+    }
+    .ws-chip {
+      border: 1px solid var(--line-2); border-radius: 999px;
+      background: var(--bg-2); padding: 3px 10px;
+    }
+    .ws-chip.ok { color: var(--ok); border-color: var(--ok); }
+    .ws-chip.bad { color: var(--err); border-color: var(--err); }
+    .ws-card {
+      background: var(--bg-2); border: 1px solid var(--line);
+      border-radius: var(--radius); box-shadow: var(--shadow);
+      padding: 18px 20px; margin-bottom: 16px;
+    }
+    .ws-card h2 { margin: 0 0 10px; font-size: 16px; }
+    .ws-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .ws-note { margin: 8px 0 0; color: var(--fg-2); font-size: 12px; }
+    .ws-output {
+      min-height: 120px; max-height: 52vh; overflow: auto;
+      background: var(--bg-3); border: 1px solid var(--line-2);
+      border-radius: var(--radius-sm); padding: 12px 14px;
+      white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+      font: 12px/1.6 "Cascadia Code", "Consolas", monospace;
+    }
+    .ws-output .ws-empty { color: var(--fg-3); }
+    .ws-output .ws-ok { color: var(--ok); }
+    .ws-output .ws-bad { color: var(--err); }
+    .ws-editor { margin: 4px 0 12px; }
+    .ws-editor label { display: block; color: var(--fg-2); font-size: 12px; margin-bottom: 6px; }
+    .ws-editor textarea {
+      width: 100%; min-height: 220px; box-sizing: border-box; resize: vertical;
+      background: var(--bg); color: var(--fg); border: 1px solid var(--line-2);
+      border-radius: var(--radius-sm); padding: 10px 12px;
+      font: 12px/1.55 "Cascadia Code", "Consolas", monospace;
+    }
+    .ws-editor textarea:focus { outline: 2px solid var(--accent-soft); outline-offset: 1px; }
+    .ws-editor .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    /* 指路块：告诉人「要 AI 剪，回主界面找剪辑师」，弱化处理不抢戏 */
+    .ws-pointer {
+      padding: 12px 14px; border-left: 3px solid var(--accent);
+      border-radius: 0 8px 8px 0; background: var(--bg-2);
+      color: var(--fg-2); font-size: 12.5px; line-height: 1.75;
+    }
+    .ws-pointer strong { color: var(--fg); }
+    @media (max-width: 760px) {
+      .ws-shell { padding: 18px 16px 32px; }
+      .ws-head { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <main class="ws-shell">
+    <header class="ws-head">
+      <div>
+        <div class="ws-kicker">内置工作区 · 许愿台</div>
+        <h1 id="ws-title">工作区</h1>
+        <p id="ws-sub" class="ws-sub">正在读取工作区信息…</p>
+      </div>
+      <button id="btn-close-workspace" class="btn ghost" type="button">关掉窗口</button>
+    </header>
+
+    <div id="ws-meta" class="ws-meta"></div>
+
+    <section class="ws-card">
+      <h2>在这里做什么</h2>
+      <div id="ws-actions" class="ws-actions"></div>
+      <div id="ws-editor-slot"></div>
+      <p class="ws-note">
+        这是软件内的本地窗口，不是外部程序：不填 Token、不下载、不联网、不启模型、不动余额。
+        每次操作只读写本地项目数据；出图、出视频、配音、成片仍回主界面按原流程走。
+      </p>
+    </section>
+
+    <section class="ws-card">
+      <h2>结果</h2>
+      <div id="ws-output" class="ws-output"><span class="ws-empty">还没有操作。点上面的按钮开始。</span></div>
+    </section>
+  </main>
+  <script src="error-guard.js"></script>
+  <script type="module" src="workspace.js"></script>
+</body>
+</html>

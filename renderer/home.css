@@ -1,0 +1,850 @@
+﻿/* ============================================================
+ * 许愿台 —— 主页样式
+ *
+ * 只写主页独有的东西。颜色/圆角/阴影一律用 style.css 的变量，
+ * 这样深色模式自动跟随（:root[data-theme="dark"] 只覆盖变量）。
+ * ============================================================ */
+
+.home-body {
+  margin: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------------------------------------------------------- 标题栏补充 */
+.titlebar .tb-spacer {
+  flex: 1 1 auto;
+  min-width: 8px;
+}
+.titlebar .tb-account {
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 11px 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-3);
+  color: var(--fg-2);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.titlebar .tb-account:hover {
+  border-color: var(--line-2);
+  color: var(--fg);
+  background: var(--bg-2);
+}
+.acc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-3);
+  flex: none;
+}
+.acc-dot.on {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+.titlebar .tb-icon {
+  -webkit-app-region: no-drag;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.titlebar .tb-icon:hover {
+  background: var(--bg-3);
+  color: var(--fg);
+}
+
+/* ---------------------------------------------------------- 账号菜单 */
+.acc-menu {
+  position: fixed;
+  top: 44px;
+  right: 14px;
+  z-index: var(--z-overlay);
+  width: 268px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-3);
+  box-shadow: var(--shadow-pop);
+}
+.acc-menu-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 9px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 8px;
+}
+.acc-menu-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--fg);
+}
+.acc-menu-note {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.acc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.acc-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background .13s;
+}
+.acc-row:hover {
+  background: var(--bg-2);
+}
+.acc-row.active {
+  background: var(--accent-soft);
+}
+.acc-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acc-row-meta {
+  font-size: 10.5px;
+  color: var(--fg-3);
+  flex: none;
+}
+.acc-row-del {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .13s, background .13s, color .13s;
+}
+.acc-row:hover .acc-row-del {
+  opacity: 1;
+}
+.acc-row-del:hover {
+  background: var(--err-soft);
+  color: var(--err);
+}
+.acc-menu-foot {
+  display: flex;
+  gap: 6px;
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+.acc-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color .15s;
+}
+.acc-input:focus {
+  border-color: var(--accent-line);
+}
+.acc-btn {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-family: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s;
+}
+.acc-btn:hover {
+  background: var(--accent-line);
+}
+
+/* ---------------------------------------------------------- 主区 */
+.home-main {
+  /* 容器查询锚点：mode-grid 等栅格按 .home-main 实宽决定列数，而不是窗口宽度。
+     窗口下限 1100px（main.js WINDOW_MIN），原来的 @media (max-width:760px) 永远不触发；
+     改成容器查询后，若将来放宽下限或 home 出现在子窗口，列数会正确跟随。 */
+  container-type: inline-size;
+  container-name: homemain;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 34px 40px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 26px;
+}
+/*
+ * 内容宽度上限。
+ *
+ * 不设上限时，2560 宽的屏上两张模式卡各占 1231px —— 卡里就三行字，
+ * 剩下全是空气，看着像没做完。定一个阅读宽度，宽屏居中，窄屏自然铺满。
+ */
+.home-hero,
+.mode-grid,
+.home-recent {
+  width: 100%;
+  max-width: 1180px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.home-hero {
+  flex: none;
+  /* 标在左、字在右：名字整体右移，和标题栏里那枚小标形成同一套视觉秩序 */
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+/* 放大版标：位图（renderer/logo/mark-76.png，由 logo.js 按 dpr 挑档填进来）。
+   76px 是显示尺寸；源图按 76 与 128 各出一张，150% 缩放下取 128 那张。
+   不给它加 filter / drop-shadow —— 原图本身就带柔光，补阴影会在浅底上泛灰边。 */
+.home-hero .hero-mark {
+  width: 76px;
+  height: 76px;
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+.home-hero .hero-mark img {
+  width: 76px;
+  height: 76px;
+  display: block;
+}
+.home-hero .hero-text {
+  min-width: 0;
+}
+.home-title {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  color: var(--fg);
+}
+.home-sub {
+  margin: 7px 0 0;
+  font-size: 13.5px;
+  color: var(--fg-2);
+}
+
+/* ---------------------------------------------------------- 模式卡 */
+.mode-grid {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+/* 内容区 = .home-main 宽 − 80（左右 padding 40×2）。内容区 < 620 时两列每列不足 300px，降单列。 */
+@container homemain (max-width: 700px) {
+  .mode-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .home-main {
+    padding: 24px 20px;
+  }
+}
+
+.mode-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-height: 196px;
+  padding: 20px 22px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--bg-3);
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  color: inherit;
+  transition: border-color .18s, box-shadow .18s, transform .18s;
+  overflow: hidden;
+}
+.mode-card::after {
+  /* 右上角那圈柔光：两个模式用不同色，靠 data-mode 切换 */
+  content: "";
+  position: absolute;
+  top: -70px;
+  right: -70px;
+  width: 190px;
+  height: 190px;
+  border-radius: 50%;
+  opacity: .5;
+  pointer-events: none;
+  transition: opacity .18s;
+}
+.mode-card[data-mode="drama"]::after {
+  background: radial-gradient(circle, var(--accent-soft) 0%, transparent 70%);
+}
+.mode-card[data-mode="novel"]::after {
+  background: radial-gradient(circle, var(--skill-soft) 0%, transparent 70%);
+}
+.mode-card:hover {
+  border-color: var(--line-2);
+  box-shadow: var(--shadow-hover);
+  transform: translateY(-2px);
+}
+.mode-card:hover::after {
+  opacity: .8;
+}
+.mode-card:active {
+  transform: translateY(0);
+}
+.mode-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mode-icon {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  margin-bottom: 14px;
+}
+.mode-card[data-mode="drama"] .mode-icon {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.mode-card[data-mode="novel"] .mode-icon {
+  background: var(--skill-soft);
+  color: var(--skill);
+}
+.mode-icon svg {
+  width: 22px;
+  height: 22px;
+  display: block;
+}
+
+.mode-name {
+  font-size: 17px;
+  font-weight: 680;
+  color: var(--fg);
+  margin: 0 0 5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mode-tagline {
+  font-size: 12.5px;
+  color: var(--fg-2);
+  margin: 0 0 10px;
+}
+.mode-blurb {
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--fg-3);
+  margin: 0;
+  flex: 1 1 auto;
+}
+.mode-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.mode-count {
+  font-size: 11.5px;
+  color: var(--fg-3);
+}
+.mode-enter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 620;
+}
+.mode-card[data-mode="drama"] .mode-enter {
+  color: var(--accent);
+}
+.mode-card[data-mode="novel"] .mode-enter {
+  color: var(--skill);
+}
+.mode-enter svg {
+  width: 13px;
+  height: 13px;
+  transition: transform .18s;
+}
+.mode-card:hover .mode-enter svg {
+  transform: translateX(3px);
+}
+.mode-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--mat);
+  color: var(--fg-2);
+}
+
+/* ---------------------------------------------------------- 最近作品 */
+.home-recent {
+  flex: none;
+}
+.recent-head {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  margin-bottom: 11px;
+}
+.recent-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--fg);
+}
+.recent-count {
+  font-size: 11.5px;
+  color: var(--fg-3);
+}
+.recent-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(216px, 1fr));
+  gap: 10px;
+}
+.recent-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-3);
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  color: inherit;
+  transition: border-color .15s, box-shadow .15s;
+}
+.recent-item:hover {
+  border-color: var(--line-2);
+  box-shadow: var(--shadow);
+}
+.recent-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.recent-mode {
+  flex: none;
+  font-size: 10px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+.recent-mode.drama {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.recent-mode.novel {
+  background: var(--skill-soft);
+  color: var(--skill);
+}
+.recent-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recent-item-meta {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+
+/* 页脚已移除：品牌在标题栏，数据目录属于排查信息，不该占主页最下面一行。 */
+
+/* ---------------------------------------------------------- 主页四周藤蔓
+ *
+ * 用户原话：「主页太单调了，在四周加一点藤蔓装饰，尤其是左下、右下、中下位置，
+ * 空白的地方最多」。
+ *
+ * 所以不是随便撒点花纹，而是照着空白分布来长：三丛（左下、右下、中下）
+ * 各自一团，再加两条极淡的边角藤把上下边缘收住。
+ *
+ * 全部 position:fixed + pointer-events:none + z-index 低于内容，
+ * 不参与布局、不吃点击。颜色用 currentColor 之外的写死绿，
+ * 深色模式换一组 —— 藤蔓是插画，不该跟着强调色变。
+ */
+/* 藤蔓上色：茎描边、叶填充（两种绿交替）、卷须更淡 */
+.home-vines .vine-stem path {
+  stroke: #8CA86A;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.home-vines .vine-tendril path {
+  stroke: #A3BC80;
+  stroke-linecap: round;
+  opacity: .8;
+}
+.home-vines .vine-leaf-a path {
+  fill: #A6C07E;
+  opacity: .95;
+}
+.home-vines .vine-leaf-b path {
+  fill: #93B06A;
+  opacity: .95;
+}
+html[data-theme="dark"] .home-vines .vine-stem path { stroke: #5E7A44; }
+html[data-theme="dark"] .home-vines .vine-tendril path { stroke: #6D8A50; }
+html[data-theme="dark"] .home-vines .vine-leaf-a path { fill: #6E8C4E; }
+html[data-theme="dark"] .home-vines .vine-leaf-b path { fill: #5F7B42; }
+
+.home-vines {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-base);
+  pointer-events: none;
+  overflow: hidden;
+}
+.home-vines svg {
+  position: absolute;
+  display: block;
+}
+/* 左下 / 右下：与左上右上同一套藤，垂直翻转后从底边长上来，只是范围放大一档 */
+.home-vines .hv-bl {
+  left: -70px;
+  bottom: -56px;
+  width: min(700px, 50vw);
+  height: auto;
+  opacity: .9;
+}
+/* 右下：比左下略小，对称但不镜像（镜像一眼就看出来是复制粘贴） */
+.home-vines .hv-br {
+  right: -80px;
+  bottom: -64px;
+  width: min(670px, 48vw);
+  height: auto;
+  opacity: .86;
+}
+/* 左上 / 右上：只留一点点梢，把画面框住，不抢标题 */
+.home-vines .hv-tl {
+  left: -70px;
+  top: -60px;
+  width: min(430px, 30vw);
+  height: auto;
+  opacity: .46;
+}
+.home-vines .hv-tr {
+  right: -80px;
+  top: -56px;
+  width: min(410px, 28vw);
+  height: auto;
+  opacity: .42;
+}
+/* 角丛两层：后层淡下去当底色，前层正常色 —— 密度靠这两层叠出来。
+   原来中下那条整幅带已经删掉，这里只服务左下 / 右下两个角。 */
+/* 角丛两层：后层淡下去当底色，前层正常色 —— 密度靠这两层叠出来。
+   原来中下那条整幅带已经删掉，这里只服务左下 / 右下两个角。 */
+/* 角丛两层：后层淡下去当底色，前层正常色 —— 密度靠这两层叠出来。
+   原来中下那条整幅带已经删掉，这里只服务左下 / 右下两个角。 */
+/* 花：只在藤上点几朵，粉白两色交替；深色模式下压暗一点，别在白底上跳出来。 */
+.home-vines .vine-flower-a path { fill: #F2C3C7; }
+.home-vines .vine-flower-b path { fill: #FAF0E1; }
+.home-vines .vine-flower-a circle { fill: #EFC98A; }
+.home-vines .vine-flower-b circle { fill: #E3B49C; }
+html[data-theme="dark"] .home-vines .vine-flower-a path { fill: #B4767E; }
+html[data-theme="dark"] .home-vines .vine-flower-b path { fill: #C9B79B; }
+html[data-theme="dark"] .home-vines .vine-flower-a circle { fill: #B99757; }
+html[data-theme="dark"] .home-vines .vine-flower-b circle { fill: #A6836B; }
+/* 内容要压在藤蔓上面。
+   藤蔓是 z-index:0 的定位元素，会盖住普通流里的块 —— 所以内容自己也要定位。
+   不用负 z-index：那会让藤蔓跑到 .home-main 的背景下面（它没有背景），
+   结果在深色模式下直接看不见。 */
+.home-body .titlebar,
+.home-body .home-main,
+.home-body .home-toast { position: relative; z-index: var(--z-raised); }
+.home-body .home-hero,
+.home-body .mode-grid,
+.home-body .home-recent { position: relative; z-index: var(--z-inset); }
+
+/* ---------------------------------------------------------- 登录引导弹窗 */
+.login-tip {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: grid;
+  place-items: center;
+}
+.lt-mask {
+  position: absolute;
+  inset: 0;
+  background: rgba(38, 28, 20, .28);
+  backdrop-filter: blur(2px);
+  animation: ltFade .26s ease-out both;
+}
+.lt-box {
+  position: relative;
+  width: min(420px, calc(100vw - 48px));
+  padding: 26px 28px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--bg-3);
+  box-shadow: var(--shadow-pop);
+  text-align: center;
+  animation: ltRise .32s cubic-bezier(.16, 1, .3, 1) both;
+}
+.lt-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 10px;
+}
+.lt-mark img {
+  width: 56px;
+  height: 56px;
+  display: block;
+}
+.lt-title {
+  margin: 0 0 9px;
+  font-size: 17px;
+  font-weight: 680;
+  color: var(--fg);
+}
+.lt-body {
+  margin: 0 0 18px;
+  font-size: 12.5px;
+  line-height: 1.85;
+  color: var(--fg-2);
+}
+.lt-body b { color: var(--fg); font-weight: 650; }
+.lt-actions {
+  display: flex;
+  gap: 9px;
+}
+.lt-btn {
+  flex: 1 1 0;
+  height: 34px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-family: inherit;
+  font-weight: 620;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.lt-btn.primary {
+  border: 1px solid var(--accent-line);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.lt-btn.primary:hover { filter: brightness(1.06); }
+.lt-btn.ghost {
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--fg-2);
+}
+.lt-btn.ghost:hover {
+  border-color: var(--line);
+  color: var(--fg);
+  background: var(--bg);
+}
+.lt-foot {
+  margin: 12px 0 0;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+@keyframes ltFade {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes ltRise {
+  from { opacity: 0; transform: translateY(12px) scale(.97); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* ---------------------------------------------------------- toast */
+.home-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  max-width: 520px;
+  padding: 9px 16px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-3);
+  color: var(--fg);
+  font-size: 12.5px;
+  box-shadow: var(--shadow-pop);
+}
+.home-toast.error {
+  border-color: var(--err-soft);
+  color: var(--err);
+}
+
+/* ---------------------------------------------------------------- 真账号（2026-12-01） */
+
+.acc-dot.remote {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+
+.acc-menu {
+  width: 296px;
+  max-height: calc(100vh - 60px);
+  overflow-y: auto;
+}
+
+.acc-menu-head.slim {
+  padding-top: 2px;
+}
+
+.acc-guest {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 2px 2px 4px;
+}
+
+.acc-guest-txt {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.75;
+  color: var(--fg-3);
+}
+
+.acc-user {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 2px 2px 4px;
+}
+
+.acc-who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.acc-avatar {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.acc-who-txt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.acc-who-txt b {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.acc-who-txt span {
+  font-size: 11px;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acc-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.acc-actions .acc-btn {
+  flex: 1 1 0;
+}
+
+.acc-btn.ghost {
+  border-color: var(--line-2);
+  background: var(--bg-3);
+  color: var(--fg-2);
+}
+
+.acc-btn.ghost:hover {
+  border-color: var(--err-soft);
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.acc-btn.wide {
+  width: 100%;
+}
+
+.acc-rename {
+  display: flex;
+  gap: 6px;
+}
+
+.acc-sep {
+  height: 1px;
+  margin: 10px 0 8px;
+  background: var(--line);
+}

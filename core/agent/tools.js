@@ -1,0 +1,2554 @@
+/**
+ * 许愿台 Agent —— 工具表（读取 + 文本写入 + 汇总）。
+ *
+ * 这张表就是 Agent 的"手脚"：表里没有的事它做不到；表里每一件事，
+ * 都是软件界面上本来就能点的那个按钮。所以它按表走完一遍，得到的东西
+ * 跟你自己手点一遍**完全一样**，不会多出另一套数据结构。
+ *
+ * kind 三种：
+ *   read —— 只读，随时可跑，不问人
+ *   text —— 改卡里的文字字段（描述 / 分镜 / 台词 / 章节 / 正文），可回滚
+ *   gen  —— 跑模型出图出视频配音剪辑，慢且花钱，跑之前**必须问人**（tools-gen.js）
+ *
+ * run(ctx, args) 返回 { ok, summary, ... }：summary 是给 Agent 看的一句话结果。
+ * 返回体必须短 —— 它整段进模型上下文。
+ *
+ * 2026-12-01 双模式：表按模式切（toolsForMode）。小说模式**看不到**分镜/出图/剪辑那批工具，
+ * 短剧模式也看不到写正文那批 —— 光靠人设里写「不要用」是拦不住的，模型急起来照样会调。
+ * 所以隔离做在工具解析这一层：toolByName(name, mode) 直接返回 null。
+ */
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { app } from 'electron'
+import * as promptLoader from '../prompt-loader.js'
+import { novelRoot } from '../novel-fs.js'
+import { readProject, writeProject, loadConfig, dataRoot } from '../store.js'
+import {
+  generateShots,
+  patchShotScript,
+  patchShotLines,
+  deleteShots,
+  regenerateShotScript,
+  regenerateShotLines,
+  patchCharacter,
+  patchChapter,
+  selectCardVersion,
+  generateShotImage,
+  generateShotVideo,
+  generateShotAudio,
+} from '../project-flow.js'
+import * as manuscript from '../manuscript.js'
+import * as blueprint from '../blueprint.js'
+import * as threads from '../threads.js'
+import * as library from '../library.js'
+import * as audio from '../audio.js'
+import * as compact from '../compact.js'
+import * as toolOutput from '../tool-output.js'
+import * as memory from '../memory.js'
+import * as nebula from '../nebula.js'
+import { boardLoad, boardAct, boardReseed, boardGenPlan } from '../board/actions.js'
+import { CLOUD_TOOLS } from './tools-cloud.js'
+import { preflightGate } from '../flow/preflight.js'
+import { auditShots } from '../shot-qa.js'
+import { GEN_TOOLS } from './tools-gen.js'
+import { PLUGIN_TOOLS } from './tools-plugin.js'
+import { MAINTAIN_TOOLS } from './tools-maintain.js'
+import { OPS_TOOLS } from './tools-ops.js'
+import { FS_TOOLS } from './tools-fs.js'
+import { listSkills, readSkill } from './skills.js'
+import { listMgStyles, getMgStyle } from '../mg-styles.js'
+import { listEnabledServers, serverTools, serverCall, serverResources, serverRead } from '../mcp/servers.js'
+import { flowCall as flowBridgeCall, FLOW_ACTIONS } from '../flow/bridge.js'
+import { CAP_TOOLS } from '../dsh-lite/tools.js'
+import { disabledToolNames } from '../dsh-lite/registry.js'
+import { readState } from '../dsh-lite/state.js'
+import { isWriteTool } from './policy.js'
+
+const ok = (summary, extra = {}) => ({ ok: true, summary, ...extra })
+const bad = (summary, extra = {}) => ({ ok: false, summary, ...extra })
+
+/** 字段太长就砍掉尾巴 —— Agent 不需要看完整段英文描述，它需要看"有没有、开头像不像"。 */
+const clip = (s, n = 300) => {
+  const t = String(s ?? '').trim()
+  return t.length > n ? `${t.slice(0, n)}…（共 ${t.length} 字）` : t
+}
+
+/* 提示词模板工具共用：语言/层只认设置页那几个值，写错就按缺省走。 */
+const PROMPT_LANGS = ['zh-CN', 'en-US']
+const promptLangOf = (a) => {
+  const L = String(a?.lang || a?.language || 'zh-CN')
+  return PROMPT_LANGS.includes(L) ? L : 'zh-CN'
+}
+const promptScopeOf = (a) => (String(a?.scope || 'user') === 'project' ? 'project' : 'user')
+const withPromptRootsForAgent = (projectId) => {
+  promptLoader.setPromptRoots({
+    userDir: path.join(app.getPath('userData'), 'prompts'),
+    projectDir: projectId ? path.join(novelRoot(String(projectId)), '提示词') : '',
+  })
+}
+
+/** 这一镜的脚本数据（shoth 顶层字段 + script 最新版 data 的合并视图）。 */
+function scriptData(shot) {
+  const v = shot?.script?.versions?.[(shot.script.current ?? 1) - 1]
+  return v?.data ?? {}
+}
+
+/** 分镜某个字段可能躺在顶层，也可能躺在 script 里，两处都找。 */
+function field(shot, key) {
+  const v = shot?.[key]
+  if (v !== undefined && v !== null && v !== '') return v
+  return scriptData(shot)?.[key]
+}
+
+const pickChapter = (p, key) => {
+  const chs = p?.chapters ?? []
+  if (!key) return chs[0]
+  const k = String(key)
+  return chs.find((c) => c.id === k || c.name === k || String(c.name || '').includes(k)) || null
+}
+
+const findChar = (p, key) =>
+  (p?.characters ?? []).find((c) => c.id === key || c.name === key || (c.aliases ?? []).includes(key)) || null
+
+const shotHas = (s, kind) => Boolean(s?.[kind]?.versions?.length)
+
+/** 「这一镜现在长什么样」—— 给 Agent 看的一行摘要。 */
+function shotLine(s) {
+  const lines = (s.lines ?? [])
+    .map((l) => `${l.who}：${clip(l.text, 26)}`)
+    .join(' / ')
+  const flags = [
+    shotHas(s, 'image') ? `图v${s.image.versions.length}` : '无图',
+    shotHas(s, 'video') ? `视频v${s.video.versions.length}` : '无视频',
+    shotHas(s, 'audio') ? '有配音' : '无配音',
+  ].join('·')
+  return `${s.id}｜${s.duration ?? '?'}s｜${s.shotSize || '—'}｜${flags}｜${lines || '（无台词）'}`
+}
+
+/** 「镜号区间」过滤：'C01-S24' 到 'C01-S29'。 */
+function inRange(id, from, to) {
+  if (from && id < from) return false
+  if (to && id > to) return false
+  return true
+}
+
+// =================================================================== 读取类
+
+/**
+ * 手册分两层，和 prompt-loader 一致：
+ *   · 用户层 `<userData>/prompts/agent-manual.md` —— 可写，remember 写这里；
+ *   · 内置层 `prompts/agent-manual.md`（安装包内）—— 只读，用户层不存在时才读。
+ *
+ * 为什么不能只留一层：打包成 asar 之后内置层在只读虚拟文件系统里，
+ * 原来「直接往 prompts/agent-manual.md 追加」在安装版上必然写失败
+ * —— Agent 每记一条经验都会拿到「手册写不进去」。
+ */
+const MANUAL_BUILTIN = path.join(promptLoader.promptDir(), 'agent-manual.md')
+function manualUserFile() {
+  // prompt-loader 的 userDir 由 main.js 注入；没注入时退回 electron 的 userData。
+  const injected = promptLoader.promptRoots()?.userDir
+  const base = injected || path.join(app.getPath('userData'), 'prompts')
+  return path.join(base, 'agent-manual.md')
+}
+/** 读手册：用户层优先，没有就读内置层。 */
+async function readManual() {
+  const user = manualUserFile()
+  try {
+    return { file: user, text: await fs.readFile(user, 'utf8'), layer: 'user' }
+  } catch { /* 落到内置层 */ }
+  try {
+    return { file: MANUAL_BUILTIN, text: await fs.readFile(MANUAL_BUILTIN, 'utf8'), layer: 'builtin' }
+  } catch {
+    return { file: user, text: '', layer: 'none' }
+  }
+}
+const MANUAL_TOPICS = ['分镜', '画风', '服装', '镜头', '参考图', '循环', '配乐']
+
+const READ_TOOLS = [
+  {
+    name: 'read_manual',
+    kind: 'read',
+    label: '读制作手册',
+    desc:
+      '遇到不知道该怎么做的情况，先读这里。手册按主题分节，写的是这个项目真踩过的坑：' +
+      '分镜怎么切才不像 PPT、画风为什么会分裂、洗澡的戏为什么还穿着外套、参考图为什么带错年龄、' +
+      '工具反复失败怎么脱身、配乐什么时候该加。不传 topic 就返回目录。',
+    params: { topic: '主题：分镜 / 画风 / 服装 / 镜头 / 参考图 / 循环 / 配乐。不传则返回目录' },
+    run: async (ctx, a) => {
+      const got = await readManual()
+      const md = got.text
+      if (!md) {
+        return bad('没找到 prompts/agent-manual.md')
+      }
+      const topic = String(a?.topic ?? '').trim()
+      if (!topic) {
+        return ok('手册目录（带 topic 读具体一节）', {
+          topics: MANUAL_TOPICS,
+          hint: '例如 read_manual({topic:"画风"})',
+        })
+      }
+      const sec = md
+        .split(/^## /m)
+        .slice(1)
+        .find((s) => s.split('\n')[0].trim().includes(topic))
+      if (!sec) return bad(`手册里没有「${topic}」这一节。可选：${MANUAL_TOPICS.join(' / ')}`)
+      return ok(`手册 · ${sec.split('\n')[0].trim()}`, { text: sec.slice(0, 2600) })
+    },
+  },
+  {
+    name: 'remember',
+    kind: 'read', // 只往手册里追加一条，不动项目数据，所以不用停下等人点头
+    label: '记一条经验（只写手册）',
+    desc:
+      '干完一段活，把「下次遇到同类情况该怎么做」追加进项目手册（prompts/agent-manual.md）。' +
+      '写的是**可复用的做法**，不是这一镜的流水账：症状 → 为什么 → 怎么做，两三句话。' +
+      '同一件事别记两遍（拿不准先 read_manual 看一眼）。这就是你的长期记忆 —— 这次的结论留在手册里，下次不用再踩一遍。',
+    params: {
+      topic: '归到哪一节：分镜 / 画风 / 服装 / 镜头 / 参考图 / 循环（新主题也可以，会自动开一节）',
+      lesson: '这条经验本身，两三句话',
+    },
+    run: async (ctx, a) => {
+      const topic = String(a.topic || '').trim() || '杂项'
+      const lesson = String(a.lesson || '').trim()
+      if (!lesson) return bad('没给 lesson —— 要记的那句话呢？')
+      if (lesson.length < 8) return bad('太短了，写清楚「下次该怎么做」，至少一句完整的话。')
+      // 读的时候两层都看（用户层优先），写的时候只写用户层。
+      const got = await readManual()
+      let cur = got.text || '# 漫剧制作手册\n'
+      const sec = `## ${topic}`
+      const today = new Date().toISOString().slice(0, 10)
+      const mark = `\n- （${today} / Agent 记）${lesson}\n`
+      const i = cur.indexOf(sec)
+      let next
+      if (i < 0) {
+        next = `${cur.replace(/\s*$/, '')}\n\n${sec}\n${mark}` // 新主题：自己开一节
+      } else {
+        const j = cur.indexOf('\n## ', i + sec.length) // 插到这一节末尾（下一节之前）
+        next = j < 0 ? `${cur.replace(/\s*$/, '')}\n${mark}` : `${cur.slice(0, j)}${mark}${cur.slice(j)}`
+      }
+      const target = manualUserFile()
+      try {
+        await fs.mkdir(path.dirname(target), { recursive: true })
+        await fs.writeFile(target, next, 'utf8')
+      } catch (e) {
+        return bad(`手册写不进去：${String(e?.message || e).slice(0, 160)}`)
+      }
+      return ok(`记进手册「${topic}」一节了（下次 read_manual({topic:"${topic}"}) 就能读到）。`, {
+        file: target,
+      })
+    },
+  },
+  {
+    name: 'set_progress',
+    kind: 'read', // 只写项目自己的进度字段，不动画面不动产物也不花钱，所以不用停下问
+    label: '记一下进度（断点续跑）',
+    desc:
+      '长活（修一批镜、出一批图、做一整章）开始时记一次，每做完几个镜更新一次，把「在做什么、做到哪、下一步是什么」写进项目里。' +
+      '重启软件或者换人接手时，它会出现在系统提示的【进度】那一行，你就能接着往下干，不用重新翻历史。' +
+      '整段活干完时把它清掉（done = total，note 写「已完成」）。别每改一镜都记一次，一批一记就够。',
+    params: {
+      task: '这次要做的整件事，一句话',
+      done: '已经做完多少（数字）',
+      total: '一共多少（数字，说不准就不填）',
+      note: '具体做到哪了 + 下一步做什么',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const n = (v) => {
+        const x = Number(v)
+        return Number.isFinite(x) ? x : null
+      }
+      const prev = p.agent?.progress ?? {}
+      const prog = {
+        task: String(a.task || prev.task || '').trim(),
+        done: n(a.done) ?? prev.done ?? null,
+        total: n(a.total) ?? prev.total ?? null,
+        note: String(a.note || '').trim(),
+        at: Date.now(),
+      }
+      if (a.clear) {
+        p.agent = { ...(p.agent ?? {}), progress: null }
+        await writeProject(p)
+        return ok('进度已清空 —— 下次接手不会看到旧任务。')
+      }
+      if (!prog.task && !prog.note) return bad('task 和 note 至少给一个，不然记了等于没记。')
+      p.agent = { ...(p.agent ?? {}), progress: prog }
+      await writeProject(p)
+      const cnt = prog.total ? `（${prog.done ?? 0}/${prog.total}）` : prog.done != null ? `（已做 ${prog.done}）` : ''
+      return ok(`进度记下了${cnt}：${prog.task || prog.note}。重启后我会自己看到它。`)
+    },
+  },
+  {
+    name: 'list_skills',
+    kind: 'read',
+    label: '看有哪些 skill',
+    desc:
+      '列出这台机器上装好的 skill（一套套成套的做法，比如怎么拆分镜、怎么写视频提示词、怎么修图）。' +
+      '挑不出工具、或不确定某类活该怎么干时，先看这里，再 read_skill 把那一套读进来照着做。' +
+      '**只看得到当前模式自己那套**：短剧模式读 skills/，小说模式读 skills-novel/，两边不互通。',
+    params: {},
+    run: async (ctx) => {
+      const mode = ctx?.mode || 'drama'
+      const all = await listSkills(mode)
+      const where = mode === 'novel' ? '小说模式（skills-novel/）' : '短剧模式（skills/）'
+      const on = all.filter((s) => s.enabled !== false)
+      if (!on.length) {
+        return bad(
+          all.length
+            ? `${where}装了 ${all.length} 个 skill，但全被停用了。要用哪一个：让用户在设置 → Skill 里打开。`
+            : `${where}一个 skill 都没装（找不到项目的 ${mode === 'novel' ? 'skills-novel/' : 'skills/'}、数据根的 plugins/）`,
+        )
+      }
+      return ok(`能用 ${on.length} 个 skill${all.length > on.length ? `（另有 ${all.length - on.length} 个被停用）` : ''}`, {
+        mode,
+        skills: on.map((s) => ({
+          name: s.name,
+          about: clip(s.description || '（这个 skill 没写 description）', 120),
+          relevent: s.score > 0 ? (mode === 'novel' ? '跟写作有关' : '跟漫剧有关') : '(可能无关)',
+        })),
+        hint: '要看某一个的正文：read_skill({name:"…"})',
+      })
+    },
+  },
+  {
+    name: 'read_skill',
+    kind: 'read',
+    label: '读一套做法',
+    desc:
+      '把一个 skill 的正文读进来（里面有步骤、表格、硬规则、现成的模板），然后照它做。' +
+      '**这是「按某套成熟做法干活」的入口**：拆分镜、写角色描述、写视频提示词、配音、修图，都有对应的 skill。' +
+      '名字不确定就先 list_skills。小说模式读不到短剧那套 skill，反过来也一样。',
+    params: { name: 'skill 名字，例如 manju-shot-video-prompt' },
+    run: async (ctx, a) => {
+      const name = String(a?.name ?? a?.skill ?? '').trim()
+      if (!name) return bad('要给名字，例如 read_skill({name:"manju-shot-video-prompt"})')
+      try {
+        const s = await readSkill(name, { mode: ctx?.mode || 'drama' })
+        return ok(`skill · ${s.name}`, {
+          about: clip(s.description, 160),
+          text: s.text,
+        })
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'list_mgstyles',
+    kind: 'read',
+    label: '查动效风格（只在用代码做视频时）',
+    desc:
+      '查「代码动画施工说明」索引 —— 片头 / 转场 / 花字 / 数据动效这类**用代码（Canvas/SVG/CSS/WebGL）做视频**时才用，' +
+      '里面有这套风格怎么动、用什么曲线、多少时长、适合什么情绪。' +
+      '**只在导演明确要求「用代码做视频 / 做片头 / 做转场 / 做花字」时才调它**；平时出图、拆分镜、写正文都不需要，别为了保险先读一遍（很占上下文）。' +
+      '这是独立轴：跟出图画风（project.style）完全无关，读到的内容不许写进 composePrompt、不许写进 project.style。',
+    params: {
+      q: '关键词，例如 粒子 / 字雨 / 转场。不传就返回全部（按系列分组）',
+      series: '系列：AG / M / V / X / CUSTOM。不传=全部',
+    },
+    run: async (ctx, a) => {
+      const q = String(a?.q ?? a?.query ?? '').trim()
+      const series = String(a?.series ?? '').trim()
+      const rows = listMgStyles({ q, series, limit: q ? 12 : 200 })
+      if (!rows.length) {
+        return bad('没有匹配的动效风格' + (q ? '（q=' + q + '）' : '') + '。换个词试试，或不传 q 看全部。')
+      }
+      return ok('动效风格 ' + rows.length + ' 条' + (q ? '（关键词 ' + q + '）' : ''), {
+        note: '这些是代码动画的施工说明，不是出图 tag。要哪一条的正文：read_mgstyle({id:"…"})',
+        styles: rows.map((e) => ({
+          id: e.id,
+          name: e.name,
+          series: e.series,
+          about: clip(e.summary || e.description || '', 60),
+          fit: e.fit || '',
+          custom: e.custom ? '用户自建' : undefined,
+        })),
+      })
+    },
+  },
+  {
+    name: 'read_mgstyle',
+    kind: 'read',
+    label: '读一套动效做法',
+    desc:
+      '把一条动效风格的施工说明原文读进来（中文：画面怎么动、关键帧怎么排、用什么缓动、多少秒、避什么坑），照着写代码。' +
+      '**同样只在「用代码做视频」这条路上用**。名字不确定先 list_mgstyles。',
+    params: { id: '动效风格 id，例如 A1 / M07' },
+    run: async (ctx, a) => {
+      const id = String(a?.id ?? a?.name ?? '').trim()
+      if (!id) return bad('要给 id，例如 read_mgstyle({id:"A1"})')
+      const e = getMgStyle(id)
+      if (!e) return bad('没有「' + id + '」这条动效风格。先 list_mgstyles 看有哪些。')
+      const text = String(e.docText || '').trim()
+      if (!text) {
+        return bad('「' + id + ' ' + e.name + '」只有索引，没有施工说明正文。换一条，或让用户在风格管理里补上。')
+      }
+      return ok('动效风格 · ' + e.id + ' ' + e.name, {
+        series: e.series,
+        fit: e.fit || '',
+        tags: e.tags || [],
+        text: clip(text, 4000),
+        hint: '照它给的节奏和缓动写代码；这是代码动画，不是出图 prompt。',
+      })
+    },
+  },
+  {
+    name: 'project_info',
+    kind: 'read',
+    label: '看项目总览',
+    desc: '看一眼这个项目的整体情况：多少章、多少角色、多少镜头、每个阶段做到哪了。**每次开工第一条**，别猜。',
+    params: {},
+    run: async (ctx) => {
+      const p = await readProject(ctx.projectId)
+      const shots = p.shots ?? []
+      const withImg = shots.filter((s) => shotHas(s, 'image')).length
+      const withVid = shots.filter((s) => shotHas(s, 'video')).length
+      const withAud = shots.filter((s) => shotHas(s, 'audio')).length
+      return ok(
+        `《${p.title}》｜${(p.chapters ?? []).length} 章｜${(p.characters ?? []).length} 个角色｜${shots.length} 个镜头` +
+          `（有图 ${withImg}、有视频 ${withVid}、有配音 ${withAud}）｜风格 ${p.style}｜画幅 ${p.aspectRatio}｜阶段 ${p.stage}`,
+        {
+          project: {
+            id: p.id, title: p.title, chapters: (p.chapters ?? []).length,
+            characters: (p.characters ?? []).length, shots: shots.length,
+            style: p.style, aspectRatio: p.aspectRatio, stage: p.stage,
+            images: withImg, videos: withVid, audios: withAud,
+          },
+        },
+      )
+    },
+  },
+  {
+    name: 'list_chapters',
+    kind: 'read',
+    label: '列章节',
+    desc:
+      '列出所有章节：id、名字、正文多少字、已经拆了多少镜。想处理哪一章先看这里。' +
+      '（小说模式里正文存在 章节/*.md，进度用 list_manuscript 看更准。）',
+    params: { limit: '最多列几章，默认 30（章节多的时候用 offset 翻页）', offset: '从第几章开始，默认 0' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const all = p.chapters ?? []
+      const off = Number(a.offset) || 0
+      const lim = Number(a.limit) || 30
+      const novel = ctx?.mode === 'novel'
+      const rows = []
+      for (const c of all.slice(off, off + lim)) {
+        // 小说模式的正文在 章节/*.md，不在卡上 —— 卡上的 source 永远是空的，
+        // 直接拿它判断会告诉模型「没正文」，然后它就会去写一遍覆盖掉作者的稿子。
+        const onDisk = novel ? manuscript.hasChapterText(ctx.projectId, c.id) : Boolean(String(c.source || '').trim())
+        const chars = novel ? c.chars || 0 : c.chars || String(c.source || '').length
+        rows.push(
+          `${c.id}｜${c.name}｜${chars} 字｜${(c.shotIds ?? []).length} 镜｜${onDisk ? '有正文' : '**没正文**'}`,
+        )
+      }
+      return ok(`共 ${all.length} 章，这是第 ${off + 1}-${Math.min(off + lim, all.length)} 章`, {
+        chapters: rows, total: all.length, nextOffset: off + lim < all.length ? off + lim : null,
+      })
+    },
+  },
+  {
+    name: 'read_chapter',
+    kind: 'read',
+    label: '读一章正文',
+    desc:
+      '读一章的正文全文。拆角色、拆分镜、写台词都要先读它。正文很长时会截断并告诉你总字数。' +
+      '（小说模式里读的是 章节/*.md 的手稿，等价于 read_manuscript。）',
+    params: { chapter: '章节 id（如 C01）或名字；不传 = 第一章' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      // 章可以不传（默认第一章），也可以叫 chapterId / ch / chapterName
+      const ref = a.chapter ?? a.chapterId ?? a.ch ?? a.chapterName ?? a.id
+      const ch = pickChapter(p, ref)
+      if (!ch) return bad(`找不到这一章：${ref ?? '（没给章）'}。传章名或章 id，不传就写第一章。`)
+      // 双模式：小说项目的正文在磁盘上，短剧项目在卡上的 source 里。
+      // 走错来源的后果不是「读不到」，是「读到空的然后重写一遍」，把作者的稿子盖掉。
+      const novel = ctx?.mode === 'novel'
+      const src = novel
+        ? String(manuscript.readChapterText(ctx.projectId, ch.id) || '').trim()
+        : String(ch.source || '').trim()
+      if (!src) return bad(`「${ch.name}」还没有正文`)
+      return ok(`读完了「${ch.name}」，正文 ${src.length} 字`, {
+        chapter: { id: ch.id, name: ch.name, chars: src.length, shots: (ch.shotIds ?? []).length },
+        text: src.length > 8000 ? `${src.slice(0, 8000)}\n\n（后面还有 ${src.length - 8000} 字，太长没全给。需要继续读请说要哪一段。）` : src,
+      })
+    },
+  },
+  {
+    name: 'list_characters',
+    kind: 'read',
+    label: '列角色',
+    desc: '列出角色卡：id、名字、形态、有没有外貌描述、有没有图、有没有音色。拆完角色、出图前先看这张表。',
+    params: { withDetail: 'true = 连外貌描述的开头一起给（默认只给状态）' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const rows = (p.characters ?? []).map((c) => {
+        const hasFace = Boolean(String(c.faceEn || c.face || '').trim())
+        const hasImg = Boolean(c.image?.versions?.length)
+        const hasVoice = Boolean(String(c.voiceProfile?.voice || c.voiceProfile?.desc || c.voiceSample?.file || '').trim())
+        const base = `${c.id}｜${c.name}${c.formLabel || c.form ? `（${c.formLabel || c.form}）` : ''}｜${c.role || '—'}｜外貌描述 ${hasFace ? '有' : '**无**'}｜图 ${hasImg ? '有' : '**无**'}｜音色 ${hasVoice ? '有' : '**无**'}`
+        if (!a.withDetail) return base
+        return `${base}\n    脸：${clip(c.faceEn || c.face, 120)}\n    体型：${clip(c.look || c.lookEn, 90)}`
+      })
+      return ok(`共 ${(p.characters ?? []).length} 个角色`, { characters: rows })
+    },
+  },
+  {
+    name: 'read_character',
+    kind: 'read',
+    label: '读一个角色',
+    desc: '读一个角色的全部设定：外貌（中文/英文）、体型、服装、音色、展示图描述、形态。改描述前先读。',
+    params: { character: '角色名或 id' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const c = findChar(p, a.character ?? a.name)
+      if (!c) return bad(`没有这个角色：${a.character ?? a.name}`)
+      return ok(`读到「${c.name}」`, {
+        character: {
+          id: c.id, name: c.name, form: c.formLabel || c.form || '', role: c.role || '',
+          face: clip(c.face, 400), faceEn: clip(c.faceEn, 400),
+          frame: clip(c.frame, 400), frameEn: clip(c.frameEn, 400),
+          look: clip(c.look, 300), lookEn: clip(c.lookEn, 300),
+          identity: clip(c.identity, 300), identityEn: clip(c.identityEn, 300),
+          formDelta: clip(c.formDelta, 300), formDeltaEn: clip(c.formDeltaEn, 300),
+          outfit: clip(c.outfit, 200), appearance: clip(c.appearance, 200),
+          personality: clip(c.personality, 200), speakingStyle: clip(c.speakingStyle, 200),
+          voiceProfile: c.voiceProfile ?? null,
+          showcaseZh: clip(c.showcaseZh, 300), showcaseEn: clip(c.showcaseEn, 300),
+          forms: (p.characters ?? []).filter((x) => x.identityFrom === c.id || x.id === c.identityFrom).map((x) => x.id),
+          hasImage: Boolean(c.image?.versions?.length),
+        },
+      })
+    },
+  },
+  {
+    name: 'list_shots',
+    kind: 'read',
+    label: '列一章分镜',
+    desc: '列出某一章的分镜表（镜号、时长、景别、有没有图/视频/配音、台词开头）。要看某几镜的细节用 read_shot。**镜头多的章（一百镜以上）一定要用 range 圈一小段**，不然一次全灌进来会看花。',
+    params: {
+      chapter: '章节 id 或名字；不传 = 第一章',
+      range: '镜号区间，例如 "C01-S24" 到 "C01-S30"；给了就只看这一段',
+      from: '区间起点镜号',
+      to: '区间终点镜号',
+      limit: '最多列几镜，默认 40',
+      offset: '从第几镜开始',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const ids = (ch.shotIds ?? []).length
+        ? ch.shotIds
+        : (p.shots ?? []).filter((s) => s.chapterId === ch.id).map((s) => s.id)
+      const all = ids
+        .map((id) => (p.shots ?? []).find((s) => s.id === id))
+        .filter(Boolean)
+        .filter((s) => inRange(s.id, a.from, a.to))
+      const off = Number(a.offset) || 0
+      const lim = Number(a.limit) || 40
+      const page = all.slice(off, off + lim)
+      return ok(`「${ch.name}」共 ${all.length} 镜，这里是第 ${off + 1}-${Math.min(off + lim, all.length)} 镜`, {
+        shots: page.map(shotLine),
+        total: all.length,
+        nextOffset: off + lim < all.length ? off + lim : null,
+      })
+    },
+  },
+  {
+    name: 'read_shot',
+    kind: 'read',
+    label: '读一个镜头的全部字段',
+    desc: '一镜的完整信息：画面中文/英文描述、视频提示词、台词、有谁、场景、时长、有哪些版本。改这一镜之前先读它。',
+    params: { shotId: '镜号，例如 C01-S24e' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const s = (p.shots ?? []).find((x) => x.id === a.shotId)
+      if (!s) return bad(`没有这一镜：${a.shotId}`)
+      return ok(`读到 ${s.id}`, {
+        shot: {
+          id: s.id, name: s.name || '', duration: s.duration, shotSize: s.shotSize || '',
+          cameraMove: s.cameraMove || '', sceneKey: field(s, 'sceneKey') || '',
+          refCharacters: s.refCharacters ?? [],
+          visualZh: clip(s.visualZh, 600), visualEn: clip(s.visualEn, 800),
+          videoPromptZh: clip(s.videoPromptZh, 600), sfx: clip(s.sfx, 120), transition: clip(s.transition, 80),
+          lines: s.lines ?? [],
+          versions: {
+            image: s.image?.versions?.length ?? 0, video: s.video?.versions?.length ?? 0, audio: s.audio?.versions?.length ?? 0,
+          },
+        },
+      })
+    },
+  },
+  {
+    name: 'audit_chapter',
+    kind: 'read',
+    label: '体检一章分镜',
+    desc: '把这一章的分镜过一遍体检：描述太薄、缺字段、台词撞车、连续性锚不齐这类硬伤，加上四条漫剧专有的规则（画风会不会分裂、衣服有没有穿错场景、物件特写比例、参考图年龄对不对）。**改完一批就要跑一次**。',
+    params: { chapter: '章节 id 或名字；不传 = 第一章' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const shots = (ch.shotIds ?? []).map((id) => (p.shots ?? []).find((s) => s.id === id)).filter(Boolean)
+      const rep = auditShots(shots)
+      const extra = flowRules(shots, p)
+      const row = (r) => `${r.shot}｜${r.code}｜${r.detail}`
+      // 硬伤一条不落地全给它（它就是拿这个干活）；偏软只给前 20 条，免得把上下文挤满。
+      const rows = [...rep.hard, ...rep.soft.slice(0, 20)].map(row)
+      return ok(
+        `「${ch.name}」${shots.length} 镜体检完：${rep.hard.length} 条硬伤、${rep.soft.length} 条偏软、${extra.length} 条漫剧规则提醒`,
+        {
+          problems: rows,
+          more: rep.soft.length > 20 ? `（偏软问题另有 ${rep.soft.length - 20} 条没列）` : '',
+          rules: extra.slice(0, 14),
+        },
+      )
+    },
+  },
+]
+
+/**
+ * 四条漫剧专有规则 —— 这几条是从这次第一章翻车里总结出来的，不是通用校验。
+ * 它们检查的是"这一镜出图会不会出岔"，跟描述写得好不好是两回事。
+ */
+function flowRules(shots, p) {
+  const out = []
+  const chars = p.characters ?? []
+  // 默认形态不是本人该有的年龄的角色：吃参考图会把错年龄带进画面
+  const ageTrap = { 老张: '默认形态是 22 岁青年，这一镜演的是五十多岁的张叔' }
+  const costume = /(zip-up hoodie|crew-neck t-shirt|jeans|canvas sneakers)/i
+  const bathScene = /bathroom|浴室|卧|bedroom/i
+
+  for (const s of shots) {
+    const sd = scriptData(s)
+    const scene = String(field(s, 'sceneKey') || '')
+    const zh = `${s.visualZh || ''}`
+    const en = String(s.visualEn || '')
+    const refs = s.refCharacters ?? []
+
+    // ① 有人物但没吃参考图的镜：画风跟项目风格跑，会和吃了参考图的镜分裂
+    if (!refs.length && /boy|girl|man|woman|他|她|沈月|老张|刘爱萍/.test(en + zh) && !/no people|nobody/i.test(en)) {
+      out.push(`${s.id}：像是有人物却没挂参考图 —— 这镜的画风会跟吃了参考图的镜不一样，要么挂上 refCharacters，要么明确写成纯物件镜。`)
+    }
+    // ② 浴室/卧室里还穿着外出那套衣服
+    if (bathScene.test(scene) || /洗澡|淋浴|shower|浴室/.test(zh + en)) {
+      if (costume.test(en)) out.push(`${s.id}：浴室戏里还穿着外套/T恤/牛仔裤（服装串没按场景换掉），出图会是"穿着外套洗澡"。`)
+    }
+    // ③ 物件特写没约束比例，容易画得比实际大得多
+    if (!refs.length && /特写|close-up/i.test(`${s.shotSize || ''}${zh}`) && !/真实大小|actual size|比例/.test(zh + en)) {
+      out.push(`${s.id}：物件特写没写比例约束，出图容易画得比实物大很多（上一章手表画得比车还大）。`)
+    }
+    // ④ 挂了年龄不对的参考图
+    for (const r of refs) {
+      if (ageTrap[r]) out.push(`${s.id}：挂了「${r}」的参考图，但${ageTrap[r]} —— 吃参考图会画成错年龄。这镜要么清掉 refCharacters、靠文字写年龄，要么先给这个角色建一个对年龄的形态卡。`)
+    }
+    void chars
+  }
+  return out
+}
+
+// =================================================================== 文本写入
+const WRITE_TOOLS = [
+  {
+    name: 'plan_shots',
+    kind: 'text',
+    label: '拆分镜（这一章）',
+    desc: '按这一章的正文拆镜头。这一步产出镜号、时长、景别、画面描述、台词 —— **拆多细直接决定成片像不像漫剧**：按场景粗切（一章四十来镜）剪出来像 PPT，按"一句台词 / 一个动作 / 一次信息转折"切（两千多字落在一百镜上下）才有戏。extra 可以写补充要求。',
+    params: {
+      chapter: '章节 id 或名字；不传 = 第一章',
+      extra: '可选，补充要求，例如「对白一律正反打，不要合并成一镜」',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const before = (ch.shotIds ?? []).length
+      const r = await generateShots(ctx.projectId, {
+        chapterId: ch.id,
+        extra: a.extra || '',
+        onProgress: (e) => ctx?.onProgress?.(e),
+      })
+      const p2 = await readProject(ctx.projectId)
+      const after = ((p2.chapters ?? []).find((c) => c.id === ch.id)?.shotIds ?? []).length
+      return ok(`「${ch.name}」分镜拆完：${before} → ${after} 镜`, { added: after - before, total: after, result: r })
+    },
+  },
+  {
+    name: 'write_shot',
+    kind: 'text',
+    label: '改一个镜头的字段',
+    desc: '改单镜的字段。常用：visualZh（中文画面描述）、visualEn（英文出图提示词，**改画面就是改它**）、videoPromptZh（视频提示词）、duration、shotSize、name、lines。写完记得重出图才看得到效果。',
+    params: {
+      shotId: '镜号',
+      patch: '要改的字段对象，例如 {"visualZh":"...","visualEn":"...","duration":4}',
+    },
+    run: async (ctx, a) => {
+      const shotId = a.shotId
+      const patch = a.patch && typeof a.patch === 'object' ? { ...a.patch } : null
+      if (!shotId || !patch) return bad('要给 shotId 和 patch')
+      const en = patch.visualEn
+      delete patch.visualEn
+      if (Object.keys(patch).length) await patchShotScript(ctx.projectId, shotId, patch)
+      if (en !== undefined) await writeVisualEn(ctx.projectId, shotId, String(en))
+      return ok(`已改 ${shotId}：${Object.keys(a.patch).join('、')}`)
+    },
+  },
+  {
+    name: 'write_shot_lines',
+    kind: 'text',
+    label: '改一个镜头的台词',
+    desc: '整段替换这一镜的台词。条目形如 {"who":"沈月","text":"...","emotion":"平静"}。who 必须是角色卡里的名字 —— 配音按 who 分音色，写错名字会念成别人的声音。没有台词的镜头给空数组。',
+    params: {
+      shotId: '镜号',
+      lines: '台词数组',
+    },
+    run: async (ctx, a) => {
+      if (!a.shotId || !Array.isArray(a.lines)) return bad('要给 shotId 和 lines 数组')
+      await patchShotLines(ctx.projectId, a.shotId, a.lines)
+      return ok(`已改 ${a.shotId} 的台词，共 ${a.lines.length} 条`)
+    },
+  },
+  {
+    name: 'set_shot_ref',
+    kind: 'text',
+    label: '设定这一镜画面里有谁',
+    desc: '**这条比提示词管用得多**：画面里有几个人、是谁，由这一格决定，提示词里写 solo 也压不住。两个参数是两件事，别混：characters = 这一镜画面里有谁；refs = 这一镜**吃谁的参考图**（不给就默认跟 characters 一样）。**年龄不对时，characters 照写人名、refs 给空数组**：比如五十多岁的张叔，画面里明明有人，但不吃他 22 岁那张脸（改在 visualEn 里用文字写年龄）。只有真的要一个纯空镜（画面里没有任何人）时，才两组都给空数组。',
+    params: {
+      shotId: '镜号',
+      characters: '画面里有谁，角色名数组，例如 ["沈月","老张"]；空数组 = 画面里没有人',
+      refs: '吃谁的参考图，角色名数组；省略 = 跟 characters 一样；给 [] = 画面里有人但不吃任何参考图',
+    },
+    run: async (ctx, a) => {
+      const names = (a.characters ?? []).map(String).filter(Boolean)
+      const refs = a.refs === undefined ? names : (a.refs ?? []).map(String).filter(Boolean)
+      const p = await readProject(ctx.projectId)
+      const s = (p.shots ?? []).find((x) => x.id === a.shotId)
+      if (!s) return bad(`没有这一镜：${a.shotId}`)
+      const known = new Set((p.characters ?? []).map((c) => c.name))
+      const unknown = [...names, ...refs].filter((n) => !known.has(n))
+      if (unknown.length) return bad(`这几个名字不在角色表里：${[...new Set(unknown)].join('、')}（先建卡或改名字）`)
+      s.people = names // 画面里有谁 —— peopleLock 看这个
+      s.refCharacters = refs // 吃谁的参考图 —— 出图看这个
+      const v = s.script?.versions?.[(s.script.current ?? 1) - 1]
+      if (v?.data) {
+        v.data.people = names
+        v.data.refCharacters = refs
+      }
+      await writeProject(p)
+      return ok(
+        `${a.shotId}：画面里 ${names.length ? names.join('、') : '没有人（空镜）'}；吃参考图 ${refs.length ? refs.join('、') : '（不吃，长相全靠 visualEn 的文字描述）'}`,
+      )
+    },
+  },
+  {
+    name: 'regen_shot_script',
+    kind: 'text',
+    label: '重写一镜的描述',
+    desc: '按原文重写这一镜的画面描述（不是手改，是让模型照原文重出一遍）。note 写"哪里不对、要往哪儿改"，例如「不要画成正面站姿，要背影」。',
+    params: { shotId: '镜号', note: '可选，补充要求' },
+    run: async (ctx, a) => {
+      const r = await regenerateShotScript(ctx.projectId, a.shotId, a.note || '', {
+        onProgress: (e) => ctx?.onProgress?.(e),
+      })
+      return ok(`已重写 ${a.shotId} 的描述`, { result: r })
+    },
+  },
+  {
+    name: 'regen_shot_lines',
+    kind: 'text',
+    label: '重写一镜的台词',
+    desc: '按原文重写这一镜的台词（照抄原文，不许改写）。',
+    params: { shotId: '镜号', note: '可选，补充要求' },
+    run: async (ctx, a) => {
+      const r = await regenerateShotLines(ctx.projectId, a.shotId, a.note || '', {
+        onProgress: (e) => ctx?.onProgress?.(e),
+      })
+      return ok(`已重写 ${a.shotId} 的台词`, { result: r })
+    },
+  },
+  {
+    name: 'write_character',
+    kind: 'text',
+    label: '改角色卡字段',
+    desc: '直接改角色卡的某个字段。常用：faceEn（脸）、lookEn（体型）、formDeltaEn（这张形态的服装/年纪增量）、voiceProfile、showcaseZh。**出图真正吃的是英文那几个字段**，中文只给人看。',
+    params: {
+      character: '角色名或 id',
+      patch: '要改的字段对象',
+    },
+    run: async (ctx, a) => {
+      const p0 = await readProject(ctx.projectId)
+      const c = findChar(p0, a.character ?? a.name)
+      if (!c) return bad(`没有这个角色：${a.character ?? a.name}`)
+      if (!a.patch || typeof a.patch !== 'object') return bad('要给 patch 对象')
+      // 候选模式：只把要改的东西交给界面，不写盘。等作者点「采用」再真改。
+      if (ctx?.candidateMode) {
+        const kv = Object.entries(a.patch).map(([k, v]) => `${k}：${String(v)}`).join('\n')
+        return ok(`候选：改「${c.name}」的 ${Object.keys(a.patch).join('、')}（还没落库）`, {
+          candidate: {
+            kind: 'character',
+            characterId: c.id,
+            characterName: c.name,
+            patch: a.patch,
+            text: kv,
+          },
+        })
+      }
+      await patchCharacter(ctx.projectId, c.id, a.patch)
+      return ok(`已改「${c.name}」：${Object.keys(a.patch).join('、')}`)
+    },
+  },
+  {
+    name: 'patch_chapter',
+    kind: 'text',
+    label: '改章节字段',
+    desc: '改章节卡上的字段（名字、正文、时长等）。改正文要小心：分镜是按正文拆的，正文变了分镜就对不上了。',
+    params: { chapter: '章节 id 或名字', patch: '要改的字段对象' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      if (!a.patch || typeof a.patch !== 'object') return bad('要给 patch 对象')
+      if (ctx?.candidateMode) {
+        const kv = Object.entries(a.patch).map(([k, v]) => `${k}：${String(v)}`).join('\n')
+        return ok(`候选：改「${ch.name}」的 ${Object.keys(a.patch).join('、')}（还没落库）`, {
+          candidate: {
+            kind: 'chapter',
+            chapterId: ch.id,
+            chapterName: ch.name,
+            patch: a.patch,
+            text: kv,
+          },
+        })
+      }
+      await patchChapter(ctx.projectId, ch.id, a.patch)
+      return ok(`已改「${ch.name}」：${Object.keys(a.patch).join('、')}`)
+    },
+  },
+  {
+    name: 'delete_shots',
+    kind: 'text',
+    label: '删镜头',
+    desc: '删掉一个或多个镜头（连带它们的图和视频）。**这条会掉东西**，删之前一定先跟用户确认镜号 —— 真要重拆，通常先用 plan_shots 重拆再看，不要手工删。',
+    params: { shotIds: '镜号数组' },
+    run: async (ctx, a) => {
+      const ids = (a.shotIds ?? []).map(String).filter(Boolean)
+      if (!ids.length) return bad('没给镜号')
+      const r = await deleteShots(ctx.projectId, ids)
+      return ok(`已删 ${ids.length} 个镜头：${ids.join('、')}`, { result: r })
+    },
+  },
+  {
+    name: 'use_version',
+    kind: 'text',
+    label: '回退到某一版',
+    desc: '把某个镜头的图/视频/配音切回之前的某一版（改坏了要退回时用）。先 read_shot 看有几版。',
+    params: { shotId: '镜号', type: 'image / video / audio', version: '第几版（从 1 数）' },
+    run: async (ctx, a) => {
+      const r = await selectCardVersion(ctx.projectId, a.shotId, a.type, Number(a.version))
+      return ok(`${a.shotId} 的 ${a.type} 已切到第 ${a.version} 版`, { result: r })
+    },
+  },
+]
+
+// =================================================================== 小说模式（只有 novel 模式看得见）
+/**
+ * 这批是「写小说」的手脚，短剧模式一张都看不到（见 toolsForMode）。
+ *
+ * 正文存在 <project>/章节/C01.md，不进 project.json —— 理由在 core/manuscript.js 顶部。
+ * 所以这里的工具是「读写文件 + 同步章节卡上的字数」，跟短剧那批「改卡里的字段」不是一回事。
+ */
+const NOVEL_TOOLS = [
+  {
+    name: 'list_prompt_templates',
+    kind: 'read',
+    label: '看提示词模板清单',
+    desc:
+      '列出小说模式那 21 份可编辑提示词模板：键名、名字、分类、现在生效哪一层（内置/我的全局/这本书）。' +
+      '用户说「改一下摘要模板」「看看审稿模板」时，先用这个确认准确键名，别猜。',
+    params: { lang: 'zh-CN 或 en-US，缺省 zh-CN' },
+    run: async (ctx, a) => {
+      withPromptRootsForAgent(ctx.projectId)
+      const lang = promptLangOf(a)
+      const list = promptLoader.listEditableTemplates(lang)
+      return ok(`共 ${list.length} 份可编辑模板（${lang}）`, {
+        lang,
+        templates: list.map((t) => ({
+          key: t.key,
+          name: t.name,
+          desc: t.desc,
+          category: t.category,
+          source: t.source,
+          modifiedUser: t.modifiedUser,
+          modifiedProject: t.modifiedProject,
+          ...(t.error ? { error: t.error } : {}),
+        })),
+        hint: '用 read_prompt_template({key:"..."}) 看某一份的具体内容',
+      })
+    },
+  },
+  {
+    name: 'read_prompt_template',
+    kind: 'read',
+    label: '读一份提示词模板',
+    desc:
+      '读一份提示词模板的三段可改内容：创作角色定位、正文模板、补充创作指导。' +
+      '输出合同由软件锁死，这里看不到也改不了；读到的就是设置页那个模板当前生效的内容。',
+    params: {
+      key: '模板键名，例如 promptNovelSummary；先用 list_prompt_templates 查',
+      lang: 'zh-CN 或 en-US，缺省 zh-CN',
+    },
+    run: async (ctx, a) => {
+      withPromptRootsForAgent(ctx.projectId)
+      const lang = promptLangOf(a)
+      const key = String(a?.key || '').trim()
+      const r = promptLoader.resolveTemplate(key, lang)
+      if (!r?.template) return bad(`没有这份模板：${key || '(空)'}。先用 list_prompt_templates 查准确键名`)
+      const t = r.template
+      return ok(`模板「${t.name}」当前生效：${r.source}`, {
+        key,
+        lang,
+        name: t.name,
+        desc: t.desc,
+        category: t.category,
+        source: r.source,
+        systemRole: t.systemRole,
+        content: t.content,
+        taskGuidance: t.taskGuidance,
+        variables: t.variables,
+        requiredContextVariables: t.requiredContextVariables,
+        systemSuffixLocked: true,
+        ...(r.error ? { error: r.error } : {}),
+      })
+    },
+  },
+  {
+    name: 'write_prompt_template',
+    kind: 'text',
+    label: '改一份提示词模板',
+    desc:
+      '改小说模式提示词模板的三段内容：systemRole（创作角色定位）、content（正文模板）、taskGuidance（补充创作指导）。' +
+      '只传要改的字段，没传的保留原样。scope=user 是「我的全局」，scope=project 是「这本书」。' +
+      '输出合同 systemSuffix 软件锁死，传了也会被拒绝；这条改动跟设置页保存的是同一份文件。',
+    params: {
+      key: '模板键名，先用 list_prompt_templates 查',
+      lang: 'zh-CN 或 en-US，缺省 zh-CN',
+      scope: 'user（我的全局）或 project（这本书），缺省 user',
+      systemRole: '要改的创作角色定位；不传就保留',
+      content: '要改的正文模板（也接受 text 别名）；不传就保留',
+      taskGuidance: '要改的补充创作指导；不传就保留',
+    },
+    run: async (ctx, a) => {
+      withPromptRootsForAgent(ctx.projectId)
+      const lang = promptLangOf(a)
+      const scope = promptScopeOf(a)
+      const key = String(a?.key || '').trim()
+      // 输出合同是 Pagekin 口径的锁：Agent 也不能从这里绕过去。
+      if (a?.systemSuffix !== undefined || a?.outputContract !== undefined) {
+        return bad('输出合同（systemSuffix）由软件锁定，不能通过工具改；只能改角色定位、正文模板、补充创作指导。')
+      }
+      const cur = promptLoader.resolveTemplate(key, lang)
+      if (!cur?.template) return bad(`没有这份模板：${key || '(空)'}。先用 list_prompt_templates 查准确键名`)
+      const has = (f) => Object.prototype.hasOwnProperty.call(a || {}, f) && typeof a[f] === 'string'
+      if (!has('systemRole') && !has('content') && !has('text') && !has('taskGuidance')) {
+        return bad('至少给一项要改的内容：systemRole / content / taskGuidance')
+      }
+      const body = {
+        systemRole: has('systemRole') ? a.systemRole : cur.template.systemRole,
+        content: has('content') ? a.content : has('text') ? a.text : cur.template.content,
+        taskGuidance: has('taskGuidance') ? a.taskGuidance : cur.template.taskGuidance,
+      }
+      const r = promptLoader.writeTemplateText(key, lang, scope, body)
+      if (!r?.ok) return bad(`写模板失败：${r?.error || '未知原因'}`)
+      return ok(`已把「${cur.template.name}」写进${scope === 'project' ? '这本书' : '我的全局'}（${lang}）`, {
+        key,
+        lang,
+        scope,
+        source: cur.source,
+        path: r.path,
+        hint: '设置 → 提示词模板 里能看到同一份改动；恢复可用 reset_prompt_template',
+      })
+    },
+  },
+  {
+    name: 'reset_prompt_template',
+    kind: 'text',
+    label: '恢复一份模板默认',
+    desc:
+      '删掉某一层对模板的覆盖，让它回到下层内容。先删「这本书」，再删「我的全局」，才是彻底恢复内置。' +
+      '跟设置页的「恢复默认」是同一个动作。',
+    params: {
+      key: '模板键名，先用 list_prompt_templates 查',
+      lang: 'zh-CN 或 en-US，缺省 zh-CN',
+      scope: 'user（我的全局）或 project（这本书），缺省 user',
+    },
+    run: async (ctx, a) => {
+      withPromptRootsForAgent(ctx.projectId)
+      const lang = promptLangOf(a)
+      const scope = promptScopeOf(a)
+      const key = String(a?.key || '').trim()
+      const cur = promptLoader.resolveTemplate(key, lang)
+      if (!cur?.template) return bad(`没有这份模板：${key || '(空)'}。先用 list_prompt_templates 查准确键名`)
+      const r = promptLoader.resetTemplateText(key, lang, scope)
+      if (!r?.ok) return bad(`恢复失败：${r?.error || '未知原因'}`)
+      return ok(`已恢复「${cur.template.name}」的${scope === 'project' ? '这本书' : '我的全局'}覆盖（${lang}）`, {
+        key,
+        lang,
+        scope,
+      })
+    },
+  },
+  {
+    name: 'list_manuscript',
+    kind: 'read',
+    label: '看全书进度',
+    desc: '列出每一章：章名、字数、写没写过。开写前先看这个，知道该从哪一章接着写。',
+    params: {},
+    run: async (ctx) => {
+      const r = await manuscript.listManuscript(ctx.projectId)
+      if (!r.count) return bad('这本书还没有章节，先用 add_chapter 建一章')
+      const rows = r.chapters.map(
+        (c) => `${c.id}｜${c.name}｜${c.chars} 字｜${c.chars > 0 ? '写过' : '**还是空的**'}`,
+      )
+      return ok(`共 ${r.count} 章，${r.written} 章有正文，合计 ${r.total} 字`, {
+        chapters: rows,
+        total: r.total,
+        written: r.written,
+      })
+    },
+  },
+  {
+    name: 'read_manuscript',
+    kind: 'read',
+    label: '读一章正文',
+    desc: '把某一章的正文读进来。接着写、改稿、查前后矛盾之前都要先读。正文很长时会截断并告诉你还剩多少字。',
+    params: { chapter: '章节 id（如 C01）或章名；不传 = 第一章' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const text = manuscript.readChapterText(ctx.projectId, ch.id)
+      if (!text.trim()) return bad(`「${ch.name}」还是空的，还没写`)
+      const st = manuscript.chapterStats(text)
+      return ok(`读完了「${ch.name}」，${st.chars} 字`, {
+        chapter: { id: ch.id, name: ch.name, chars: st.chars, paragraphs: st.paragraphs, dialogue: st.dialogue },
+        text:
+          text.length > 9000
+            ? `${text.slice(0, 9000)}\n\n（后面还有 ${text.length - 9000} 字没给。要看后半段，说清楚要哪一段。）`
+            : text,
+      })
+    },
+  },
+  {
+    name: 'write_manuscript',
+    kind: 'text',
+    label: '写一章正文',
+    desc:
+      '把一章的正文整篇写进去（**整章覆盖**，不是追加）。写完字数会自动刷到章节卡上。' +
+      '要接着往下写就先 read_manuscript 读出已有内容，拼上新写的，再整篇写回。' +
+      '一次只写一章，写完停下来让作者看。',
+    params: {
+      chapter: '章节 id 或章名',
+      text: '这一章的完整正文（Markdown 纯文本，段落之间空一行）',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const text = String(a.text ?? '')
+      if (!text.trim()) return bad('正文是空的，没写')
+      if (ctx?.candidateMode) {
+        const n = text.trim().split(/\n\s*\n/).filter(Boolean).length
+        return ok(`候选：「${ch.name}」正文 ${text.length} 字（还没落库，等作者点采用）`, {
+          candidate: {
+            kind: 'manuscript',
+            chapterId: ch.id,
+            chapterName: ch.name,
+            text,
+            chars: text.length,
+            paragraphs: n,
+          },
+        })
+      }
+      const r = manuscript.writeChapterText(ctx.projectId, ch.id, text)
+      return ok(`「${ch.name}」写好了：${r.chars} 字，${r.paragraphs} 段，${r.dialogue} 处对话`, {
+        chapter: { id: ch.id, name: ch.name, chars: r.chars },
+      })
+    },
+  },
+  {
+    name: 'add_chapter',
+    kind: 'text',
+    label: '加一章',
+    desc: '在书里新建一章（空稿）。插在某一章后面就传 after。',
+    params: { name: '章名，例如「第 7 章 雨夜」', after: '插在这一章后面（章节 id）；不传 = 加到最后' },
+    run: async (ctx, a) => {
+      const ch = manuscript.addChapter(ctx.projectId, {
+        name: String(a.name ?? ''),
+        afterId: String(a.after ?? ''),
+      })
+      return ok(`加了「${ch.name}」（${ch.id}）`, { chapter: { id: ch.id, name: ch.name } })
+    },
+  },
+  {
+    name: 'patch_chapter_meta',
+    kind: 'text',
+    label: '改章名或概要',
+    desc: '改章节卡上的章名和一句话概要。**不改正文** —— 正文用 write_manuscript。',
+    params: { chapter: '章节 id 或章名', name: '新章名（不改就不传）', summary: '这一章的一句话概要（不改就不传）' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const patch = {}
+      if (a.name !== undefined) patch.name = a.name
+      if (a.summary !== undefined) patch.summary = a.summary
+      if (!Object.keys(patch).length) return bad('没给要改的东西（name / summary 至少给一个）')
+      const r = manuscript.patchChapterMeta(ctx.projectId, ch.id, patch)
+      return ok(`已改「${r.name}」：${Object.keys(patch).join('、')}`)
+    },
+  },
+  {
+    name: 'read_blueprint',
+    kind: 'read',
+    label: '读本章蓝图',
+    desc:
+      '读一章的施工单（八格：作用 / 目的 / 关键事件 / 出场人物 / 关系变化 / 结尾钩子 / 章末状态 / 要回收的伏笔）。' +
+      '**写正文之前先读它** —— 它就是这一章该写成什么样。不传 chapter 就返回全书哪些章已经有蓝图。',
+    params: { chapter: '章节 id 或章名；不传 = 全书概览' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const all = blueprint.readBlueprints(ctx.projectId)
+      if (!a.chapter) {
+        const rows = (p.chapters || []).map(
+          (c) => `${c.id}｜${c.name}｜${blueprint.isFilled(all.byId[c.id]) ? '有蓝图' : '**没填**'}`,
+        )
+        return ok(`共 ${rows.length} 章，${Object.keys(all.byId || {}).length} 章写过蓝图`, { chapters: rows })
+      }
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const bp = all.byId[ch.id]
+      if (!blueprint.isFilled(bp)) return bad(`「${ch.name}」还没有蓝图。可以用 save_blueprint 现写一份再动笔。`)
+      const miss = blueprint.missingRequired(bp)
+      return ok(`「${ch.name}」的蓝图${miss.length ? `（还缺：${miss.join('、')}）` : ''}`, {
+        chapter: { id: ch.id, name: ch.name },
+        blueprint: Object.fromEntries(blueprint.BLUEPRINT_FIELDS.map((f) => [f.key, String(bp[f.key] || '')])),
+      })
+    },
+  },
+  {
+    name: 'save_blueprint',
+    kind: 'text',
+    label: '写本章蓝图',
+    desc:
+      '把一章的施工单写进蓝图（只写你给了的那几格，其余保持不变）。**结尾钩子必填** —— 读者读完这一段，凭什么翻下一页。' +
+      '写正文前先把它落下来：蓝图是给人看、给模型照着写的，写成正文就晚了。',
+    params: {
+      chapter: '章节 id 或章名；不传 = 第一章',
+      role: '作用：铺垫 / 推进 / 高潮 / 收尾',
+      purpose: '目的：这一章存在的理由（一句话）',
+      keyEvents: '关键事件：一行一件，2–4 件',
+      characters: '出场人物：一行一个',
+      relationships: '关系变化：一行一处，写「谁对谁：从什么变成什么」',
+      hook: '结尾钩子（**必填**）：读完这一段，读者为什么翻下一页',
+      state: '章末状态：这一章结束时，人物在哪、知道了什么、手里有什么',
+      threads: '要回收的伏笔：一行一条（这些名字可以直接同步进线索板）',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const patch = {}
+      // 八格可能在顶层，也可能被包进 fields / blueprint / data —— 顶层优先，容器兜底
+      for (const f of blueprint.BLUEPRINT_FIELDS) {
+        const v = a[f.key] !== undefined
+          ? a[f.key]
+          : a.fields?.[f.key] ?? a.blueprint?.[f.key] ?? a.data?.[f.key]
+        if (v !== undefined && v !== null && String(v).trim() !== '') patch[f.key] = String(v)
+      }
+      if (!Object.keys(patch).length) return bad('八格一个都没给：用法 {"chapter":"第二章","hook":"…","keyEvents":"…"}')
+      const cur = blueprint.readBlueprints(ctx.projectId).byId[ch.id] || {}
+      const miss = blueprint.missingRequired({ ...cur, ...patch })
+      if (miss.length) {
+        return bad(`还缺必填的「${miss.join('、')}」：钩子是这一章留人的唯一手段，先想好它`, { missing: miss })
+      }
+      if (ctx?.candidateMode) {
+        const merged = { ...cur, ...patch }
+        const text = blueprint.BLUEPRINT_FIELDS
+          .filter((f) => merged[f.key])
+          .map((f) => `${f.label || f.key}：${merged[f.key]}`)
+          .join('\n')
+        return ok(`候选：「${ch.name}」蓝图 ${Object.keys(patch).length} 格（还没落库）`, {
+          candidate: {
+            kind: 'blueprint',
+            chapterId: ch.id,
+            chapterName: ch.name,
+            patch,
+            text,
+          },
+        })
+      }
+      const r = blueprint.patchBlueprint(ctx.projectId, ch.id, patch)
+      return ok(`「${ch.name}」的蓝图已写（${Object.keys(patch).length} 格）`, {
+        chapter: { id: ch.id, name: ch.name },
+        missing: blueprint.missingRequired(r.blueprint),
+      })
+    },
+  },
+  {
+    name: 'list_threads',
+    kind: 'read',
+    label: '看线索板（伏笔）',
+    desc:
+      '看全书埋了哪些伏笔、各自到第几章该收、现在是本章到期还是已经逾期。' +
+      '**写新一章之前看一遍**：逾期的先收，别一边堆新的。',
+    params: { current: '当前是第几章（章序数字）；不传 = 0，只按已有到期章号判断' },
+    run: async (ctx, a) => {
+      const v = threads.threadsView(ctx.projectId, Number(a.current) || 0)
+      if (!v.items.length) {
+        return bad('线索板还是空的。蓝图里「要回收的伏笔」写完可以同步过来，也可以 plant_thread 直接加。')
+      }
+      const rows = v.items.slice(0, 40).map((t) => {
+        const st = t.stateLabel || t.state || ''
+        return `${t.id}｜${t.name}｜${st}${t.due ? `（第 ${t.due} 章）` : ''}`
+      })
+      return ok(`${v.items.length} 条线索：${v.counts?.overdue || 0} 条逾期、${v.counts?.due || 0} 条本章到期`, {
+        threads: rows,
+        counts: v.counts,
+      })
+    },
+  },
+  {
+    name: 'plant_thread',
+    kind: 'text',
+    label: '埋一条伏笔',
+    desc: '往线索板加一条伏笔：写清它是什么、打算怎么收、第几章该收。**埋了就要记** —— 不记的伏笔等于没埋。',
+    params: {
+      name: '这条线一句话叫什么（例如「那半张药方」）',
+      note: '它是什么、后面打算怎么收',
+      planted: '第几章埋的（章序数字，如 3）',
+      due: '第几章该收（章序数字，如 6）；不传 = 埋下的三章后',
+    },
+    run: async (ctx, a) => {
+      const name = String(a.name || '').trim()
+      if (!name) return bad('先给它起个名字，不然以后没人认得这条线')
+      const planted = Number(a.planted) || 0
+      const due = Number(a.due) || (planted ? planted + 3 : 0)
+      const th = threads.addThread(ctx.projectId, {
+        name,
+        note: String(a.note || ''),
+        planted,
+        due,
+        source: 'agent',
+      })
+      return ok(`记下了「${name}」（${th.id}）${due ? `，第 ${due} 章该收` : ''}`)
+    },
+  },
+  {
+    name: 'search_library',
+    kind: 'read',
+    label: '查资料库',
+    desc:
+      '在自己放进去的资料里搜（其他小说、设定、笔记、访谈）。写涉及细节的段落之前先查，' +
+      '比凭印象编强；引用时照片段里的说法写，别自己改写名词。',
+    params: {
+      query: '要查的词或短句（中文按两字一组切词，别整段贴）',
+      limit: '最多几条，默认 5',
+    },
+    run: async (ctx, a) => {
+      // 模型不同家叫法不同：query / q / keyword / keywords / text 都收。
+      // 只认一种写法时，模型第一次没猜中会反复重试同一个错参数（实测连试三次）。
+      const rawQ = a.query ?? a.q ?? a.keyword ?? a.keywords ?? a.text ?? a.term
+      const q = String(Array.isArray(rawQ) ? rawQ.join(' ') : rawQ ?? '').trim()
+      if (!q) return bad('没拿到关键词：用法 {"query":"枇杷"}（一个词或短句，别整段贴）')
+      const hits = library.search(ctx.projectId, q, Number(a.limit) || 5)
+      if (!hits.length) return bad(`资料库里没有跟「${q}」对得上的。换个说法，或者先让作者放材料进去。`)
+      return ok(`找到 ${hits.length} 条`, {
+        hits: hits.map((h) => ({
+          docId: h.id,
+          title: h.title,
+          // 段号与全文命中数都带上：只给 snippet 的话，模型没法判断「这段是不是通篇在讲」，
+          // 也没法让作者回原文核对（资料库不收录就无法引用）。
+          where: h.where || '',
+          hits: h.hits || 0,
+          snippet: h.snippet,
+        })),
+      })
+    },
+  },
+  {
+    name: 'audit_manuscript',
+    kind: 'read',
+    label: '体检一章',
+    desc:
+      '给一章做基础体检：字数、段落数、对话密度、有没有明显的排版问题（比如整章没有分段、' +
+      '一段超过 600 字、对话全挤在一段里）。**只报数字和硬伤，不评价写得好不好**。',
+    params: { chapter: '章节 id 或章名；不传 = 第一章' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      const text = manuscript.readChapterText(ctx.projectId, ch.id)
+      if (!text.trim()) return bad(`「${ch.name}」还是空的`)
+      const st = manuscript.chapterStats(text)
+      const problems = []
+      if (st.paragraphs <= 1 && st.chars > 200) problems.push('整章没有分段（只有一段）')
+      const paras = text.split(/\r?\n\s*\r?\n/).filter((s) => s.trim())
+      const longPara = paras.find((s) => manuscript.countChars(s) > 600)
+      if (longPara) problems.push(`有一段超过 600 字（开头：${longPara.slice(0, 24)}…）`)
+      if (st.chars > 400 && st.dialogue === 0) problems.push('全章没有一处引号对话（纯叙述）')
+      if (st.chars < 800) problems.push(`这一章只有 ${st.chars} 字，偏短`)
+      return ok(
+        problems.length ? `「${ch.name}」有 ${problems.length} 处硬伤` : `「${ch.name}」没有硬伤`,
+        { stats: st, problems },
+      )
+    },
+  },
+]
+
+/**
+ * 记忆类工具 —— **两个模式都有**，各自读自己那份库（`ctx.mode` 决定）。
+ *
+ * 为什么不是「一个 remember 就够」：
+ *  `remember` 写的是**项目手册**（prompts/agent-manual.md），那是"这一套流程怎么干"，
+ *  跟着代码走、会进 git、是给人看的；而记忆是"我跟这个人合作过什么"，
+ *  跟着人走、不进 git、是给下一轮的自己看的。两者寿命与读者都不同，混在一起会互相污染。
+ *
+ * 为什么不用向量检索：本机不一定有 embedding 服务，而记忆的查询都很短
+ * （「之前定的画风」「记住这个路径」），字面 2-gram + 关键词加权反而更准，且结果确定。
+ * 判据与算法细节见 core/memory.js 文件头。
+ */
+const MEMORY_TOOLS = [
+  {
+    name: 'memory_search',
+    kind: 'read',
+    label: '回忆（跨会话记忆）',
+    desc:
+      '在跨会话记忆里找东西。**每次开新项目、或者用户提到「之前」「上次」「我说过的」时先查这里** —— ' +
+      '它记的是你跟这个人合作过的偏好、纠正、踩过的坑，不是这个项目的代码。' +
+      '字面匹配没命中**不等于没记过**，只说明词不一样：换几个说法再试，或用 memory_list 看全部。' +
+      '星图开着时还会顺带给出「沿关联扩散到、但字面没命中」的条目（spread）—— 那几条是别的项目里' +
+      '真正相关的东西，值得看一眼再决定要不要继续查。',
+    params: {
+      query: '关键词，多给几个角度比给一句长话好（同义词、缩写、中英文都行）',
+    },
+    run: async (ctx, a) => {
+      const q = String(a?.query ?? '').trim()
+      if (!q) return bad('没给 query —— 要查什么？')
+
+      // record:true —— 只有 Agent 真的查了才算「被用到」。设置页的搜索框不传，
+      // 否则人在列表里随便点两下就把「冷数据」全部刷热，体检报告就废了。
+      const r = memory.search(ctx.mode, q, { limit: 12, record: true })
+
+      // 星图那一层：本地字面命中之外，沿关联扩散出来的条目。
+      //
+      // 为什么值得多这一跳：用户问「上次定的画风」时，本地 md 里可能只写着
+      // 「水墨，别上饱和度」，而星图能把「画风」这条和「分镜参考图」那条连起来 ——
+      // 那种相关是字面匹配永远给不出的。星图没开就静默跳过（这不是错误，
+      // 它本来就是个可选的重活），也绝不让它拖慢检索：4 秒硬超时。
+      let spread = []
+      try {
+        // 去重对象是**本地字面已经命中的那几条**，不是「本地库里全部」。
+        // 星图命中里 uid 是它按内容算的哈希，label 才是 md frontmatter 里的 id，
+        // 所以按 label 比（只比 uid 会漏，只比本地全库又会把真正有用的扩散全滤掉）。
+        const shown = new Set(r.items.map((x) => x.id))
+        const nb = await nebula.nebulaGet(ctx.mode, '/recall', { q, limit: 8, hops: 2 }, 4000)
+        spread = (nb?.hits || [])
+          .filter((h) => {
+            const label = String(h.label || '').trim()
+            const uid = String(h.uid || '').trim()
+            if (!label && !uid) return false
+            if (label && shown.has(label)) return false
+            if (label && [...shown].some((id) => id.startsWith(label))) return false
+            return true
+          })
+          .slice(0, 5)
+          .map((h) => ({
+            id: String(h.label || h.uid || ''),
+            ws: h.ws,
+            preview: clip(h.preview, 240),
+            why: h.why,
+          }))
+      } catch {
+        /* 星图没起 / 超时 / 库是空的 —— 都只意味着「这次没有扩散结果」 */
+      }
+
+      if (!r.items.length && !spread.length) return bad(r.note || '没找到')
+
+      const head = r.items.length
+        ? `本地找到 ${r.items.length} 条（库共 ${r.total} 条）`
+        : '本地没命中'
+      const tail = spread.length ? `，星图扩散到 ${spread.length} 条` : ''
+      return ok(head + tail, {
+        items: r.items.map((x) => ({
+          id: x.id.slice(0, 8),
+          level: x.level,
+          topic: x.topic,
+          injected: x.injected,
+          content: clip(x.content, 600),
+        })),
+        spread: spread.length ? spread : undefined,
+        hint:
+          '要看某条的全文与完整 id：memory_list 或直接照 id 取。改/删用 memory_update / memory_forget。' +
+          (spread.length ? ' spread 里那几条是沿关联找到的、不在本地库的字面结果里 —— 它们来自别的项目，当参考，别当结论。' : ''),
+      })
+    },
+  },
+  {
+    name: 'memory_list',
+    kind: 'read',
+    label: '看全部记忆',
+    desc:
+      '列出这个模式的全部记忆（按最近更新）。用于核对「到底记了什么」——' +
+      '记忆是明文 md 文件，用户随时可能自己去翻，别记你不想让它被看见的东西。',
+    params: { limit: '最多几条，默认 20' },
+    run: async (ctx, a) => {
+      const limit = Math.max(1, Math.min(100, Number(a?.limit) || 20))
+      const all = memory.list(ctx.mode)
+      if (!all.length) return ok('这个模式还没有任何记忆', { items: [] })
+      return ok(`共 ${all.length} 条，列出前 ${Math.min(limit, all.length)} 条`, {
+        items: all.slice(0, limit).map((x) => ({
+          id: x.id.slice(0, 8),
+          level: x.level,
+          topic: x.topic,
+          injected: x.injected,
+          keywords: x.keywords,
+          summary: memory.deriveSummary(x.content, 60),
+          updatedAt: x.updatedAt,
+        })),
+      })
+    },
+  },
+  {
+    name: 'memory_save',
+    kind: 'read', // 只往记忆目录写一个 md，不动项目数据、不花钱，所以不用停下等人点头
+    label: '记一条（跨会话）',
+    desc:
+      '把「下次还用得上」的结论记下来，**写进去立刻生效、下一轮就在系统提示里**（如果你给了 injected）。' +
+      '该记：用户的长期偏好与约定、他纠正过你的地方、跨会话仍然成立的坑与路径、判据。' +
+      '不该记：本次任务的临时状态、没验证过的推测、能从代码或文档直接读到的事实（那类记「去哪查」）。' +
+      '一条一件事；**关键词一定要给多角度**（同义词、缩写、中英文），否则将来搜不到它。',
+    params: {
+      content: '记忆正文。第一行会被当成摘要贴进每一轮的提示，所以要写得能独立看懂。',
+      keywords: '关键词数组，多角度（同义词、缩写、中英文）',
+      level: "global（换个项目还成立：偏好/习惯/环境知识）或 project（只对这个项目成立）",
+      topic: '见闻 / 约定 / 坑 / 偏好 / 事实 / 判据 / 规则，可留空',
+      injected: '是否每轮常驻。只给规则、长期约定、判据 —— 这类「没人想起来搜也必须生效」的。事实与案例留检索。',
+    },
+    run: async (ctx, a) => {
+      const content = String(a?.content ?? '').trim()
+      if (!content) return bad('没给 content')
+      const keywords = Array.isArray(a?.keywords)
+        ? a.keywords
+        : String(a?.keywords ?? '')
+            .split(/[,，、\s]+/)
+            .filter(Boolean)
+      try {
+        const rec = memory.save(ctx.mode, {
+          content,
+          keywords,
+          level: a?.level,
+          topic: a?.topic,
+          injected: a?.injected,
+        })
+        return ok(`记下了（${rec.injected ? '常驻，下一轮就在提示里' : '留检索'}）`, {
+          id: rec.id.slice(0, 8),
+          level: rec.level,
+          keywords: rec.keywords,
+        })
+      } catch (e) {
+        return bad(String(e?.message || e).slice(0, 200))
+      }
+    },
+  },
+  {
+    name: 'memory_update',
+    kind: 'text',
+    label: '改一条记忆',
+    desc:
+      '改已有记忆的内容 / 关键词 / 是否常驻。发现某条与实际不符时用它修正（保持生效），' +
+      '不要删了重写 —— 重写会丢掉它的 createdAt 与命中计数，而那正是判断「它还准不准」的依据。',
+    params: {
+      id: '记忆 id（memory_search / memory_list 返回的那个 8 位前缀够用，也可以给全长）',
+      content: '新正文，不传则不改',
+      keywords: '新关键词数组，不传则不改',
+      injected: 'true / false，不传则不改',
+      topic: '新主题，不传则不改',
+    },
+    run: async (ctx, a) => {
+      const id = resolveMemoryId(ctx.mode, a?.id)
+      if (!id) return bad(`找不到这条记忆：${a?.id}。先用 memory_list 看一眼。`)
+      const patch = {}
+      if (a?.content !== undefined) patch.content = String(a.content)
+      if (a?.keywords !== undefined) {
+        patch.keywords = Array.isArray(a.keywords)
+          ? a.keywords
+          : String(a.keywords)
+              .split(/[,，、\s]+/)
+              .filter(Boolean)
+      }
+      if (a?.injected !== undefined) patch.injected = Boolean(a.injected)
+      if (a?.topic !== undefined) patch.topic = String(a.topic)
+      try {
+        const rec = memory.update(ctx.mode, id, patch)
+        return ok('改好了', { id: rec.id.slice(0, 8), injected: rec.injected, keywords: rec.keywords })
+      } catch (e) {
+        return bad(String(e?.message || e).slice(0, 200))
+      }
+    },
+  },
+  {
+    name: 'memory_forget',
+    kind: 'text',
+    label: '删一条记忆',
+    desc:
+      '删掉一条确认没用的记忆。**只在这个模式里生效**（另一个模式的库看不见也删不到）。' +
+      '删了就是删了，没有回收站 —— 明文文件，误删只能重写。',
+    params: { id: '记忆 id' },
+    run: async (ctx, a) => {
+      const id = resolveMemoryId(ctx.mode, a?.id)
+      if (!id) return bad(`找不到这条记忆：${a?.id}`)
+      try {
+        memory.forget(ctx.mode, id)
+        return ok('删掉了')
+      } catch (e) {
+        return bad(String(e?.message || e).slice(0, 200))
+      }
+    },
+  },
+  {
+    name: 'memory_sweep',
+    kind: 'read',
+    label: '记忆体检（只诊断）',
+    desc:
+      '查记忆库的毛病：重复、超重、没给关键词（将来搜不到）、既没常驻也没被命中过（没人读）、' +
+      '常驻占了多少预算。**只诊断不改** —— 要不要合并、删掉、补关键词由你判断，' +
+      '因为两条看起来像重复的记忆，常常差在「当时为什么这么定」。',
+    params: {},
+    run: async (ctx) => {
+      const s = memory.sweep(ctx.mode)
+      return ok(`共 ${s.total} 条，其中常驻 ${s.injected} 条，占预算 ${s.budget.used}/${s.budget.limit} 字符`, s)
+    },
+  },
+]
+
+/** 8 位前缀 → 全长 id（记忆 id 是 16 位 hex，工具里只显示前 8 位）。 */
+function resolveMemoryId(mode, raw) {
+  const key = String(raw ?? '').trim().toLowerCase()
+  if (!key) return ''
+  const all = memory.list(mode)
+  const exact = all.find((x) => x.id === key)
+  if (exact) return exact.id
+  const hits = all.filter((x) => x.id.startsWith(key))
+  return hits.length === 1 ? hits[0].id : ''
+}
+
+/**
+ * 写 visualEn。
+ *
+ * 为什么不用官方那个 patchShotScript：它**故意**把 visualEn 丢掉（防止手改的值
+ * 被下一次自动重生成盖掉，见 project-flow.js:619 附近）。但"改画面"正是 Agent
+ * 最常干的活，所以这里显式直写，并且同步写进 script 最新版本的 data，
+ * 免得界面读 script 时看到两份不一样的描述。
+ */
+async function writeVisualEn(projectId, shotId, en) {
+  const p = await readProject(projectId)
+  const s = (p.shots ?? []).find((x) => x.id === shotId)
+  if (!s) throw new Error(`没有这一镜：${shotId}`)
+  s.visualEn = en
+  const v = s.script?.versions?.[(s.script.current ?? 1) - 1]
+  if (v?.data) v.data.visualEn = en
+  await writeProject(p)
+  return true
+}
+
+// =================================================================== 外部 MCP + Toonflow 方法论资产
+/**
+ * 这块是「接进来的外部能力」，跟上面管项目数据的工具分开：
+ *
+ *  · Toonflow（或任意 MCP 服务）**不搬源码**，走 core/mcp/servers.js 的短连接。
+ *    列/读都是只读（kind:read）；mcp_call 会在外部系统里动手甚至跑它自己的
+ *    Agent（可能花钱），所以标 gen —— step/auto 下一定停下来等人点头。
+ *  · Toonflow 的提示词/工作流资产归档在 vendor/toonflow/skills/（34 个 md）。
+ *    它们描述的是 Toonflow 自己的画布操作，本软件没有同名工具，所以**不放进
+ *    SKILL_DIRS 让模型照抄**（会诱导它去调 getCanvas 这种我们表里没有的工具）；
+ *    改成由 list_references / read_reference 按需取，读哪一篇由模型自己挑。
+ */
+/**
+ * 配乐与音效（AnyAudio 引擎）。
+ *
+ * **只有短剧模式能看见**：写小说要的是字，不是配乐。小说模式那边人设里写十遍
+ * 「不要作曲」都不如工具表里根本没有这一项 —— 这也是把它放进 DRAMA_ONLY 的
+ * 唯一理由。
+ *
+ * 四个工具的分工刻意做得窄：
+ *   audio_fonts / audio_instruments 只读「有什么能用」；
+ *   music_render 要音符级乐谱（不给就报错，不猜调子）；
+ *   sfx_render 合成环境音与动效（雨、风、脚步、门…）。
+ * 没有「一键配乐」：那需要模型真会写旋律，而它不会 —— 编出来的调子比没有更糟。
+ */
+/**
+ * 上下文压缩（两个模式都有）。
+ *
+ * 为什么 Agent 需要能主动碰这一层：压缩是自动发生的，而自动的东西最怕
+ * 「它以为删了就等于没有」。所以给三个只读/可查的工具 —— 能看见压了几次、
+ * 能把原文调回来、能在压缩块里搜。人问「刚才那章你怎么改的」时，
+ * Agent 不至于只能说「我忘了」。
+ */
+const CONTEXT_TOOLS = [
+  {
+    name: 'context_status',
+    kind: 'read',
+    label: '看上下文压过几次',
+    desc: '报当前项目压过几次、省了多少字、最近一次压了哪些。人问「你还记得前面吗」时先看这个。',
+    params: {},
+    run: async (ctx) => {
+      const st = compact.status(ctx.projectId)
+      if (!st.count) return ok('还没压过（历史还在预算内）', { count: 0 })
+      return ok(`压过 ${st.count} 次，省了 ${st.savedChars} 字`, {
+        count: st.count,
+        savedChars: st.savedChars,
+        lastAt: st.lastAt,
+        blocks: st.items,
+      })
+    },
+  },
+  {
+    name: 'tool_read',
+    kind: 'read',
+    label: '取回完整工具明细',
+    desc: '工具结果末尾带 id=xxx 时，用它取回被省略的完整明细。这是无损存档的原文，不是被截断的坏 JSON。',
+    params: { id: '工具结果里给的 id（前缀也行）' },
+    run: async (ctx, a) => {
+      const item = toolOutput.get(ctx.projectId, a?.id)
+      if (!item) return bad(`没有这个明细：${a?.id ?? '(空)'}。工具结果末尾的 id 是 t 开头的。`)
+      return ok(`明细 ${item.id}（${item.tool}，${item.chars} 字符）`, { id: item.id, text: item.text })
+    },
+  },
+  {
+    name: 'context_expand',
+    kind: 'read',
+    label: '把压掉的原文调回来',
+    desc: '给压缩块 id（前缀也行），返回被压掉的那几条原文。摘要里提到的事想核实细节时用它。',
+    params: { id: '压缩块 id，context_status 里能看到；写前几位也行' },
+    run: async (ctx, a) => {
+      const b = compact.expand(ctx.projectId, a?.id)
+      if (!b) return bad(`没有这个压缩块：${a?.id ?? '(空)'}。先 context_status 看有哪些。`)
+      return ok(`压缩块 ${b.id}：${b.items} 条原文`, {
+        id: b.id,
+        at: b.at,
+        summary: b.summary,
+        original: b.original,
+      })
+    },
+  },
+  {
+    name: 'context_search',
+    kind: 'read',
+    label: '在压掉的历史里搜',
+    desc: '在已压缩的历史里按字面搜（原文也在里面）。想找「前面提过的某个决定」时用，比 context_expand 逐块翻快。',
+    params: { query: '要搜的词，短一点更好' },
+    run: async (ctx, a) => {
+      const q = String(a?.query ?? '').trim()
+      if (!q) return bad('给个词再搜。')
+      const hits = compact.search(ctx.projectId, q, { limit: 8 })
+      if (!hits.length) return bad(`压缩记录里没有「${q}」。这不等于没发生过 —— 也可能它还在最近没被压的那几条里。`)
+      return ok(`在压缩记录里找到 ${hits.length} 处`, { hits })
+    },
+  },
+]
+
+const AUDIO_TOOLS = [
+  {
+    name: 'audio_fonts',
+    kind: 'read',
+    label: '看有哪些音源',
+    desc: '本机装了哪些 SoundFont（音源）。模型写乐谱前要确认至少有一个，否则渲染会直接报错。',
+    params: {},
+    run: async () => {
+      const r = await audio.fonts()
+      if (!r.items.length) {
+        return bad('本机没有 SoundFont，配乐渲染不了。', {
+          dir: r.dir,
+          hint: '放一个 .sf2 到这个目录（GeneralUser GS 就够用），或者让用户在设置里装一个。',
+        })
+      }
+      return ok(`装了 ${r.items.length} 个音源`, {
+        dir: r.dir,
+        fonts: r.items.map((f) => ({ name: f.name, path: f.path, mb: Math.round((f.bytes || 0) / 1048576) })),
+      })
+    },
+  },
+  {
+    name: 'audio_instruments',
+    kind: 'read',
+    label: '看音源里有哪些乐器',
+    desc: '列出音源里的乐器/音色名与 program 号。写乐谱时 instrument 一栏必须从这里点，点错了引擎会退到默认音色。',
+    params: {
+      query: { type: 'string', desc: '按名字过滤，例如 piano / string / 钢琴' },
+      limit: { type: 'number', desc: '最多返回几条，默认 120' },
+    },
+    run: async (ctx, a) => {
+      const r = await audio.instruments({ query: a.query, limit: Math.min(400, Number(a.limit) || 120) })
+      return ok(`${r.items.length} 个音色（${r.bank}）`, {
+        bank: r.bank,
+        items: r.items.map((x) => ({ name: x.name, program: x.program, drums: x.drums })),
+        hint: '鼓组：tracks 里写 drums:true 并把 instrument 写成 kit 名。',
+      })
+    },
+  },
+  {
+    name: 'music_render',
+    kind: 'gen',
+    label: '按乐谱渲染音乐',
+    desc: '给一段音符级乐谱，渲染成 WAV 存进项目的 sounds/。乐谱必须自己写：每轨给 instrument 与 notes（[起始秒, 时长, 音高, 力度]）。不知道怎么写就先 read_manual({topic:"配乐"}) 或读 skill anyaudio-scoring。',
+    params: {
+      score: { type: 'object', desc: '乐谱：{ title, tracks:[{ name, instrument, gainDb?, drums?, notes:[[秒,时长,音高,力度],…] }], automation? }' },
+      name: { type: 'string', desc: '文件名前缀（会存成 sounds/<name>-时间戳.wav）' },
+      font: { type: 'string', desc: '音源路径；不给就用本机第一个' },
+      peakDb: { type: 'number', desc: '归一化峰值 dB，默认 -3' },
+      durationSec: { type: 'number', desc: '强制总长；不给就按最后一个音符加尾巴' },
+    },
+    run: async (ctx, a) => {
+      const score = a.score && typeof a.score === 'object' ? a.score : null
+      if (!score) return bad('没给乐谱。至少要有 tracks 数组，每轨给 instrument 与 notes。')
+      const r = await audio.renderMusic({
+        projectId: ctx.projectId,
+        score,
+        name: a.name || 'music',
+        font: a.font || '',
+        peakDb: Number.isFinite(Number(a.peakDb)) ? Number(a.peakDb) : -3,
+        durationSec: Number.isFinite(Number(a.durationSec)) ? Number(a.durationSec) : undefined,
+      })
+      const tracks = r.tracks.map((x) => `${x.name}(${x.notes} 音)`).join('、')
+      return ok(`配乐好了：${r.seconds.toFixed(1)} 秒，${tracks}`, {
+        file: r.file,
+        seconds: r.seconds,
+        peakDb: r.peakDb,
+        bank: r.bank,
+        warnings: r.warnings,
+      })
+    },
+  },
+  {
+    name: 'sfx_render',
+    kind: 'gen',
+    label: '合成一个音效',
+    desc: '合成环境音或动效（雨、风、火、脚步、石子、门、钟、鼓、上升音、心跳、雷）。短剧里先看有没有真素材，没有再合成 —— 合成音有电子味。',
+    params: {
+      type: { type: 'string', desc: '音效类型：wind/rain/water/fire/birds/footsteps/stones/whoosh/impact/bell/gong/drum/riser/heartbeat/thunder' },
+      seconds: { type: 'number', desc: '时长，默认 2 秒' },
+      name: { type: 'string', desc: '文件名前缀' },
+      seed: { type: 'number', desc: '换一个 seed 就是另一段同类音' },
+      gainDb: { type: 'number', desc: '增益，默认 0' },
+    },
+    run: async (ctx, a) => {
+      const r = await audio.renderSfx({
+        projectId: ctx.projectId,
+        type: a.type,
+        seconds: a.seconds,
+        name: a.name || a.type || 'sfx',
+        seed: a.seed,
+        gainDb: a.gainDb,
+      })
+      return ok(`音效好了：${r.type}，${r.seconds} 秒`, { file: r.file, type: r.type, seconds: r.seconds })
+    },
+  },
+  {
+    name: 'audio_list',
+    kind: 'read',
+    label: '看项目里已有的音频',
+    desc: '列出项目 sounds/ 下已经出好的配乐与音效。剪辑前先看这个，别重复出同一段。',
+    params: {},
+    run: async (ctx) => {
+      const r = audio.listSounds(ctx.projectId)
+      if (!r.items.length) {
+        return ok('项目里还没有音频（sounds/ 是空的）', { dir: r.dir })
+      }
+      return ok(`${r.items.length} 个音频`, {
+        dir: r.dir,
+        items: r.items.map((x) => ({ name: x.name, kb: Math.round((x.bytes || 0) / 1024) })),
+      })
+    },
+  },
+]
+
+const VENDOR_SKILLS = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'vendor', 'toonflow', 'skills',
+)
+
+/** 把相对路径锁在 vendor/toonflow/skills 里，挡掉 ../ 目录穿越。 */
+function resolveRef(rel) {
+  const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '')
+  const abs = path.resolve(VENDOR_SKILLS, clean)
+  if (abs !== VENDOR_SKILLS && !abs.startsWith(VENDOR_SKILLS + path.sep)) {
+    throw new Error('这个路径不在 Toonflow 资产目录里')
+  }
+  return abs
+}
+
+/** 递归列 vendor 下所有 .md，返回相对路径（正斜杠）。 */
+async function walkMd(dir, base = '') {
+  let entries = []
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const out = []
+  for (const e of entries) {
+    const rel = base ? `${base}/${e.name}` : e.name
+    if (e.isDirectory()) out.push(...(await walkMd(path.join(dir, e.name), rel)))
+    else if (e.isFile() && e.name.toLowerCase().endsWith('.md')) out.push(rel)
+  }
+  return out
+}
+
+const MCP_TOOLS = [
+  {
+    name: 'mcp_servers',
+    kind: 'read',
+    label: '看接了哪些外部 MCP 服务',
+    desc: '列出配置好的外部 MCP 服务（Toonflow 本地画布等），含 id / 名称 / 地址 / 有没有填凭证。想借外部工具干活前先看这里，拿到 id 再用 mcp_tools。凭证不会回显。',
+    params: {},
+    run: async (ctx) => {
+      const list = listEnabledServers(ctx?.mode || "drama")
+      if (!list.length) {
+        return bad('这个模式下没有启用的 MCP 服务。要么用户在 设置 → MCP 里全关了，要么本来就没接。')
+      }
+      return ok(`接了 ${list.length} 个外部服务`, {
+        servers: list.map((s) => ({ id: s.id, name: s.name, kind: s.kind, transport: s.transport, url: s.url || '', hasToken: s.hasToken, enabled: s.enabled })),
+      })
+    },
+  },
+  {
+    name: 'mcp_tools',
+    kind: 'read',
+    label: '看某台 MCP 服务有哪些工具',
+    desc: '连上某台外部 MCP 服务，列出它提供的工具名和说明。Toonflow 常见：getAppState / listAppOperations / appOperation / runAgent / workspaceFiles / getDocument / writeDocument。拿到工具名和说明后，再用 mcp_call 调。',
+    params: { id: '服务器 id，例如 toonflow' },
+    run: async (ctx, a) => {
+      const id = String(a?.id ?? '').trim()
+      if (!id) return bad('要给服务器 id，先 mcp_servers')
+      try {
+        const tools = await serverTools(id, ctx?.mode || "drama")
+        return ok(`${id} 提供 ${tools.length} 个工具`, { tools })
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'mcp_call',
+    kind: 'gen',
+    label: '调外部 MCP 服务的一个工具',
+    desc: '把 args 原样透传给外部 MCP 服务的一个工具。Toonflow 的业务工具形状是 {target:{connectionId,directory,canvasId},args:{...}}，按 mcp_tools 里读到的说明自己拼。这会在外部系统里动手，可能改画布/写文档/跑它自己的 Agent，所以跑之前会问人。',
+    params: { id: '服务器 id', tool: '工具名（跟 mcp_tools 里逐字一致）', args: '传给工具的参数对象，例如 {"target":{...},"args":{...}}' },
+    run: async (ctx, a) => {
+      const id = String(a?.id ?? '').trim()
+      const tool = String(a?.tool ?? '').trim()
+      if (!id || !tool) return bad('要给 id 和 tool 两个参数')
+      try {
+        const r = await serverCall(id, tool, a?.args ?? {}, ctx?.mode || "drama")
+        return ok(`${id} · ${tool} 已返回`, { result: r })
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'mcp_resources',
+    kind: 'read',
+    label: '看某台 MCP 服务有哪些资源',
+    desc: '列外部 MCP 服务的资源（Toonflow 用 toonflow://skills/... 暴露 skill 文档）。拿到 uri 后用 mcp_read 读正文。',
+    params: { id: '服务器 id' },
+    run: async (ctx, a) => {
+      const id = String(a?.id ?? '').trim()
+      if (!id) return bad('要给服务器 id')
+      try {
+        const resources = await serverResources(id, ctx?.mode || "drama")
+        return ok(`${id} 有 ${resources.length} 个资源`, { resources })
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'mcp_read',
+    kind: 'read',
+    label: '读外部 MCP 服务的一个资源',
+    desc: '按 uri 读一个外部 MCP 资源的正文，例如 toonflow://skills/... 。',
+    params: { id: '服务器 id', uri: '资源 uri' },
+    run: async (ctx, a) => {
+      const id = String(a?.id ?? '').trim()
+      const uri = String(a?.uri ?? '').trim()
+      if (!id || !uri) return bad('要给 id 和 uri')
+      try {
+        const text = await serverRead(id, uri, ctx?.mode || "drama")
+        return ok(`读到资源 ${uri}`, { text: clip(text, 12000) })
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'list_references',
+    kind: 'read',
+    label: '看 Toonflow 方法论资产清单',
+    desc: '列出归档在 vendor/toonflow/skills/ 里的全部 Toonflow 方法论 md（编剧/改编/画风/分镜/图像与视频提示词/画布执行等）。想按某套成熟方法干活，先用这个看有哪些文件，再 read_reference 读具体那篇。',
+    params: {},
+    run: async () => {
+      const files = await walkMd(VENDOR_SKILLS)
+      if (!files.length) return bad('没找到 Toonflow 资产（vendor/toonflow/skills 为空）')
+      return ok(`有 ${files.length} 篇 Toonflow 方法论文档`, { files })
+    },
+  },
+  {
+    name: 'read_reference',
+    kind: 'read',
+    label: '读一篇 Toonflow 方法论文档',
+    desc: '读 vendor/toonflow/skills/ 下某一篇 md 的正文（路径写相对路径，例如 workflow/references/methods/storyDevelopment.md 或 v118workflow/references/knowledge/visualStyles.md）。名字不确定就先 list_references。正文会截到 16000 字。',
+    params: { path: '相对 vendor/toonflow/skills/ 的路径，例如 workflow/SKILL.md' },
+    run: async (ctx, a) => {
+      const rel = String(a?.path ?? a?.name ?? '').trim()
+      if (!rel) return bad('要给相对路径，例如 read_reference({path:"workflow/references/methods/visualDesign.md"})')
+      try {
+        const abs = resolveRef(rel)
+        const text = await fs.readFile(abs, 'utf8')
+        const body = text.length > 16000 ? `${text.slice(0, 16000)}\n\n（正文共 ${text.length} 字，这里截到 16000 字）` : text
+        return ok(`参考 · ${rel}（${text.length} 字）`, { path: rel, text: body })
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+]
+
+// =================================================================== 本轮融合能力（3 个元工具）
+/**
+ * 7 类能力（阶段 checkpoint/任务中心、跨集身份库、review-repair、Skill 包、
+ * 图池择优、情绪配音、风格参数、轨迹/gen-log）全在 core/flow/bridge.js 的
+ * flowCall(action, payload)。这里不铺开成 38 个工具（会把每轮工具表撑爆、烧 token），
+ * 收成 3 个元工具：describe / read / stage。
+ *
+ * 硬分档（对着用户「不要动我的余额」）：
+ *   · flow_read   只放行 FLOW_ACTIONS 里 kind==='read' 的动作 —— step/auto 下随时跑。
+ *   · flow_stage  只放行 kind==='local-write' 的动作 —— 标 text，step 下停下问人。
+ *     两个集合互斥，本地写动作绝不能从 read 口子溜过去跳过停等。
+ *   · 所有动作零模型零网络；唯一写项目 JSON 的 applyStyle 也不出图出片。
+ * 允许清单从 bridge.js 的 FLOW_ACTIONS 动态算，加能力不用回来改这里。
+ */
+const FLOW_READ_ACTIONS = new Set(FLOW_ACTIONS.filter((a) => a.kind === 'read').map((a) => a.action))
+const FLOW_WRITE_ACTIONS = new Set(FLOW_ACTIONS.filter((a) => a.kind === 'local-write').map((a) => a.action))
+const FLOW_READ_LIST = [...FLOW_READ_ACTIONS].join(' / ')
+const FLOW_WRITE_LIST = [...FLOW_WRITE_ACTIONS].join(' / ')
+// kind==='gen' 的动作：真跑本地模型。只能从 flow_gen 走，且 flow_gen 自己是 gen，
+// 所以 step/auto 模式下一定会停下来问人 —— 与 gen_shot_image 那些同档。
+const FLOW_GEN_ACTIONS = new Set(FLOW_ACTIONS.filter((a) => a.kind === 'gen').map((a) => a.action))
+const FLOW_GEN_LIST = [...FLOW_GEN_ACTIONS].join(' / ')
+
+const FLOW_TOOLS = [
+  {
+    name: 'flow_describe',
+    kind: 'read',
+    label: '看本软件有哪些本地能力',
+    desc: '列出任务中心/身份库/审片自检/Skill 包/图池/风格/配音/轨迹等全部能力名、说明，以及 11 个制作阶段。不确定有哪些能力或动作名就先调它。',
+    params: {},
+    run: async () => {
+      const r = await flowBridgeCall('describe', {})
+      return ok(`${r.actions.length} 个能力 · ${r.stages.length} 个阶段`, r)
+    },
+  },
+  {
+    name: 'flow_read',
+    kind: 'read',
+    label: '用一项本地只读能力',
+    desc: `调一个只读能力，结果当参考。action 可选：${FLOW_READ_LIST}。projectId 会自动带上，通常只要给 action 和 payload 里业务参数（如 shots / library / text / line / params / shots）。例如审分镜 flow_read({action:"reviewShots",payload:{shots:[...]}})，查身份冲突 flow_read({action:"identityLibrary",payload:{}})。零模型、零网络、零余额。`,
+    params: { action: '能力名，见上面清单或 flow_describe', payload: '该能力的参数对象；projectId 会自动补' },
+    run: async (ctx, a) => {
+      const action = String(a?.action ?? '').trim()
+      if (!FLOW_READ_ACTIONS.has(action)) return bad(`flow_read 只能调只读能力。${action ? `"${action}" 不是只读动作` : '没给 action'}；写动作用 flow_stage，清单用 flow_describe`)
+      const payload = { ...(a?.payload && typeof a.payload === 'object' ? a.payload : {}), projectId: a?.payload?.projectId ?? ctx?.projectId ?? '' }
+      try {
+        const r = await flowBridgeCall(action, payload)
+        return ok(`${action} 完成`, r)
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'flow_stage',
+    kind: 'text',
+    label: '推进/修改本地制作状态',
+    desc: `调一个本地写能力（改的是本地 .tasks 断点 / 项目 JSON / skills 目录，不出图不出片不花钱）。action 可选：${FLOW_WRITE_LIST}。projectId 自动带。例如记账 flow_stage({action:"completeStage",payload:{runId,stage}})，续跑 flow_stage({action:"resumeRun",payload:{runId}})，套风格 flow_stage({action:"applyStyle",payload:{params:{artStyle:"赛璐璐"}}})，装 Skill 包 flow_stage({action:"importSkillPack",payload:{text}})。step 模式下会停下来给人确认。`,
+    params: { action: '能力名，见上面清单或 flow_describe', payload: '该能力的参数对象；projectId 会自动补' },
+    run: async (ctx, a) => {
+      const action = String(a?.action ?? '').trim()
+      if (!FLOW_WRITE_ACTIONS.has(action)) return bad(`flow_stage 只调本地写能力。${action ? `"${action}" 不是写动作` : '没给 action'}；只读动作用 flow_read，清单用 flow_describe`)
+      const payload = { ...(a?.payload && typeof a.payload === 'object' ? a.payload : {}), projectId: a?.payload?.projectId ?? ctx?.projectId ?? '' }
+      try {
+        const r = await flowBridgeCall(action, payload)
+        return ok(`${action} 完成`, r)
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'flow_gen',
+    kind: 'gen',
+    label: '用本地 ComyFlash 引擎出图/出片',
+    desc: `调一个本地引擎生成能力（真跑模型，不出网、不花钱，但慢：一张图约 3 分钟、一段 5 秒视频约 3-6 分钟）。action 可选：${FLOW_GEN_LIST}。projectId 自动带。典型用法：先 flow_read({action:"comyflashTones"}) 看引擎有哪些 Tone 与模型是否就绪；再 flow_gen({action:"comyflashImage",payload:{prompt,width,height}})；再 flow_gen({action:"comyflashVideo",payload:{prompt,imageFile,duration,providerId:"comyflash-video-ltx"}}) —— providerId 传 "comyflash-video-ltx" 才会带音轨。返回落盘路径，不写项目；要写进分镜请接着用 gen_shot_image / gen_shot_video。跑之前会停下来问人。`,
+    params: { action: '能力名，见上面清单', payload: '该能力的参数对象；projectId 会自动补' },
+    run: async (ctx, a) => {
+      const action = String(a?.action ?? '').trim()
+      if (!FLOW_GEN_ACTIONS.has(action)) return bad(`flow_gen 只调本地生成能力。${action ? `"${action}" 不是 gen 动作` : '没给 action'}；只读用 flow_read，本地写用 flow_stage，清单用 flow_describe`)
+      const payload = { ...(a?.payload && typeof a.payload === 'object' ? a.payload : {}), projectId: a?.payload?.projectId ?? ctx?.projectId ?? '' }
+      try {
+        const r = await flowBridgeCall(action, payload)
+        return ok(`${action} 完成`, r)
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+]
+
+// =================================================================== 章板（中栏画布模式）
+
+/**
+ * 章板 = 中栏「画布模式」，一章一块板，写 <project>/board.json。
+ * 它跟「项目画布」（独立窗口，写 canvas.json）是两套东西，这里只管章板。
+ *
+ * 用户在板上能做的每一件事，这里都有对应：
+ *   看   —— board_view
+ *   摆   —— board_act 的 move / tidy / group / duplicate / remove / clean
+ *   连   —— board_act 的 connect / disconnect
+ *   导入 —— board_act 的 addSource（角色/台词/分镜）/ addBound（已有图/视频/音频）/ reseed
+ *   生成 —— board_gen（按卡片连线算出的 shotId + refs 真出图/出视频/配音）
+ *
+ * 生成分支与 main.js 的 board:gen 逐字一致（含出图前闸门、refs 透传），
+ * 否则「板上连了角色卡」这件事在 Agent 手里就白连了。
+ */
+
+const GEN_KIND_LABEL = { image: '图片', video: '视频', audio: '音频' }
+const SRC_KIND_LABEL = { character: '角色', line: '台词', shot: '分镜' }
+
+/** 解析章节参数 → chapterId。没给就用第一章。 */
+async function chapterIdOf(ctx, key) {
+  const p = await readProject(ctx.projectId)
+  const ch = pickChapter(p, key)
+  return ch ? String(ch.id) : ''
+}
+
+/**
+ * 把板压成一小段给模型看：卡太多时必须截断，否则上下文直接爆。
+ *
+ * 截断**不能按原顺序切前 N 张** —— 板上的卡是「角色 → 分镜 → 台词 → 图片 → 视频」排下来的，
+ * 一章四百多张时前 60 张全是角色和分镜，生成卡一张都看不见，
+ * 于是模型永远拿不到 image:/video: 的 id，board_gen 直接没法用。
+ * 所以按种类分额度：生成卡每类必给，素材卡按剩余预算摊。
+ */
+function boardBrief(d, cap = 60) {
+  const chapter = d?.chapter ?? { nodes: [], edges: [] }
+  const nodes = Array.isArray(chapter.nodes) ? chapter.nodes : []
+  const edges = Array.isArray(chapter.edges) ? chapter.edges : []
+  const byKind = {}
+  for (const n of nodes) byKind[n.kind] = (byKind[n.kind] || 0) + 1
+
+  // 每类先保底 8 张（生成卡再多给一点：那才是要动手的对象），超出 cap 再按比例压。
+  const GEN = new Set(['image', 'video', 'audio'])
+  const quota = {}
+  let floor = 0
+  for (const k of Object.keys(byKind)) {
+    quota[k] = Math.min(byKind[k], GEN.has(k) ? 12 : 8)
+    floor += quota[k]
+  }
+  if (floor > cap) {
+    const scale = cap / floor
+    for (const k of Object.keys(quota)) quota[k] = Math.max(1, Math.floor(quota[k] * scale))
+  }
+  // 按种类轮流取，让每类的代表都能挤进来（而不是某一类吃满）。
+  const taken = {}
+  const picked = []
+  let progress = true
+  while (picked.length < cap && progress) {
+    progress = false
+    for (const n of nodes) {
+      if (picked.length >= cap) break
+      const k = n.kind
+      taken[k] = taken[k] || 0
+      if (taken[k] >= (quota[k] ?? 0)) continue
+      taken[k] += 1
+      picked.push(n)
+      progress = true
+    }
+  }
+  // 配额轮完还有空位（总数没到 cap）：把剩下的按原顺序补满，别白留预算。
+  if (picked.length < cap) {
+    const seen = new Set(picked.map((n) => n.id))
+    for (const n of nodes) {
+      if (picked.length >= cap) break
+      if (seen.has(n.id)) continue
+      picked.push(n)
+    }
+  }
+  const cards = picked.map((n) => ({
+    id: n.id,
+    kind: n.kind,
+    title: clip(n.title, 60),
+    x: Math.round(Number(n.x) || 0),
+    y: Math.round(Number(n.y) || 0),
+    ...(n.shotId ? { shotId: n.shotId } : {}),
+    ...(Array.isArray(n.refs) && n.refs.length ? { refs: n.refs.slice(0, 8) } : {}),
+    ...(Number.isFinite(Number(n.lineIndex)) ? { lineIndex: Number(n.lineIndex) } : {}),
+  }))
+  const lines = edges.slice(0, cap * 2).map((e) => `${e.from} → ${e.to}`)
+  const gens = nodes.filter((n) => GEN.has(n.kind))
+  return {
+    chapterId: d?.chapterId || chapter.id || '',
+    counts: byKind,
+    cards,
+    cardsShown: cards.length,
+    cardsTotal: nodes.length,
+    edges: lines,
+    edgesShown: lines.length,
+    edgesTotal: edges.length,
+    genCards: gens.length,
+    viewport: chapter.viewport || null,
+  }
+}
+
+const BOARD_ACTIONS = [
+  'move', 'connect', 'disconnect', 'remove', 'clean',
+  'addGen', 'addSource', 'addBound', 'saveViewport',
+  'undo', 'redo', 'group', 'groupMerge', 'ungroup', 'moveGroup',
+  'duplicate', 'copy', 'paste', 'tidy', 'search', 'history',
+]
+
+const BOARD_TOOLS = [
+  {
+    name: 'board_view',
+    kind: 'read',
+    label: '看这一章的画板',
+    desc: '读中栏「画布模式」里这一章的板：有哪些卡（角色/台词/分镜/图片/视频/音频）、各自的 id 与坐标、卡片之间连了什么线、哪些生成卡已经能点了。**动板之前先看它** —— board_act 的 cardId / from / to 都要用这里返回的 id（形如 `shot:C01-S01`、`character:沈月`、`image:3`）。卡很多时只列前 60 张，看 counts 和 cardsTotal 判断总量。',
+    params: { chapter: '章节，可给章名、章 id 或章名里的几个字；不传就是第一章' },
+    run: async (ctx, a) => {
+      const cid = await chapterIdOf(ctx, a.chapter)
+      if (!cid) return bad(`找不到这一章：${a.chapter}`)
+      const d = await boardLoad(ctx.projectId, cid)
+      const brief = boardBrief(d)
+      return ok(
+        `${cid} 的板：${brief.cardsTotal} 张卡 / ${brief.edgesTotal} 条线（生成卡 ${brief.genCards} 张）`,
+        brief,
+      )
+    },
+  },
+  {
+    name: 'board_act',
+    kind: 'text',
+    label: '动手改画板（摆位/连线/导入/整理）',
+    desc: `改这一章的板。action 可选：${BOARD_ACTIONS.join(' / ')}。
+常用：
+· move —— 挪卡，给 cardId + x + y（tidy 能一键排版，不用手算坐标）
+· connect —— 连线，给 from + to。**连线就是绑定**：把角色卡连到图片卡上，那张图就会带这个角色的参考；把分镜卡连到图片卡上，这张卡才知道自己出哪一镜
+· disconnect —— 删线，给 edgeId
+· addGen —— 造一张空白生成卡，给 kind（image / video / audio），可选 x / y
+· addSource —— 从资产库导入素材卡，给 kind（character / line / shot）+ ref（角色名 / 台词 ref / 镜号）
+· addBound —— 把项目里已经出好的东西摆上板，给 kind（image / video / audio）+ ref（文件名或 ref）
+· remove —— 删卡（cardId 或 cardIds）；clean —— 一键收走所有素材卡只留生成卡
+· tidy —— 素材在左、产物在右重排；duplicate / copy / paste / group / groupMerge / ungroup / moveGroup
+· undo / redo / history —— 撤销栈；search —— 按标题找卡（给 query，只回命中 id）
+· saveViewport —— 记视角（不算编辑）
+导入完想按项目重铺整块板用 board_reseed。`,
+    params: {
+      chapter: '章节，可给章名或章 id；不传就是第一章',
+      action: `要做的动作，见上面清单`,
+      cardId: '单张卡 id（move / remove 用）',
+      cardIds: '多张卡 id 数组（remove / group / duplicate / copy 用）',
+      from: '连线起点卡 id',
+      to: '连线终点卡 id',
+      edgeId: '要删的线 id（disconnect 用）',
+      kind: '卡类型：image / video / audio（addGen、addBound）或 character / line / shot（addSource）',
+      ref: '资产标识：角色名 / 台词 ref / 镜号 / 文件名（addSource、addBound 用）',
+      title: '卡上显示的标题，不给就按资产自动取（addSource、addBound 可省）',
+      shotId: '这张卡属于哪一镜（addBound 可省，默认用 ref）',
+      lineIndex: '第几句台词（addBound 导入音频时用）',
+      query: '搜索关键词（search 用）',
+      x: '坐标 x（move / addGen / addSource 用，可省）',
+      y: '坐标 y（同上）',
+      dx: '横向偏移（moveGroup / duplicate / paste 用）',
+      dy: '纵向偏移（同上）',
+      group: '组 id（moveGroup 用）',
+    },
+    run: async (ctx, a) => {
+      const action = String(a?.action ?? '').trim()
+      if (!BOARD_ACTIONS.includes(action)) {
+        return bad(`board_act 不认这个动作：${action || '(空)'}。可选：${BOARD_ACTIONS.join(' / ')}`)
+      }
+      const cid = await chapterIdOf(ctx, a.chapter)
+      if (!cid) return bad(`找不到这一章：${a.chapter}`)
+      const payload = {
+        action,
+        chapterId: cid,
+        cardId: a.cardId,
+        cardIds: a.cardIds,
+        from: a.from,
+        to: a.to,
+        edgeId: a.edgeId,
+        kind: a.kind,
+        ref: a.ref,
+        title: a.title,
+        shotId: a.shotId,
+        lineIndex: a.lineIndex,
+        query: a.query,
+        x: a.x,
+        y: a.y,
+        dx: a.dx,
+        dy: a.dy,
+        group: a.group,
+        clip: a.clip,
+      }
+      for (const k of Object.keys(payload)) if (payload[k] === undefined) delete payload[k]
+      const r = await boardAct(ctx.projectId, payload)
+      if (r?.ok === false) return bad(`${action} 没成：${r.say || r.code || '被拒了'}`)
+      const extra = {}
+      if (r?.cardId) extra.cardId = r.cardId
+      if (Array.isArray(r?.cardIds) && r.cardIds.length) extra.cardIds = r.cardIds
+      if (r?.clip) extra.clip = r.clip
+      if (Array.isArray(r?.hits)) extra.hits = r.hits.slice(0, 40)
+      if (r?.group) extra.group = r.group
+      // 撤销栈深度：undo/redo 回 undoDepth+redoDepth，history 回 undo+redo，两种都收。
+      const undo = Number(r?.undoDepth ?? r?.undo)
+      const redo = Number(r?.redoDepth ?? r?.redo)
+      if (Number.isFinite(undo)) extra.undoDepth = undo
+      if (Number.isFinite(redo)) extra.redoDepth = redo
+      if (r?.chapter) {
+        extra.cards = Array.isArray(r.chapter.nodes) ? r.chapter.nodes.length : 0
+        extra.edges = Array.isArray(r.chapter.edges) ? r.chapter.edges.length : 0
+      }
+      const say = String(r?.say || '').trim()
+      const tail = action === 'history' && !say
+        ? `还能撤销 ${extra.undoDepth ?? 0} 步、重做 ${extra.redoDepth ?? 0} 步`
+        : say || '做完了'
+      return ok(`${action}：${tail}`, extra)
+    },
+  },
+  {
+    name: 'board_reseed',
+    kind: 'text',
+    label: '按项目重新铺这一章的板',
+    desc: '按当前项目重算这一章的初始卡片（角色 / 台词 / 分镜），用户摆过的位置和所有生成卡都保留。板被改乱了、或者大纲改完想重铺，用这个。',
+    params: { chapter: '章节，可给章名或章 id；不传就是第一章' },
+    run: async (ctx, a) => {
+      const cid = await chapterIdOf(ctx, a.chapter)
+      if (!cid) return bad(`找不到这一章：${a.chapter}`)
+      const r = await boardReseed(ctx.projectId, cid)
+      return ok(r?.say || '重新导入完了', {
+        cards: Array.isArray(r?.chapter?.nodes) ? r.chapter.nodes.length : 0,
+        edges: Array.isArray(r?.chapter?.edges) ? r.chapter.edges.length : 0,
+      })
+    },
+  },
+  {
+    name: 'board_gen',
+    kind: 'gen',
+    label: '在画板上点一张卡生成（图/视频/配音）',
+    desc: '在章板上点某张生成卡右下角的「生成」。它按这张卡身上的连线算出出哪一镜、吃哪些角色参考，然后走真的出图 / 出视频 / 配音通道。**先 board_view 拿到生成卡 id，再用 board_act 把分镜卡（角色卡可选）连上去**，否则它会说「还缺：分镜」。跑之前会停下来问人。',
+    params: {
+      chapter: '章节，可给章名或章 id；不传就是第一章',
+      cardId: '生成卡 id，例如 image:1 / video:2 / audio:3',
+    },
+    run: async (ctx, a) => {
+      const cid = await chapterIdOf(ctx, a.chapter)
+      if (!cid) return bad(`找不到这一章：${a.chapter}`)
+      const cardId = String(a?.cardId ?? '').trim()
+      if (!cardId) return bad('没给 cardId —— 先用 board_view 看板上有哪些生成卡')
+      const plan = await boardGenPlan(ctx.projectId, cid, cardId)
+      if (plan?.ok === false) {
+        const miss = Array.isArray(plan?.readiness?.missing) ? `（还缺：${plan.readiness.missing.join('、')}）` : ''
+        return bad(`${plan.say || '还不能生成'}${miss}`)
+      }
+      const tick = (e) => {
+        try {
+          // 带上 boardCardId：界面靠它把那张卡点亮成「生成中…」
+          ctx?.onProgress?.({ ...(e || {}), boardCardId: cardId })
+        } catch {
+          /* 界面不在也别炸 */
+        }
+      }
+      const refs = plan.refs?.length ? { refCharacters: plan.refs } : {}
+      const label = GEN_KIND_LABEL[plan.kind] || plan.kind
+      // 这三个函数返回的是路径字符串（多张时是字符串数组），不是 {file} 对象 ——
+      // 照 gen_shot_image 的老写法 r?.file 会永远是空串，界面就看不到刚出的东西。
+      const fileOf = (r) => (Array.isArray(r) ? String(r[r.length - 1] || '') : String(r || ''))
+
+      if (plan.kind === 'image') {
+        // 出图前闸门与主界面同一条：缺卡 / 空画面会被拦下来。
+        await preflightGate(ctx.projectId, [plan.shotId], {})
+        const r = await generateShotImage(ctx.projectId, plan.shotId, { ...refs, onProgress: tick })
+        return ok(`已出 ${plan.shotId} 的${label}`, {
+          file: fileOf(r),
+          cardId,
+          shotId: plan.shotId,
+          refs: plan.refs || [],
+        })
+      }
+      if (plan.kind === 'video') {
+        const r = await generateShotVideo(ctx.projectId, plan.shotId, { ...refs, onProgress: tick })
+        return ok(`已出 ${plan.shotId} 的${label}`, {
+          file: fileOf(r),
+          cardId,
+          shotId: plan.shotId,
+          refs: plan.refs || [],
+        })
+      }
+      if (plan.kind === 'audio') {
+        const r = await generateShotAudio(ctx.projectId, plan.shotId, { onProgress: tick })
+        return ok(`已出 ${plan.shotId} 的${label}`, {
+          file: fileOf(r),
+          cardId,
+          shotId: plan.shotId,
+          lineIndex: plan.lineIndex,
+        })
+      }
+      return bad(`章板不认这种卡：${plan.kind}`)
+    },
+  },
+]
+
+// =================================================================== 汇总
+export const TOOLS = [
+  ...READ_TOOLS,
+  ...WRITE_TOOLS,
+  ...NOVEL_TOOLS,
+  ...MEMORY_TOOLS,
+  ...AUDIO_TOOLS,
+  ...CONTEXT_TOOLS,
+  ...GEN_TOOLS,
+  ...BOARD_TOOLS,
+  ...MCP_TOOLS,
+  ...PLUGIN_TOOLS,
+  ...FLOW_TOOLS,
+  ...CLOUD_TOOLS,
+  ...MAINTAIN_TOOLS,
+  ...OPS_TOOLS,
+  ...FS_TOOLS,
+  // 能力包（core/dsh-lite）的工具。静态拼进来，因为 BY_NAME 在模块加载时就定型了。
+  ...CAP_TOOLS,
+]
+
+/**
+ * 只有小说模式能用的工具名。
+ *
+ * 判据是「这张表是不是只对写小说有意义」，不是「它有没有副作用」：
+ * audit_manuscript / list_manuscript / write_manuscript 都是纯写作的活。
+ */
+const NOVEL_ONLY = new Set(NOVEL_TOOLS.map((t) => t.name))
+
+/**
+ * 只有短剧模式能用的工具名 —— 出图、出视频、配音、剪辑、拆分镜、章板、流程桥。
+ *
+ * 这份名单是**从 GEN_TOOLS 与几个按名字点出来的**推的，不是手写全表：
+ * 只要它产出的是「镜头级资产」或「成片」，就归短剧。
+ * 漏掉一个的后果是小说模式的 Agent 可能调到一个出图工具 —— 所以宁可宽一点。
+ */
+const DRAMA_ONLY = new Set([
+  ...GEN_TOOLS.map((t) => t.name),
+  // 配乐与音效也只归短剧：写小说不需要 BGM —— 这一类工具在小说模式下
+  // 被「看着有就该用」的风险最高，所以直接不给。
+  ...AUDIO_TOOLS.map((t) => t.name),
+  // 云端那四个（cloud_status / cloud_start / cloud_stop / cloud_keepalive）也归短剧：
+  // 它们存在的唯一理由是「把出图出视频的算力拉起来」，写小说用不上。
+  // 曾经漏在这里，结果小说模式的工具表里混进了 cloud_status —— 自检抓到的。
+  ...CLOUD_TOOLS.map((t) => t.name),
+  'plan_shots',
+  'write_shot',
+  'write_shot_lines',
+  'set_shot_ref',
+  'regen_shot_script',
+  'regen_shot_lines',
+  'delete_shots',
+  'use_version',
+  'list_shots',
+  'read_shot',
+  'audit_chapter',
+  'board_view',
+  'board_act',
+  'board_reseed',
+  'board_gen',
+  'flow_describe',
+  'flow_read',
+  'flow_stage',
+  'flow_gen',
+  'list_mgstyles',
+  'read_mgstyle',
+])
+
+const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]))
+
+/**
+ * 只有「维护者」预设能用的工具名 —— 上网搜、装、卸、启停。
+ *
+ * 跟 DRAMA_ONLY / NOVEL_ONLY 是**互斥**关系，不是叠加：维护者的表里只有这些，
+ * 制作与写作的表里一个都不许出现。
+ */
+const MAINTAIN_ONLY = new Set([...MAINTAIN_TOOLS, ...FS_TOOLS].map((t) => t.name))
+
+/** 维护者那一张表的全部工具：联网装东西的 + 文件系统/插件正文/预设。 */
+const MAINTAIN_ALL = [...MAINTAIN_TOOLS, ...FS_TOOLS, ...OPS_TOOLS, ...CAP_TOOLS]
+
+/**
+ * 某个模式下能用的工具表。
+ *
+ * 为什么要在这一层切、而不是只靠人设里写「不要用」：
+ * 模型被用户催急了会照着自己的印象调工具，人设里的禁令压不住。
+ * 表里没有 → toolByName 返回 null → 那一步直接失败并告诉它「这个模式下没这个工具」，
+ * 它下一轮就会换路子。这比让它真跑一次出图（花钱）好得多。
+ *
+ * 'maintain' 是第三个「模式」，但它不是项目的 mode（项目只有 drama / novel），
+ * 而是「当前选中的预设是维护者」时临时切的一张表：
+ *   · 维护者要能上网搜、能装能卸 —— 制作/写作那两套表里一个都没有；
+ *   · 制作/写作 Agent 不该看见 install_* —— 写小说写到一半去装个插件，是灾难。
+ * 两边互相排斥，不是叠加。
+ */
+/**
+ * 被用户关掉的能力包工具名。
+ *
+ * 为什么放在这一层算、而不是在 TOOLS 生成时过滤：
+ *   TOOLS / BY_NAME 是模块加载时定型的静态表（BY_NAME 在下面就是 new Map(TOOLS)），
+ *   而「开没开」是用户随时能改的状态。所以表保持全量，**每次解析**时按状态过滤。
+ *   好处是关掉一个能力后，模型下一轮就调不到它，不用重启。
+ *
+ * 读失败（状态文件坏了 / 还没建）时返回空集合 —— 也就是「全都当开着」。
+ * 反过来（读失败就全关）会让软件一启动就少了十几个工具，那种失败更难查。
+ */
+function offCapNames() {
+  try {
+    return disabledToolNames(dataRoot())
+  } catch {
+    return new Set()
+  }
+}
+
+/**
+ * 方案模式开着吗？
+ *
+ * 为什么工具表要读它（而不是只让 plan-mode 的 hook 去拦）：
+ *   hook 是「调到了再挡」，挡漏一个就等于没挡 —— 新增工具忘了挂拦截，
+ *   方案模式下它照样写盘。工具表读它，是「表里根本没有这个工具」，
+ *   模型连调的机会都没有。这就是 DSH 的 exit_plan_mode 与「挂拦截」的区别。
+ *
+ * 读不到状态就当没开：宁可少挡一次，也不能因为状态文件坏了让软件整体不能用。
+ */
+function planModeOn() {
+  try {
+    return readState(dataRoot())?.bundles?.['plan-mode']?.config?.on === true
+  } catch {
+    return false
+  }
+}
+
+export function toolsForMode(mode = 'drama') {
+  const off = offCapNames()
+  const plan = planModeOn()
+  const usable = (t) => !off.has(t.name) && !(plan && isWriteTool(t))
+  if (mode === 'maintain') return MAINTAIN_ALL.filter(usable)
+  const novel = mode === 'novel'
+  return TOOLS.filter(
+    (t) => usable(t) && (novel ? !DRAMA_ONLY.has(t.name) : !NOVEL_ONLY.has(t.name)) && !MAINTAIN_ONLY.has(t.name),
+  )
+}
+
+export function toolByName(name, mode = 'drama') {
+  const t = BY_NAME.get(String(name)) || null
+  if (!t) return null
+  if (offCapNames().has(t.name)) return null
+  // 方案模式：写工具在这里就不存在。返回 null 会让上层回一句「没有这个工具」，
+  // 并附上当前能用的清单 —— 模型下一轮就会改成「先写方案」。
+  if (planModeOn() && isWriteTool(t)) return null
+  if (mode === 'maintain') return MAINTAIN_ALL.includes(t) ? t : null
+  if (MAINTAIN_ONLY.has(t.name)) return null
+  const novel = mode === 'novel'
+  if (novel && DRAMA_ONLY.has(t.name)) return null
+  if (!novel && NOVEL_ONLY.has(t.name)) return null
+  return t
+}
+
+/**
+ * 猜它想调哪个工具。
+ *
+ * 实测过：模型会照着自己的印象编名字 —— 让它「改一章正文」，它张口就是
+ * write_chapter，而表里叫 write_manuscript。编错了不可怕（会被 toolByName 拦下），
+ * 可怕的是它拿到一句「没有这个工具」之后，下一轮继续编另一个名字，连着浪费四五步。
+ * 所以在报错里直接给候选：把名字切成词，展开同义词，按命中数排。
+ *
+ * 只做提示，不做别名映射 —— 别名会把「它其实想做别的事」藏起来，
+ * 那才是真危险（比如它想删章，被映射成改章）。
+ */
+const SYNONYM_GROUPS = [
+  ['chapter', 'chapters', 'manuscript', 'section'],
+  ['text', 'prose', 'content', 'body'],
+  ['character', 'person', 'role', 'figure'],
+  ['write', 'save', 'update', 'edit', 'put', 'set', 'append'],
+  ['read', 'get', 'show', 'view', 'open', 'fetch'],
+  ['list', 'ls', 'all', 'index'],
+  ['add', 'create', 'new', 'insert'],
+  ['patch', 'modify', 'change', 'rename'],
+]
+
+function expandWords(words) {
+  const out = new Set(words)
+  for (const g of SYNONYM_GROUPS) {
+    if (g.some((w) => out.has(w))) for (const w of g) out.add(w)
+  }
+  return out
+}
+
+export function suggestTools(name, mode = 'drama', limit = 3) {
+  const raw = String(name || '').toLowerCase().trim()
+  if (!raw) return []
+  const parts = raw.split(/[^a-z0-9]+/).filter((p) => p.length >= 3)
+  if (!parts.length) return []
+  const want = expandWords(parts)
+  const scored = []
+  for (const t of toolsForMode(mode)) {
+    const nm = t.name.toLowerCase()
+    if (nm === raw) continue
+    const have = nm.split('_')
+    let s = 0
+    for (const w of have) {
+      if (want.has(w)) s += 5
+      else if ([...want].some((x) => x.length >= 4 && w.length >= 4 && (w.startsWith(x.slice(0, 4)) || x.startsWith(w.slice(0, 4))))) s += 1
+    }
+    if (s > 0) scored.push({ name: t.name, s })
+  }
+  scored.sort((a, b) => b.s - a.s || a.name.localeCompare(b.name))
+  return scored.slice(0, limit).map((x) => x.name)
+}
+
+/** 分类给界面用（每一步的进度条上要按类型上色 / 决定要不要问人）。 */
+export function toolKind(name) {
+  return BY_NAME.get(String(name))?.kind ?? 'read'
+}
+
+/**
+ * 把工具表写成给模型看的说明书。
+ * 只写 name / kind / desc / params —— 不写 run，那是代码，模型不需要看。
+ */
+export function toolCatalog({ only = null, mode = 'drama' } = {}) {
+  const pool = toolsForMode(mode)
+  const list = only ? pool.filter((t) => only.includes(t.name)) : pool
+  return list
+    .map((t) => {
+      const ps = Object.entries(t.params || {})
+        .map(([k, v]) => `    - ${k}：${v}`)
+        .join('\n')
+      return `- ${t.name}（${t.kind}）${t.label}\n  ${t.desc}${ps ? `\n  参数：\n${ps}` : '\n  参数：无'}`
+    })
+    .join('\n\n')
+}
+
+export { clip as _clip, pickChapter as _pickChapter, findChar as _findChar, shotHas as _shotHas, field as _field, scriptData as _scriptData }

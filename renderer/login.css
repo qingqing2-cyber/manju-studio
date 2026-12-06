@@ -1,0 +1,397 @@
+/* 登录页 —— 只写这一页独有的东西，颜色一律用 style.css 的变量（深色模式自动跟随） */
+
+.login-body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.login-main {
+  /* 容器查询锚点：.login-card 是 min(880px,100%) 的两栏栅格，按 .login-main 实宽降列。
+     窗口下限 1100px（main.js WINDOW_MIN），原来的 @media (max-width:760px) 永远不触发。 */
+  container-type: inline-size;
+  container-name: loginmain;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  overflow: auto;
+}
+
+/* ---------------------------------------------------------------- 卡片 */
+
+.login-card {
+  width: min(880px, 100%);
+  display: grid;
+  grid-template-columns: minmax(0, 320px) minmax(0, 1fr);
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg, 18px);
+  box-shadow: var(--shadow-pop, 0 24px 60px rgba(0, 0, 0, .18));
+  overflow: hidden;
+}
+
+/* ---------------------------------------------------------------- 左：品牌 */
+
+.login-brand {
+  padding: 34px 28px;
+  background: var(--bg-2);
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lb-mark { line-height: 0; display: grid; place-items: center; }
+.lb-mark img { width: 52px; height: 52px; display: block; }
+
+.lb-title {
+  margin: 6px 0 0;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: .04em;
+}
+
+.lb-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--fg-2);
+  line-height: 1.7;
+}
+
+.lb-points {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--fg-2);
+}
+
+.lb-points li {
+  position: relative;
+  padding-left: 14px;
+}
+
+.lb-points li::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: .65;
+}
+
+.lb-points b {
+  color: var(--fg);
+  font-weight: 650;
+}
+
+.lb-foot {
+  margin: auto 0 0;
+  padding-top: 18px;
+  font-size: 11.5px;
+  line-height: 1.8;
+  color: var(--fg-3);
+  border-top: 1px dashed var(--line-2);
+}
+
+/* ---------------------------------------------------------------- 右：表单 */
+
+.login-form {
+  padding: 30px 32px 24px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.lf-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lf-h {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.lf-note {
+  margin: -4px 0 2px;
+  font-size: 12px;
+  color: var(--fg-3);
+  line-height: 1.7;
+}
+
+.lf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+.lf-field > span {
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+
+.lf-field input {
+  height: 36px;
+  padding: 0 11px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm, 10px);
+  outline: none;
+  transition: border-color .12s, box-shadow .12s;
+}
+
+.lf-field input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.lf-field input:disabled {
+  opacity: .6;
+  cursor: not-allowed;
+}
+
+.lf-row {
+  display: flex;
+  gap: 8px;
+}
+
+.lf-row input { flex: 1 1 auto; min-width: 0; }
+
+.lf-hint {
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  line-height: 1.6;
+  min-height: 0;
+}
+
+.lf-hint.warn { color: var(--warn); }
+
+/* 主按钮 */
+.lf-primary {
+  margin-top: 4px;
+  height: 38px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13.5px;
+  font-weight: 650;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background .12s, transform .06s;
+}
+
+.lf-primary:hover:not(:disabled) { background: var(--accent-2); border-color: var(--accent-2); }
+.lf-primary:active:not(:disabled) { transform: translateY(1px); }
+
+.lf-primary:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+/* 次按钮 */
+.lf-ghost {
+  height: 36px;
+  padding: 0 14px;
+  flex: 0 0 auto;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--bg-3);
+  color: var(--fg);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color .12s, background .12s;
+}
+
+.lf-ghost:hover:not(:disabled) { border-color: var(--accent-line); background: var(--accent-soft); }
+.lf-ghost:disabled { opacity: .5; cursor: not-allowed; }
+.lf-ghost.wide { width: 100%; margin-top: 6px; }
+
+/* 文字链 */
+.lf-links {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.lf-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-3);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+}
+
+.lf-link:hover { color: var(--accent); text-decoration-color: var(--accent-line); }
+
+/* 错误 */
+.lf-err {
+  margin: 0;
+  padding: 8px 11px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--err);
+  background: var(--err-soft);
+  border: 1px solid var(--err-soft);
+  border-radius: var(--radius-sm, 10px);
+}
+
+/* 已登录 */
+.lf-who {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 14px);
+}
+
+.lf-avatar {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.lf-who-txt {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.lf-who-txt b {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.lf-who-txt span {
+  font-size: 12px;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------- 服务状态 */
+
+.lf-server {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line-2);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  min-width: 0;
+}
+
+.lf-server > span:nth-child(2) {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lf-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--fg-3);
+  opacity: .5;
+}
+
+.lf-dot.on {
+  background: var(--ok);
+  opacity: 1;
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+
+.lf-dot.bad {
+  background: var(--err);
+  opacity: 1;
+  box-shadow: 0 0 0 3px var(--err-soft);
+}
+
+.lf-cfg {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ---------------------------------------------------------------- 窄窗 */
+
+/* 内容区 = .login-main 宽 − 48（padding 24×2）。内容区 < 620 时 320px 左栏 + 右栏挤不下，降单列。 */
+@container loginmain (max-width: 668px) {
+  .login-card { grid-template-columns: minmax(0, 1fr); }
+  .login-brand { border-right: 0; border-bottom: 1px solid var(--line); padding: 22px 20px; }
+  .lb-points { display: none; }
+  .lb-foot { margin-top: 8px; }
+  .login-form { padding: 22px 20px; }
+}
+
+/* 标题栏按钮（主页 home.css 里那套是 scoped 到 body.home-body，这里单独来一份） */
+.titlebar .tb-spacer { flex: 1 1 auto; }
+
+.titlebar .tb-icon {
+  width: 26px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: none;
+  color: var(--fg-2);
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.titlebar .tb-icon:hover {
+  border-color: var(--line-2);
+  background: var(--bg-3);
+  color: var(--fg);
+}

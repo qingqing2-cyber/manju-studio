@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' manju: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:*" />
+<title>登录 · 许愿台</title>
+<script src="error-guard.js"></script>
+<script src="theme-boot.js"></script>
+<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="login.css" />
+<link rel="stylesheet" href="splash.css" />
+  <link rel="preload" as="image" href="logo/mark-104.png" />
+  <style>
+    #splash:empty { display: none; }
+    #splash {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background-color: #FBF6EF;
+      background-image: radial-gradient(120% 90% at 50% 12%, #F6EEE2 0%, #FBF6EF 42%, #F3E9DC 100%);
+    }
+    html[data-theme="dark"] #splash {
+      background-color: #1A1614;
+      background-image: radial-gradient(120% 90% at 50% 12%, #241F1C 0%, #1A1614 42%, #201B18 100%);
+    }
+    #splash .splash-ring {
+      position: relative;
+      width: 172px;
+      height: 172px;
+      display: grid;
+      place-items: center;
+    }
+    #splash .ring {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      transform: rotate(-90deg);
+      overflow: visible;
+    }
+    #splash .ring-track { fill: none; stroke: #DCC9B4; stroke-width: 2; opacity: .55; }
+    #splash .ring-bar {
+      fill: none;
+      stroke: #E9A23B;
+      stroke-width: 3.4;
+      stroke-linecap: round;
+      stroke-dasharray: 490.1;
+      stroke-dashoffset: 470;
+    }
+    #splash .splash-mark {
+      position: relative;
+      width: 104px;
+      height: 104px;
+      display: grid;
+      place-items: center;
+    }
+    #splash .splash-mark img {
+      width: 104px;
+      height: 104px;
+      display: block;
+      transform: scale(1.06);
+    }
+    #splash .splash-name {
+      margin-top: 26px;
+      font-size: 21px;
+      font-weight: 600;
+      letter-spacing: .28em;
+      text-indent: .28em;
+      color: #3A2E24;
+    }
+    #splash .splash-sub {
+      margin-top: 10px;
+      font-size: 12px;
+      letter-spacing: .12em;
+      color: #8A7563;
+    }
+    html[data-theme="dark"] #splash .splash-name { color: #F0E7DC; }
+    html[data-theme="dark"] #splash .splash-sub { color: #A08E7C; }
+    html[data-theme="dark"] #splash .ring-track { stroke: #4A4038; }
+
+    /* 四角藤蔓。样式必须也在这里给一份：SVG 的 path 默认 fill 是黑色，
+       要是等 splash.css 才上色，首帧会看到一堆黑块。--grow 初值 0，
+       所以第一帧就是「藤蔓一根都没长」的干净画面。 */
+    #splash .splash-vine {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      opacity: .9;
+    }
+    #splash .vine-stem path {
+      fill: none;
+      stroke: #8FA86B;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      stroke-dasharray: 1;
+      stroke-dashoffset: calc(1 - clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1));
+    }
+    #splash .vine-tendril path {
+      fill: none;
+      stroke: #A3BC80;
+      stroke-linecap: round;
+      opacity: .78;
+      stroke-dasharray: 1;
+      stroke-dashoffset: calc(1 - clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1));
+    }
+    #splash .vine-leaf-a path {
+      fill: #A6C07E;
+      opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .95);
+    }
+    #splash .vine-leaf-b path {
+      fill: #93B06A;
+      opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .95);
+    }
+    #splash .vine-leaf-c path {
+      fill: #B9CE96;
+      opacity: calc(clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1) * .92);
+    }
+    html[data-theme="dark"] #splash .vine-stem path { stroke: #6E8A4F; }
+    html[data-theme="dark"] #splash .vine-tendril path { stroke: #6D8A50; }
+    html[data-theme="dark"] #splash .vine-leaf-a path { fill: #6E8C4E; }
+    html[data-theme="dark"] #splash .vine-leaf-b path { fill: #5F7B42; }
+    html[data-theme="dark"] #splash .vine-leaf-c path { fill: #82A05F; }
+        /* 花：五瓣 + 花心。
+       花瓣的方位由外层 g 的 rotate 决定，这里的 transform 只管「花苞收拢 → 张开」，
+       两者不能写在同一层（CSS transform 会盖掉属性 transform）。
+       transform-origin: 0 0 是关键：花瓣 path 的起点就是花心，绕原点缩放才是
+       「从心里长出来」，绕包围盒中心缩放会整朵平移。
+       --p 是这一片自己的开花进度，由 --grow 与它自己的 --a/--k 算出来，所以开花
+       和藤蔓共用一条时间轴：藤长到那儿，花才开。--pc 是收拢时的偏转角度。 */
+    #splash .vine-flower .vp {
+      fill: #F7C6AE;
+      stroke: #D28762;
+      stroke-width: .55;
+      stroke-linejoin: round;
+      transform-box: view-box;
+      transform-origin: 0 0;
+      --p: clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1);
+      transform: rotate(calc(var(--pc, 0) * 1deg * (1 - var(--p))))
+                 scale(calc(.16 + .84 * var(--p)));
+      opacity: calc(var(--p) * .95);
+    }
+    #splash .vine-flower .vfc {
+      fill: #E8913F;
+      transform-box: view-box;
+      transform-origin: 0 0;
+      --p: clamp(0, (var(--grow, 0) - var(--a, 0)) * var(--k, 1), 1);
+      transform: scale(calc(.2 + .8 * var(--p)));
+      opacity: calc(var(--p) * .9);
+    }
+    html[data-theme="dark"] #splash .vine-flower .vp { fill: #EDB69C; stroke: #8E5E45; }
+    html[data-theme="dark"] #splash .vine-flower .vfc { fill: #C87A38; }
+  </style>
+</head>
+<body class="login-body">
+
+<!-- 启动动画的壳与静态首帧。窗口 show:false 等 ready-to-show，
+     而它在「首次绘制之前」触发、那一刻脚本还没跑 —— 所以第一帧能画什么，
+     取决于这里写死了什么。环 + 标 + 名字先画出来，屏幕就不会是纯色空白；
+     四角藤蔓由 splash-vine.js 生成，进度由 splash.js 的 setProgress() 同步。 -->
+<div id="splash" class="splash">
+  <div class="splash-ring">
+    <svg class="ring" viewBox="0 0 172 172" aria-hidden="true">
+      <defs>
+        <linearGradient id="wishRingGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#E9A23B" />
+          <stop offset=".55" stop-color="#F6C56B" />
+          <stop offset="1" stop-color="#8FB6EA" />
+        </linearGradient>
+      </defs>
+      <circle class="ring-track" cx="86" cy="86" r="78" />
+      <circle class="ring-bar" cx="86" cy="86" r="78" />
+    </svg>
+    <div class="splash-mark">
+      <span class="splash-glow" aria-hidden="true"></span>
+      <img src="logo/mark-104.png" width="104" height="104" alt="" aria-hidden="true" draggable="false" />
+    </div>
+  </div>
+  <div class="splash-name">许愿台</div>
+  <div class="splash-sub">把一句话，写成一场戏</div>
+</div>
+
+<div id="titlebar" class="titlebar">
+  <span class="tb-brand-mark" data-logo="20"></span>
+  <span class="tb-name">许愿台</span>
+  <span class="tb-sub">Wishloom</span>
+  <span class="tb-spacer"></span>
+  <button id="btn-theme" class="tb-icon" type="button" title="切换深浅色">◐</button>
+  <button id="btn-close" class="tb-icon" type="button" title="回到主页">✕</button>
+</div>
+
+<main class="login-main">
+  <div class="login-card">
+
+    <!-- 左：品牌 -->
+    <aside class="login-brand">
+      <div class="lb-mark" data-logo="52"></div>
+      <h1 class="lb-title">许愿台</h1>
+      <p class="lb-sub">写下你想写的，拍出你想拍的。</p>
+      <ul class="lb-points">
+        <li><b>写小说</b>：设定、大纲、人物、伏笔，一章一章往下写。</li>
+        <li><b>拍短剧</b>：拆角色、拆分镜、出图出视频，一路到成片。</li>
+        <li><b>一本书</b>：写好的正文直接交给短剧模式，原文一个字不动。</li>
+      </ul>
+      <p class="lb-foot">账号只用来同步你的书架和笔名。<br />不登录也能用，作品都存在这台机器上。</p>
+    </aside>
+
+    <!-- 右：表单 -->
+    <section class="login-form">
+
+      <!-- 登录 -->
+      <div class="lf-view" data-view="login">
+        <h2 class="lf-h">登录</h2>
+        <p class="lf-note" id="login-note">用注册时的邮箱和密码。</p>
+        <label class="lf-field">
+          <span>邮箱</span>
+          <input id="login-email" type="email" autocomplete="username" placeholder="you@example.com" />
+        </label>
+        <label class="lf-field">
+          <span>密码</span>
+          <input id="login-pass" type="password" autocomplete="current-password" placeholder="至少 8 位" />
+        </label>
+        <p class="lf-err" id="login-err" hidden></p>
+        <button id="btn-do-login" class="lf-primary" type="button">登录</button>
+        <div class="lf-links">
+          <button class="lf-link" type="button" data-go="signup">还没有账号？注册</button>
+          <button class="lf-link" type="button" data-go="forgot">忘了密码</button>
+        </div>
+      </div>
+
+      <!-- 注册 -->
+      <div class="lf-view" data-view="signup" hidden>
+        <h2 class="lf-h">注册</h2>
+        <p class="lf-note">邮箱收一个 6 位验证码，填进来就成。</p>
+        <label class="lf-field">
+          <span>邮箱</span>
+          <input id="su-email" type="email" autocomplete="username" placeholder="you@example.com" />
+        </label>
+        <label class="lf-field">
+          <span>验证码</span>
+          <div class="lf-row">
+            <input id="su-code" type="text" inputmode="numeric" maxlength="6" placeholder="6 位数字" autocomplete="one-time-code" />
+            <button id="btn-su-code" class="lf-ghost" type="button">发验证码</button>
+          </div>
+          <em class="lf-hint" id="su-code-hint"></em>
+        </label>
+        <label class="lf-field">
+          <span>笔名</span>
+          <input id="su-pen" type="text" maxlength="24" placeholder="作品上署的名字" />
+        </label>
+        <label class="lf-field">
+          <span>密码</span>
+          <input id="su-pass" type="password" autocomplete="new-password" placeholder="至少 8 位" />
+        </label>
+        <label class="lf-field">
+          <span>再输一遍</span>
+          <input id="su-pass2" type="password" autocomplete="new-password" placeholder="两遍要一样" />
+        </label>
+        <p class="lf-err" id="su-err" hidden></p>
+        <button id="btn-do-signup" class="lf-primary" type="button">注册并登录</button>
+        <div class="lf-links">
+          <button class="lf-link" type="button" data-go="login">已经有账号了</button>
+        </div>
+      </div>
+
+      <!-- 忘记密码 -->
+      <div class="lf-view" data-view="forgot" hidden>
+        <h2 class="lf-h">重设密码</h2>
+        <p class="lf-note">给你注册的邮箱发一个码，验过就能改。</p>
+        <label class="lf-field">
+          <span>邮箱</span>
+          <input id="fg-email" type="email" autocomplete="username" placeholder="you@example.com" />
+        </label>
+        <label class="lf-field">
+          <span>验证码</span>
+          <div class="lf-row">
+            <input id="fg-code" type="text" inputmode="numeric" maxlength="6" placeholder="6 位数字" autocomplete="one-time-code" />
+            <button id="btn-fg-code" class="lf-ghost" type="button">发验证码</button>
+          </div>
+          <em class="lf-hint" id="fg-code-hint"></em>
+        </label>
+        <label class="lf-field">
+          <span>新密码</span>
+          <input id="fg-pass" type="password" autocomplete="new-password" placeholder="至少 8 位" />
+        </label>
+        <label class="lf-field">
+          <span>再输一遍</span>
+          <input id="fg-pass2" type="password" autocomplete="new-password" placeholder="两遍要一样" />
+        </label>
+        <p class="lf-err" id="fg-err" hidden></p>
+        <button id="btn-do-reset" class="lf-primary" type="button">改密码并登录</button>
+        <div class="lf-links">
+          <button class="lf-link" type="button" data-go="login">回去登录</button>
+        </div>
+      </div>
+
+      <!-- 已登录 -->
+      <div class="lf-view" data-view="done" hidden>
+        <h2 class="lf-h">已登录</h2>
+        <div class="lf-who">
+          <div class="lf-avatar" id="done-avatar">月</div>
+          <div class="lf-who-txt">
+            <b id="done-pen">—</b>
+            <span id="done-email">—</span>
+          </div>
+        </div>
+        <p class="lf-note" id="done-note">登录状态已存在这台机器上，下次开机不用再输。</p>
+        <button id="btn-do-logout" class="lf-ghost wide" type="button">退出登录</button>
+        <div class="lf-links">
+          <button class="lf-link" type="button" data-go="back">回到主页</button>
+        </div>
+      </div>
+
+      <div class="lf-server" id="lf-server">
+        <span class="lf-dot" id="lf-dot"></span>
+        <span id="lf-server-txt">正在连账号服务…</span>
+        <button id="btn-server-cfg" class="lf-link" type="button">改地址</button>
+      </div>
+
+      <div class="lf-cfg" id="lf-cfg" hidden>
+        <label class="lf-field">
+          <span>账号服务地址</span>
+          <input id="cfg-base" type="text" placeholder="http://127.0.0.1:7710" />
+          <em class="lf-hint">自己部署就把 server/ 放到那台机器上跑起来，填它的地址。</em>
+        </label>
+        <div class="lf-links">
+          <button id="btn-cfg-save" class="lf-link" type="button">保存并重试</button>
+          <button id="btn-cfg-cancel" class="lf-link" type="button">取消</button>
+        </div>
+      </div>
+
+    </section>
+  </div>
+</main>
+
+<div id="toast" class="home-toast" hidden></div>
+<script src="login.js"></script>
+<script src="splash-vine.js"></script>
+<script src="splash.js"></script>
+<script src="logo.js"></script>
+</body>
+</html>

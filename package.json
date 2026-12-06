@@ -1,0 +1,200 @@
+{
+  "name": "manju-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "许愿台 - 从小说到短剧的一体化创作台",
+  "author": "wishloom",
+  "productName": "许愿台",
+  "license": "GPL-3.0",
+  "homepage": "https://github.com/qingqing2-cyber/manju-studio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qingqing2-cyber/manju-studio.git"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --import ./tests/loader.mjs --test tests/",
+    "mcp": "node mcp-server.mjs",
+    "dist": "electron-builder --win portable",
+    "dist:dir": "electron-builder --dir",
+    "icon": "python scripts/make-icon.py",
+    "dist:installer": "electron-builder --win nsis",
+    "dist:portable": "electron-builder --win portable",
+    "pack:win": "node scripts/pack-win.mjs",
+    "pack:win:portable": "node scripts/pack-win.mjs --portable",
+    "build:stage": "esbuild core/stage/entry.js --bundle --format=esm --minify --outfile=renderer/vendor/stage.bundle.js",
+    "e2e": "electron tests/e2e/run.cjs",
+    "e2e:real": "electron tests/e2e/real-app.cjs"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.24.0",
+    "mp4-muxer": "^5.2.2",
+    "three": "^0.184.0"
+  },
+  "build": {
+    "appId": "com.wishloom.studio",
+    "productName": "许愿台",
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.cjs",
+      "!preload.mjs",
+      "mcp-server.mjs",
+      "ComyFlash/**/*",
+      "core/**/*",
+      "renderer/**/*",
+      "data/**/*",
+      "prompts/**/*",
+      "skills/**/*",
+      "skills-novel/**/*",
+      "market/**/*",
+      "vendor/**/*",
+      "package.json",
+      "CHANGELOG.md",
+      "LICENSE",
+      "docs/*.md",
+      "docs/*.json",
+      "node_modules/billion-context/**/*",
+      "node_modules/mysql2/**/*",
+      "node_modules/zod/**/*",
+      "node_modules/iconv-lite/**/*",
+      "node_modules/safer-buffer/**/*",
+      "node_modules/lru.min/**/*",
+      "node_modules/sql-escaper/**/*",
+      "node_modules/aws-ssl-profiles/**/*",
+      "node_modules/generate-function/**/*",
+      "node_modules/long/**/*",
+      "node_modules/is-property/**/*",
+      "node_modules/electron-updater/**/*",
+      "node_modules/builder-util-runtime/**/*",
+      "node_modules/fs-extra/**/*",
+      "node_modules/graceful-fs/**/*",
+      "node_modules/jsonfile/**/*",
+      "node_modules/universalify/**/*",
+      "node_modules/js-yaml/**/*",
+      "node_modules/argparse/**/*",
+      "node_modules/lazy-val/**/*",
+      "node_modules/lodash.escaperegexp/**/*",
+      "node_modules/lodash.isequal/**/*",
+      "node_modules/semver/**/*",
+      "node_modules/tiny-typed-emitter/**/*",
+      "node_modules/debug/**/*",
+      "node_modules/ms/**/*",
+      "node_modules/sax/**/*",
+      "!**/*.test.mjs",
+      "!**/*.bak*",
+      "!**/*.broken",
+      "!**/*.repaired",
+      "!**/*.orig",
+      "!**/*.old",
+      "!**/.probe/**",
+      "!**/__pycache__/**",
+      "!**/.DS_Store",
+      "!**/Thumbs.db",
+      "!**/*.log",
+      "!ComyFlash/models/config.json",
+      "!ComyFlash/融合交付说明.md",
+      "!ComyFlash/PROVENANCE.md",
+      "!renderer/_deleted_*",
+      "!skills/dreamina-free-credits/scripts/_ctx.json",
+      "!dreamina-accounts.json",
+      "!userdata/**",
+      "!**/.diag/**",
+      "!**/.venv*/**",
+      "!**/*.pyc",
+      "!**/*.pdb",
+      "!**/_bak_archive/**",
+      "!**/node_modules/.cache/**",
+      "!**/*.before-*",
+      "!**/*.broken-*",
+      "!**/*.BROKEN-*",
+      "!**/*.old-*",
+      "!node_modules/**/*.ts",
+      "!node_modules/**/*.cts",
+      "!node_modules/**/*.mts",
+      "!node_modules/**/*.tsx",
+      "!node_modules/**/*.map",
+      "!node_modules/**/*.md",
+      "!node_modules/**/README*",
+      "!node_modules/**/CHANGELOG*",
+      "!node_modules/**/HISTORY*"
+    ],
+    "asarUnpack": [
+      "node_modules/billion-context/**/*",
+      "node_modules/mysql2/**/*",
+      "node_modules/zod/**/*",
+      "node_modules/iconv-lite/**/*",
+      "node_modules/safer-buffer/**/*",
+      "node_modules/lru.min/**/*",
+      "node_modules/sql-escaper/**/*",
+      "node_modules/aws-ssl-profiles/**/*",
+      "node_modules/generate-function/**/*",
+      "node_modules/long/**/*",
+      "node_modules/is-property/**/*",
+      "ComyFlash/**/*"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.ico",
+      "signtoolOptions": {
+        "rfc3161TimeStampServer": "http://timestamp.digicert.com",
+        "signingHashAlgorithms": [
+          "sha256"
+        ]
+      },
+      "publisherName": "Wishloom Studio 许愿台"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "qingqing2-cyber",
+      "repo": "manju-studio",
+      "releaseType": "release"
+    },
+    "portable": {
+      "artifactName": "许愿台-便携版-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "许愿台",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "artifactName": "许愿台-安装版-${version}.${ext}"
+    },
+    "extraResources": [
+      {
+        "from": "bin",
+        "to": "bin",
+        "filter": [
+          "**/*",
+          "!unins*",
+          "!*.ico"
+        ]
+      }
+    ]
+  },
+  "dependencies": {
+    "billion-context": "^0.1.218",
+    "electron-updater": "^6.8.11",
+    "node-edge-tts": "^1.2.12",
+    "spessasynth_core": "^4.4.14",
+    "undici": "^6.29.1"
+  }
+}
