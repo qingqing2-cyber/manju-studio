@@ -189,6 +189,8 @@ const api = {
   createProject: (opts) => call('project:create', opts),
   readProject: (id) => call('project:read', id),
   patchProject: (id, patch) => call('project:patch', id, patch),
+  /** 切某一镜的版本（只改 current，不删旧版本）。kind: image/video/videoHq/audio */
+  shotSetVersion: (id, shotId, kind, n) => call('shot:setVersion', id, shotId, kind, n),
   deleteProject: (id) => call('project:delete', id),
   /** 选一个文件夹当项目根。只返回路径，不落盘。→ { canceled, dir } */
   pickProjectRoot: (payload) => call('project:pickRoot', payload),
@@ -370,6 +372,16 @@ const api = {
   testEditChannel: () => call('edit:test'),
   /** 跑一遍：先看画面，再排剪（同一次调用） */
   editRun: (id, chapterId, opts) => call('edit:run', id, chapterId, opts),
+  /** 按配音自动收镜：逐镜测配音长度，把镜头尾巴收掉。只算不写盘，返回 EDL 给界面看 */
+  editAutoEdl: (id, chapterId, opts) => call('edit:autoEdl', id, chapterId, opts),
+  /** 把一份剪辑建议翻成决定书（与 Agent 共用 core/concat/plan-edl.js，界面不再自己算） */
+  editEdlFromPlan: (id, planId) => call('edit:edlFromPlan', id, planId),
+  /** 喊停「按配音自动收镜」：下一镜开头生效，取消后这次的结果作废 */
+  editCancelAutoEdl: () => call('edit:cancelAutoEdl'),
+  /** 读这一章存下来的草稿决定书（「落库」模式下才有） */
+  editDraftEdl: (id, chapterId) => call('edit:draftEdl', id, chapterId),
+  /** 存/删草稿决定书：传 draft 保存，传 null 清掉 */
+  editSaveDraftEdl: (id, chapterId, draft) => call('edit:saveDraftEdl', id, chapterId, draft),
   editList: (id, chapterId) => call('edit:list', id, chapterId),
   editDeletePlans: (id, planIds) => call('edit:deletePlans', id, planIds),
   /** 最近一次审片结果（只读，界面显示历史） */

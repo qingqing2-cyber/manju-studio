@@ -4364,6 +4364,27 @@ input, textarea, select, button, optgroup, option {
   color: var(--tb-fg);
   box-shadow: none;
 }
+/**
+ * 「正在逐镜测配音…」的浮条。
+ *
+ * 为什么固定在右下角：测的时候工具栏随时会被重画（切章、进度回调），
+ * 挂在工具栏里会被一起清掉。这条由 autoTrimByVoice 自己 append 到 body、
+ * 跑完自己 remove，不参与任何重画。
+ */
+.auto-trim-bar {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--panel, #fff);
+  border: 1px solid var(--line, #d8d8d8);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+}
 .btn.toolbar-btn:hover,
 .btn.toolbar-btn.primary:hover,
 .btn.toolbar-btn.ghost:hover,
@@ -7120,6 +7141,40 @@ select.mp-native {
    textarea 用 -webkit-text-security 遮，input 用 type=password 由浏览器遮。 */
 textarea.key-mask { -webkit-text-security: disc; letter-spacing: 1px; }
 textarea.key-mask.key-shown { -webkit-text-security: none; letter-spacing: normal; }
+
+/* API Key 输入框（设置页 · 参数与模型）。
+   原来是一个贴满整行、又高又空的框，key 被遮成圆点也看不出填了几个（用户 m31661）。
+   现在：固定视觉高度的等宽小框，聚焦时描边变强调色；「显示」按钮挪到框的右上角里侧，
+   不再单独占一行。 */
+#cfg-edit-key-row { display: block; position: relative; }
+#cfg-edit-key {
+  width: 100%; min-height: 56px; max-height: 132px; resize: vertical;
+  font: 12px/1.7 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  padding: 9px 64px 9px 11px;
+  border: 1px solid var(--line); border-radius: 9px;
+  background: var(--mat); color: var(--fg-1);
+  transition: border-color .15s, box-shadow .15s;
+}
+#cfg-edit-key:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, .06);
+}
+#cfg-edit-key::placeholder { color: var(--fg-3); letter-spacing: 0; }
+#cfg-edit-key-row .key-eye {
+  position: absolute; top: 8px; right: 8px; margin: 0;
+  padding: 1px 8px; font-size: 10.5px; line-height: 1.8;
+  border-radius: 999px; background: var(--bg);
+}
+
+/* 剪辑通道不单独填 key（跟「文本模型」共用）时，输入框整块收起来，只留这行提示。 */
+.key-shared-tip {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin-top: 2px; padding: 4px 10px;
+  font-size: 11.5px; line-height: 1.6;
+  color: var(--fg-2); background: var(--mat);
+  border: 1px dashed var(--line); border-radius: 999px;
+}
+.key-shared-tip::before { content: '🔑'; font-size: 11px; }
 .key-eye {
   margin-top: 4px; padding: 2px 10px; font-size: 11px; line-height: 1.6;
   border: 1px solid var(--line, #ddd); border-radius: 6px; cursor: pointer;

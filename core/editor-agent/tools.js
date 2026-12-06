@@ -22,6 +22,9 @@ import { analyzeBeats } from '../media-check.js'
 import { keptIds, validateEdl, layoutTimeline, coerceEdl, edlSummary } from '../concat/edl.js'
 import { chapterShots, currentVideoRel, defaultEdl, renderFilm } from '../concat/render.js'
 import { reviewFilm, saveReview, latestReview, transitionMarks } from '../concat/review.js'
+import { trimToVoiceEdl } from '../concat/auto-edit.js'
+import { rankPlan, rankSummary } from '../concat/rank.js'
+import { edlFromPlan } from '../concat/plan-edl.js'
 // 2026-12-05 用户明确：ffmpeg 直出 mp4 那条路他自己不要了，统一走剪映。
 // 原 `import { concatStatus } from '../concat/engine.js'` 已删（engine.js 整文件删除）。
 
@@ -265,6 +268,152 @@ const PLAN_TOOLS = [
 // =================================================================== 动手
 
 const GEN_TOOLS = [
+  // ↓ 2026-12-06 加的三个：按配音收镜 / 打分 / 采纳建议。
+  // 注意：它们物理上排在 GEN_TOOLS 里（紧挨着 render_film），但**行为由 kind 决定** ——
+  // auto_trim_by_voice、adopt_plan 是 plan（改决定书，要停下给人看），
+  // score_plan 是 read（纯计算）。别照数组名判断停不停。
+  {
+    name: 'auto_trim_by_voice',
+    kind: 'plan',
+    label: '按配音自动收镜',
+    desc:
+      '逐镜量配音的长度，把「话已经说完之后的静音尾巴」收掉，直接写成决定书。' +
+      '**不渲染、不花钱**，但要花几秒 ffmpeg 静音检测（每镜一次）。' +
+      '只收尾巴、不动开头：配音在草稿里是从每镜第 0 秒落轨的，剪开头会声画不同步。' +
+      '没有配音的镜一律保留。收完记得 preview_edl 看一眼，或者接着 score_plan 打分。',
+    params: {
+      chapter: '章节 id 或名字',
+      tailPad: '配音结束后再多留几秒（默认 0.3）',
+      minSave: '至少能省这么多秒才动这一镜（默认 0.15，太小会把气口剪碎）',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad('找不到这一章')
+      const shots = chapterShots(p, ch.id)
+      if (!shots.length) return bad('这一章还没有出好的视频，收不了')
+
+      const { edl, report } = await trimToVoiceEdl(ctx.projectId, ch.id, {
+        tailPad: Number.isFinite(Number(a.tailPad)) ? Number(a.tailPad) : undefined,
+        minSave: Number.isFinite(Number(a.minSave)) ? Number(a.minSave) : undefined,
+        onProgress: (e) => ctx.onProgress?.(e),
+      })
+
+      const check = validateEdl(edl, shots)
+      if (!check.ok) return bad(`收镜结果没通过校验：\n- ${check.errs.join('\n- ')}`, { errors: check.errs })
+
+      p.edl = p.edl && typeof p.edl === 'object' ? p.edl : {}
+      p.edl[ch.id] = edl
+      await writeProject(p)
+
+      if (!report.trimmed) {
+        return ok(
+          `「${ch.name}」${report.total} 镜里没有可收的：配音都顶到镜尾，或者这几镜还没有配音。决定书没动。`,
+          { trimmed: 0, before: report.before, after: report.after },
+        )
+      }
+      const lines = report.rows
+        .filter((r) => Number(r.saved) > 0)
+        .slice(0, 8)
+        .map((r) => `${r.id} ${r.src}s→${r.out}s（配音 ${r.speechEnd}s 说完）`)
+      return ok(
+        `「${ch.name}」收了 ${report.trimmed}/${report.total} 镜：${report.before}s → ${report.after}s（省 ${report.saved}s）\n` +
+          lines.join('\n') +
+          (check.warns.length ? `\n要注意：\n- ${check.warns.join('\n- ')}` : ''),
+        { trimmed: report.trimmed, before: report.before, after: report.after, saved: report.saved },
+      )
+    },
+  },
+  {
+    name: 'score_plan',
+    kind: 'read',
+    label: '给决定书打个分',
+    desc:
+      '按五个维度（开头抓不抓人 / 叙事连不连贯 / 有没有内容 / 节奏有没有起伏 / 平台适配）' +
+      '给决定书打分，外加几条硬性否决（第一镜就删、最后一镜就删、总长太短、把台词剪断…）。' +
+      '**只看不写**。默认打当前决定书，也能打某一份剪辑建议（给 planId）。分数低就别急着导草稿。',
+    params: {
+      chapter: '章节 id 或名字',
+      planId: '可选。打某一份剪辑建议（editPlans 里的 id），不给就打当前决定书',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad('找不到这一章')
+      const shots = chapterShots(p, ch.id)
+
+      let plan = null
+      if (a.planId) {
+        plan = (p.editPlans ?? []).find((x) => String(x.id) === String(a.planId))
+        if (!plan) return bad(`找不到剪辑建议 ${a.planId}`)
+      } else {
+        const edl = p.edl?.[ch.id]
+        if (!edl) return bad('这一章还没有决定书。先 write_edl 或 auto_trim_by_voice。')
+        // 决定书 → 评分器认识的形状（decisions）。
+        // keep 的判定看「out 有没有比原镜短」：短了就是 trim，否则整镜留。
+        plan = {
+          id: `EDL-${ch.id}`,
+          chapterId: ch.id,
+          decisions: (edl.shots ?? []).map((s) => {
+            const srcDur = Number((shots.find((x) => String(x.id) === String(s.id)) || {}).duration) || 0
+            const out = Number(s.out) || 0
+            return {
+              id: s.id,
+              keep: s.keep === 'cut' ? 'cut' : (out > 0 && out < srcDur - 0.01 ? 'trim' : 'full'),
+              seconds: out,
+              transition: s.transition || 'cut',
+              reason: s.reason || '',
+            }
+          }),
+        }
+      }
+
+      const r = rankPlan(plan, { shots, chapter: ch, project: p })
+      return ok(`${ch.name}｜${rankSummary(r)}`, { score: r })
+    },
+  },
+  {
+    name: 'adopt_plan',
+    kind: 'plan',
+    label: '采纳一份剪辑建议（变成决定书）',
+    desc:
+      '把 editPlans 里的某份建议转成决定书（等同界面上的「按这份剪」）。' +
+      '不传 planId 就采纳这一章最新的一份。转完会先校验，过了才落盘。' +
+      '采纳前建议先 score_plan 看一眼分数 —— 分数低说明这份建议本身有问题。',
+    params: {
+      chapter: '章节 id 或名字',
+      planId: '可选。采纳哪一份，不给就用最新一份',
+    },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad('找不到这一章')
+      const shots = chapterShots(p, ch.id)
+      if (!shots.length) return bad('这一章还没有出好的视频，采纳了也剪不出东西')
+
+      const plans = (p.editPlans ?? []).filter((x) => String(x.chapterId) === String(ch.id))
+      if (!plans.length) return bad('这一章还没有剪辑建议。先让人在「剪辑建议」里跑一遍，或者用 auto_trim_by_voice。')
+      const plan = a.planId
+        ? plans.find((x) => String(x.id) === String(a.planId))
+        : plans[plans.length - 1]
+      if (!plan) return bad(`找不到剪辑建议 ${a.planId}（这一章有：${plans.map((x) => x.id).join('、')}）`)
+
+      const { edl, kept, seconds } = edlFromPlan(plan, shots)
+      const check = validateEdl(edl, shots)
+      if (!check.ok) return bad(`这份建议转成决定书后没通过校验：\n- ${check.errs.join('\n- ')}`, { errors: check.errs })
+
+      p.edl = p.edl && typeof p.edl === 'object' ? p.edl : {}
+      p.edl[ch.id] = edl
+      await writeProject(p)
+
+      const sc = plan.score ? `\n评分：${plan.score.grade} ${plan.score.total}${plan.score.pass ? '' : '（有硬问题）'}` : ''
+      return ok(
+        `采纳了 ${plan.id}：「${ch.name}」留 ${kept} 镜，约 ${seconds}s。决定书已落盘，可以 preview_edl 或直接 render_film。${sc}` +
+          (check.warns.length ? `\n要注意：\n- ${check.warns.join('\n- ')}` : ''),
+        { planId: plan.id, kept, seconds },
+      )
+    },
+  },
   {
     name: 'render_film',
     kind: 'gen',

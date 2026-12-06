@@ -260,6 +260,12 @@ export async function planEdit(projectId, chapterId, { targetSeconds = 0, signal
     notes: String(parsed?.notes || '').slice(0, 300),
     model: r.raw?.model || r.raw?.message?.model || '',
   }
+  // 打分：这份建议能不能直接拿去剪。
+  // 抄 OpenMontage 的五维评分 + 独立成片测试（core/concat/rank.js），
+  // 存在建议里 —— 界面靠它显示徽标，采纳时靠它提醒「这几条不过别硬导」。
+  const { rankPlan } = await import('./concat/rank.js')
+  plan.score = rankPlan(plan, { shots: all, chapter: ch, project: p })
+
   p.editPlans.push(plan)
 
   const { writeProject } = await import('./store.js')

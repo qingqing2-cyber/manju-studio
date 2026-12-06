@@ -145,7 +145,10 @@ app.commandLine.appendSwitch('disable-renderer-backgrounding')
 
 // 自定义协议：manju://<相对数据根路径>
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'manju', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+  // corsEnabled 是给 fetch() 用的：只有 supportFetchAPI 还不够，Electron 会把
+  // 跨 scheme 的请求当不透明来源直接拒掉（"Failed to fetch"）。
+  // 波形条要 decodeAudioData，必须能读到字节 —— 2026-12-06 实测需要这一项。
+  { scheme: 'manju', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
 ])
 
 /**
@@ -694,6 +697,32 @@ app.whenReady().then(async () => {
   //   manju://abs/<绝对路径>              —— 项目放在用户自选文件夹里时，资产根本不在
   //                                          数据根下，只能按绝对路径取。允许的范围
   //                                          限于数据根 + 已登记的项目根（见下面 allowed）。
+  // 给渲染层的 fetch() 补 CORS 头。
+  //
+  // 为什么需要：<img src="manju://…"> 和 <audio src="manju://…"> 不受同源限制，
+  // 但 fetch() 受。波形条要 decodeAudioData，必须把字节读进来 ——
+  // 没有这个头，fetch 直接抛 "Failed to fetch"（2026-12-06 实测）。
+  //
+  // 2026-12-06 补：原来一律写 `*`，等于**任何**页面（包括本机某个网页、
+  // 星图窗口里跑的本地服务页面）都能 fetch 到本地文件。现在只回「本应用自己的页面」：
+  //   · file:// 页面发来的 Origin 是字符串 "null"
+  //   · 自定义协议页面发来的是 manju://…
+  // 别的来源不加这个头 —— 浏览器自己会拒绝跨源读取。
+  const withCors = (res, req) => {
+    try {
+      const origin = String(req?.headers?.get?.('origin') || '')
+      if (!origin || origin === 'null' || origin.startsWith('manju://')) {
+        const h = new Headers(res.headers)
+        h.set('Access-Control-Allow-Origin', origin || 'null')
+        h.set('Vary', 'Origin')
+        return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h })
+      }
+      return res
+    } catch {
+      return res
+    }
+  }
+
   protocol.handle('manju', async (req) => {
     try {
       const u = new URL(req.url)
@@ -725,9 +754,9 @@ app.whenReady().then(async () => {
         // 那个 <img> 指向的还是老路径。协议层兜住之后，这类迟到的请求照样能出图，
         // 而不是 404 + 浏览器裂图标。
         const back = await findMediaNearby(root, abs)
-        if (back) return net.fetch(pathToFileURL(back).toString())
+        if (back) return withCors(await net.fetch(pathToFileURL(back).toString()), req)
       }
-      return net.fetch(pathToFileURL(abs).toString())
+      return withCors(await net.fetch(pathToFileURL(abs).toString()), req)
     } catch (e) {
       // 不要把异常原文回给页面：这里的异常十有八九是 fs/net 抛的，
       // message 里带着**本机绝对路径**（<项目根>\data\...\xxx.png）。
@@ -1823,6 +1852,35 @@ handle('project:create', async (opts) => store.createProject(opts))
 handle('project:read', async (id) => store.readProject(id))
 handle('project:patch', async (id, patch) => store.patchProject(id, patch))
 handle('project:delete', async (id) => store.deleteProject(id))
+
+/**
+ * 切某一镜的版本（Backlot 的「渲染版本名」那个下拉）。
+ *
+ * 只改 `current`，不删任何文件、不动旧版本 —— 这是「挑哪一版进成片」，
+ * 不是「删掉不好看的」。旧版本留在 versions 里，随时切回去。
+ *
+ * 为什么单独开一个入口而不是让界面走 project:patch 整份回写：
+ * 整份回写会把界面手上那份**可能已经过期的 shots** 盖回去，
+ * 而切版本只该动一个数字。校验也在这里做（版本号必须真存在）。
+ */
+handle('shot:setVersion', async (id, shotId, kind, n) => {
+  const KINDS = ['image', 'video', 'videoHq', 'audio']
+  const k = String(kind || '')
+  if (!KINDS.includes(k)) throw new Error(`不认识的版本类目：${kind}`)
+  const num = Number(n)
+  if (!Number.isInteger(num) || num < 1) throw new Error(`版本号不对：${n}`)
+  const p = store.readProject(id)
+  const shot = (p.shots ?? []).find((s) => s.id === shotId)
+  if (!shot) throw new Error(`没有这一镜：${shotId}`)
+  const card = shot[k]
+  if (!card?.versions?.length) throw new Error(`${shotId} 还没有 ${k} 的任何版本`)
+  if (!card.versions.some((v) => Number(v.n) === num)) {
+    throw new Error(`${shotId} 的 ${k} 没有 v${num} 这一版（现有：${card.versions.map((v) => 'v' + v.n).join('、')}）`)
+  }
+  shot[k] = { ...card, current: num }
+  store.writeProject(p)
+  return { shotId, kind: k, current: num, versions: shot[k].versions.map((v) => Number(v.n)) }
+})
 
 // ------------------------------------------------------------ 小说手稿
 // 一章一个 <project>/chapters/C01.md，正文不进 project.json。
@@ -4007,6 +4065,88 @@ handle('edit:run', async (id, chapterId, opts) => {
 handle('edit:providers', async () => editChannels.listEditProviders())
 /** 当前剪辑通道的状态（能不能跑）。 */
 handle('edit:status', async () => editChannels.channelStatus())
+/**
+ * 按配音自动收镜：逐镜测配音实际说了多久，把镜头尾巴收掉。
+ *
+ * 只算、不写盘、不动任何文件 —— 返回一份 EDL 给界面看。
+ * 界面确认之后把它塞进「导剪映草稿」的 edl 参数，写出来的草稿就是收过的。
+ *
+ * 为什么只收尾巴不收开头：配音在剪映草稿里是从每一镜的第 0 秒落轨的
+ * （core/jianying/planner.js:274 `start: t.start`），剪开头会让画面往前跳、
+ * 声音留在原处 —— 那不是节奏，是声画不同步。详见 core/concat/auto-edit.js。
+ */
+handle('edit:autoEdl', async (id, chapterId, opts) => {
+  const { trimToVoiceEdl } = await import('./core/concat/auto-edit.js')
+  const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'silence' }) } catch { /* 窗口没了 */ } }
+  return trimToVoiceEdl(id, chapterId, { ...(opts ?? {}), onProgress: emit })
+})
+/**
+ * 把一份剪辑建议翻成决定书（界面上「按这份剪」走这里）。
+ *
+ * 2026-12-06：这段计算原来在渲染层自己写了一份（renderer/app.js 的 edlFromPlan），
+ * 和 core/concat/plan-edl.js 是两套代码 —— 改一处忘另一处，界面按出来的决定书
+ * 和 Agent 按出来的就会不一样。现在统一走 core，渲染层只负责显示。
+ */
+handle('edit:edlFromPlan', async (id, planId) => {
+  const { edlFromPlan } = await import('./core/concat/plan-edl.js')
+  const { chapterShots } = await import('./core/concat/render.js')
+  const p = store.readProject(id)
+  const plan = (p.editPlans ?? []).find((x) => String(x.id) === String(planId))
+  if (!plan) throw new Error(`找不到剪辑建议 ${planId}`)
+  const shots = chapterShots(p, plan.chapterId)
+  if (!shots.length) throw new Error('这一章还没有出好的视频，没法按建议剪')
+  const built = edlFromPlan(plan, shots)
+  return {
+    edl: built.edl,
+    keep: built.kept,
+    cut: built.rows.length - built.kept,
+    seconds: built.seconds,
+  }
+})
+/**
+ * 喊停「按配音自动收镜」。
+ *
+ * 三十镜逐镜跑 ffmpeg 要十几秒，这十几秒里原来点取消没用 —— 只能等。
+ * 现在循环每镜开头看一眼这个开关，最迟一镜之后停。
+ */
+handle('edit:cancelAutoEdl', async () => {
+  const { cancelAutoTrim } = await import('./core/concat/auto-edit.js')
+  cancelAutoTrim()
+  return { canceled: true }
+})
+/**
+ * 剪辑决定书的存放方式：候选 / 落库。
+ *
+ * 跟小说模式的「候选 / 落库」是一套意思：
+ *   候选 —— 只放在这次打开的界面里，关窗就没了。测一测、不满意不想要痕迹时用。
+ *   落库 —— 写进 project.json 的 `chapters[].draftEdl`，下次打开还在。
+ *
+ * 落库的是**草稿**，不是正式决定书：它不会自动生效，导草稿时才真的拿去剪；
+ * 也不会覆盖别人做的决定，只是让「测好的结果」熬过一次关窗。
+ */
+handle('edit:draftEdl', async (id, chapterId) => {
+  const p = store.readProject(id)
+  const ch = (p.chapters ?? []).find((c) => String(c.id) === String(chapterId))
+  return { draft: ch?.draftEdl ?? null }
+})
+handle('edit:saveDraftEdl', async (id, chapterId, draft) => {
+  const p = store.readProject(id)
+  const ch = (p.chapters ?? []).find((c) => String(c.id) === String(chapterId))
+  if (!ch) throw new Error('找不到这一章')
+  if (draft) {
+    // 只认 EDL 结构，别把界面上随手塞的东西写进项目文件
+    if (!draft.edl || !Array.isArray(draft.edl.shots)) throw new Error('这份决定书不是有效格式，没有保存')
+    ch.draftEdl = {
+      edl: draft.edl,
+      summary: String(draft.summary || ''),
+      at: new Date().toISOString(),
+    }
+  } else {
+    delete ch.draftEdl
+  }
+  store.writeProject(p)
+  return { saved: Boolean(draft) }
+})
 /** 试跑：真看图一次，确认这条通道能出声（花一次视觉调用） */
 handle('edit:test', async () => {
   const st = editChannels.channelStatus()

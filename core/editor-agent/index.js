@@ -243,11 +243,16 @@ async function runLoop(projectId, { providerId, onEvent, signal }) {
     onEvent?.({ type: 'tool-pick', tool: tool.name, label: tool.label, kind: tool.kind, args: act.args, thought: act.thought })
 
     // 三档停法。剪辑师这里 plan 也要停（决定书是整条链的地基）。
+    //
+    // 2026-12-06 修：原来 auto 模式只对 gen 停，plan 类工具（write_edl、
+    // auto_trim_by_voice、adopt_plan）会直接跑 —— 它们改的是**决定书**，
+    // 也就是「成片怎么剪」，一声不吭就覆盖掉人手工调好的那份。
+    // 跟上面这句注释说的「plan 也要停」对不上，按注释改。
     const mustAsk =
       mode === 'full'
         ? false
         : mode === 'auto'
-          ? tool.kind === 'gen'
+          ? (tool.kind === 'gen' || tool.kind === 'plan')
           : tool.kind !== 'read'
 
     if (mustAsk) {
@@ -378,6 +383,9 @@ function mediaOf(name, r, args) {
 /** 这一步要花多久 —— 说给人听的，不是精确值。 */
 function costHint(name, args = {}) {
   if (name === 'render_film') return '整章渲染，几分钟到十几分钟（看总时长）'
+  if (name === 'auto_trim_by_voice') return '逐镜跑一次静音检测，5 镜几秒、30 镜半分钟'
+  if (name === 'score_plan') return '纯计算，瞬间'
+  if (name === 'adopt_plan') return '纯计算，瞬间'
   if (name === 'preview_film') return '在内存里排一遍草稿，几秒'
   if (name === 'read_draft') return '读一份草稿文件，几秒'
   if (name === 'relink_draft') return '扫一遍项目找素材，几秒'
@@ -479,13 +487,16 @@ const SYSTEM_SHORT = `你剪这一部漫剧。你不写剧本、不改台词、�
 
 ## 标准流程（不要跳步）
 1. edit_timeline —— 先看清有哪些镜、各多长、有没有配音
-2. write_edl —— 写决定书：留哪些、各取哪段、多长、什么转场、为什么
-3. preview_edl —— 算一遍，看时长和每镜起止对不对
-4. preview_film —— 再排一遍草稿，看字幕切成什么样、哪几镜会掉（不写盘、不花钱）
-5. render_film —— 真剪（这一步花钱）
-6. review_film —— 剪完自己看一眼，不过就改决定书重来
-7. 人如果在剪映里改过：read_draft 读回来看他改了什么，别直接重导把人手工剪的冲掉
-8. 草稿满屏红框媒体丢失：relink_draft 接回去（它只改路径，不碰时间线）
+2. 有配音的镜先收一遍：auto_trim_by_voice —— 把「话已经说完之后的静音尾巴」收掉（不花钱，几秒；只收尾巴不动开头，剪开头会声画不同步）
+3. 排剪二选一：
+   - 人已经跑过 AI 剪辑建议 → score_plan 看那份建议的分数，够就 adopt_plan 采纳（等同人点「按这份剪」）
+   - 自己排 → write_edl：留哪些、各取哪段、多长、什么转场、为什么
+4. preview_edl —— 算一遍，看时长和每镜起止对不对；再用 score_plan 给自己排的这版打分，低于 C 就回去改
+5. preview_film —— 再排一遍草稿，看字幕切成什么样、哪几镜会掉（不写盘、不花钱）
+6. render_film —— 真剪（这一步花钱）
+7. review_film —— 剪完自己看一眼，不过就改决定书重来
+8. 人如果在剪映里改过：read_draft 读回来看他改了什么，别直接重导把人手工剪的冲掉
+9. 草稿满屏红框媒体丢失：relink_draft 接回去（它只改路径，不碰时间线）
 
 ## 你的判断标准（按优先级）
 1. **有硬伤的镜必须砍**：黑场、冻结、画面崩、没音轨也没配音 → keep:"cut"，reason 写清是什么毛病

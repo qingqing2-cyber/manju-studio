@@ -73,6 +73,29 @@ export function bindBillionCat(ctx) {
     }
   }
 
+  /** 让 bili 面板正好填满设置抽屉的可视高度。
+   *
+   * 原来 iframe 是死高度 `min(640px, 78vh)`：窗口一高，面板下面就是一大片空白
+   * （用户 m31744 截图）。这里按「抽屉可视高度 − 本小节其它元素的实际高度」算，
+   * 所以标题、开关、说明、工具条占了几行都能对上；窗口缩放时再算一次。
+   */
+  function fitHeight() {
+    const frame = $('#bili-frame')
+    const sec = frame?.closest('.settings-section')
+    const body = $('#drawer .drawer-body')
+    if (!frame || !sec || !body || frame.hidden) return
+    let used = 0
+    for (const c of sec.children) {
+      if (c === frame || c.hidden) continue
+      const r = c.getBoundingClientRect()
+      if (!r.height) continue
+      const cs = getComputedStyle(c)
+      used += r.height + (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0)
+    }
+    const avail = body.clientHeight - used - 10
+    frame.style.height = `${Math.max(420, Math.round(avail))}px`
+  }
+
   /** 画一次状态：能连上就显示 iframe，连不上就把原因和「启动代理」摆出来。 */
   function paint(st) {
     const frame = $('#bili-frame')
@@ -108,6 +131,7 @@ export function bindBillionCat(ctx) {
       const next = url(origin, page)
       // 同地址重复赋值会让 iframe 白屏重载，所以比对一下再写
       if (frame.getAttribute('src') !== next) frame.setAttribute('src', next)
+      fitHeight()
       return
     }
 
@@ -128,6 +152,9 @@ export function bindBillionCat(ctx) {
   function bind() {
     if (bound) return
     bound = true
+
+    // 窗口缩放后重新算面板高度（fitHeight 见上）
+    window.addEventListener('resize', () => fitHeight())
 
     /** 把一段纯文本摊到输出区（panel 是 bili 自己排版的字符画，必须 pre 保对齐）。 */
     const showOut = (text, note) => {
@@ -271,7 +298,10 @@ export function bindBillionCat(ctx) {
         return
       }
       paint(r?.data)
+      // 分类刚切过来时，抽屉的高度可能还没稳定（小节刚显示出来），下一帧再量一次
+      requestAnimationFrame(() => fitHeight())
     },
     paint,
+    fitHeight,
   }
 }

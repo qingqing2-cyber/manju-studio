@@ -2568,6 +2568,9 @@ function renderToolbar() {
     return
   }
 
+  // 「落库」模式下，把上次存下的草稿决定书捞回来（每个项目+章节只捞一次）
+  ensureDraftEdl(currentChapter())
+
   /**
    * 工具栏按钮。
    *
@@ -2954,6 +2957,9 @@ function renderToolbar() {
 
   if (t === 'edit') {
     addChapterSelect(box)
+    // 阶段条 + 状态条（Backlot 的阶段圆点 + header）：摆在最上面，一眼看见卡在哪一步。
+    // 只把「已经有视频」的镜算进可剪 —— 没视频的镜进不了成片，算进去数字会虚高。
+    box.appendChild(editFlowBar(p, currentChapter(), chapterShots(p).filter((s) => curFile(s.video))))
     if (!shots.length) {
       box.appendChild(el('span', 'hint', '这一章还没有分镜，先拆成分镜再出成片'))
       goTabButton(box, '去剧本标签', 'script')
@@ -2971,6 +2977,47 @@ function renderToolbar() {
     // 2026-12-05 用户明确：ffmpeg 那条直出 mp4 的路他自己不要了，全部砍掉，
     // 剪辑统一只走剪映草稿。这里原来有两个按钮（一键成片 / 直接出 mp4），
     // 连同 renderFilm / runFilmAuto / showFilmCheck 一起删了，别再加回来。
+    // ---- 按配音自动收镜（静音检测）
+    //
+    // 抄的是 OpenMontage 的静音跳切，但**只收尾巴不收开头**：
+    // 配音在草稿里是从每一镜的第 0 秒落轨的（core/jianying/planner.js:274），
+    // 剪开头会让画面往前跳、声音留在原处，那不是节奏是事故。
+    // 一镜 5 秒、配音 3 秒说完，后面 2 秒画面空转 —— 收的就是这 2 秒。
+    // 详见 core/concat/auto-edit.js 顶部注释。
+    const autoOn = Boolean(autoEdlFor(currentChapter()))
+    all(autoOn ? '重新按配音收镜' : '按配音自动收镜', 'ghost', () => autoTrimByVoice(), false, {
+      title: '逐镜测一遍配音，把镜头尾巴收掉？',
+      desc: '一镜 5 秒、配音 3 秒就说完，后面那 2 秒画面在空转。这一步把空转收掉。'
+        + '\n\n不联网、不花额度；逐镜跑 ffmpeg 测静音，几十镜十几秒。'
+        + '\n\n只出「剪辑决定书」，一个文件都不动；确认后再点「导剪映草稿」才生效。',
+      okText: '开始测',
+    })
+    if (autoOn) {
+      box.appendChild(el('span', 'hint', `已记下剪辑决定书：${state.autoEdl.summary}（导草稿时生效）`))
+    }
+    // ---- 决定书存哪：候选 / 落库
+    //
+    // 跟小说模式的「候选 / 落库」是一个意思：
+    //   候选 —— 只在这台机器这次打开时有效，关窗就没了（测一测、不想要痕迹）
+    //   落库 —— 写进项目文件的 chapters[].draftEdl，下次打开还在
+    // 默认候选：决定书是「还没确认的剪法」，不该悄悄变成项目的一部分。
+    {
+      const store = localStorage.getItem('manju.edlDraft') === 'store'
+      const b = el('button', 'btn ghost mini', store ? '存法：落库（存进项目）' : '存法：候选（关窗就丢）')
+      b.onclick = () => {
+        const next = localStorage.getItem('manju.edlDraft') === 'store' ? 'candidate' : 'store'
+        localStorage.setItem('manju.edlDraft', next)
+        // 切到候选时把已经存下的那份清掉，不然下次打开还会冒出来
+        if (next === 'candidate' && state.project && currentChapter()) {
+          api.editSaveDraftEdl(state.project.id, currentChapter().id, null).catch(() => {})
+        }
+        toast(next === 'store'
+          ? '落库：测好的决定书会存进项目，关掉软件再打开还在'
+          : '候选：决定书只留到关窗，不写进项目文件')
+        renderToolbar()
+      }
+      box.appendChild(b)
+    }
     const films = filmsOf(p, currentChapter()?.id || '')
     // 剪映草稿没有 mp4：批量下载/清理只管历史上出过的成片，草稿在卡片上单独删
     const mp4s = films.filter((x) => x.file)
@@ -5343,6 +5390,124 @@ function filmCard(f) {
   return card
 }
 
+/**
+ * 把一张「剪辑建议」翻成剪辑决定书（EDL）。
+ *
+ * 为什么要有这一步（这是抄 OpenMontage 的「阶段闸门」）：
+ *   原来 AI 排剪出来的建议**只是卡片** —— 出了就摆在那儿，导草稿根本不看它，
+ *   于是「AI 剪辑」等于一个装饰品。OpenMontage 的做法是：每个阶段有产物、
+ *   产物要人点头、点头之后下一阶段才读它。这里补的就是那道闸：
+ *   建议 → 人按「按这份剪」→ 决定书进 state.autoEdl → 导草稿时真的按它剪。
+ *
+ * 2026-12-06：计算搬到 core/concat/plan-edl.js，这里只转一次 IPC。
+ * 原来渲染层自己算一份、Agent 在 core 里算一份，两套代码会各自漂 ——
+ * 比如「建议里没提到的镜」在渲染层会被整条丢掉，导出来的成片少一镜。
+ * 现在只有一份实现，界面和 Agent 按出来的决定书必然一样。
+ *
+ * @param {object} plan  state.project.editPlans 里的一条
+ * @returns {Promise<{edl:object, keep:number, cut:number, seconds:number}>}
+ */
+async function edlFromPlan(plan) {
+  const r = await api.editEdlFromPlan(state.project.id, plan.id)
+  if (!r?.ok) throw new Error(r?.error || '这份建议转不成决定书')
+  return r.data
+}
+
+/**
+ * 取「这一章当前记着的决定书」—— 项目和章节都要对上。
+ *
+ * 章节 id 是每本书自己的编号（C01、C02…），两本书一定撞号。只比 chapterId
+ * 的话，切到另一本书、停在同号章节时会把上一本的决定书套上去：每一镜按
+ * 别人的时长剪，短的会把台词切断，长的会被 validateEdl 拦下 —— 两种都不对。
+ */
+function autoEdlFor(ch) {
+  const a = state.autoEdl
+  if (!a || !ch) return null
+  if (a.projectId !== state.project?.id) return null
+  return a.chapterId === ch.id ? a : null
+}
+
+/**
+ * 「落库」模式下把存下来的草稿决定书捞回来。
+ *
+ * 为什么放在 renderToolbar 里而不是章节切换的每个入口：切章的入口有七八处
+ * （下拉框、点卡片、批量生成跑完自动跳、审片回来…），逐个接必然漏一处。
+ * 工具栏每切一次章都会重画，在这里兜最稳。
+ *
+ * 每个「项目+章节」只捞一次（state.draftChecked），否则每画一次工具栏就发一次 IPC。
+ * 内存里已经有一份对得上的决定书时不覆盖 —— 用户刚测的那份比盘上的新。
+ */
+function ensureDraftEdl(ch) {
+  if (!state.project || !ch) return
+  if (localStorage.getItem('manju.edlDraft') !== 'store') return
+  const key = `${state.project.id}|${ch.id}`
+  state.draftChecked ??= new Set()
+  if (state.draftChecked.has(key)) return
+  state.draftChecked.add(key)
+  api.editDraftEdl(state.project.id, ch.id).then((r) => {
+    const d = r?.ok ? r.data?.draft : null
+    if (!d?.edl) return
+    if (autoEdlFor(ch)) return
+    state.autoEdl = {
+      projectId: state.project.id,
+      chapterId: ch.id,
+      edl: d.edl,
+      summary: d.summary || '（上次存下的）',
+      draft: true,
+    }
+    renderToolbar()
+  }).catch(() => { /* 读不到就当没有，不挡用 */ })
+}
+
+/** 采纳一张剪辑建议：确认 → 记进 state.autoEdl → 领到剪辑页。 */
+async function adoptEditPlan(plan) {
+  let built
+  try {
+    built = await edlFromPlan(plan)
+  } catch (e) {
+    return toast(e?.message || '这份建议转不成决定书', 'error')
+  }
+  if (!built.keep) return toast('这份建议把所有镜都删了，没法剪', 'warn')
+  const cutList = (plan.decisions ?? []).filter((d) => d.keep === 'cut').map((d) => d.id)
+  const trimList = (plan.decisions ?? []).filter((d) => d.keep === 'trim').map((d) => `${d.id}→${d.seconds}s`)
+  // 评分 + 独立成片测试的结论（core/concat/rank.js）——过不了就说清楚为什么，
+  // 但不拦：用户可能就是要那样剪。拦的是「不说」。
+  const sc = plan.score
+  const scLine = sc
+    ? `\n评分：${sc.grade} ${sc.total}（开头 ${sc.scores.hook} / 连贯 ${sc.scores.coherence} / 信息 ${sc.scores.value} / 节奏 ${sc.scores.energy} / 平台 ${sc.scores.platform_fit}）`
+      + (sc.verdicts?.length ? `\n${sc.verdicts.map((v) => `${v.level === 'fail' ? '✗' : '!'} ${v.msg}`).join('\n')}` : '')
+      + (sc.pass ? '' : '\n\n这份建议有硬问题，导出来很可能不能用 —— 建议回去改建议，或手动调。')
+    : ''
+  const yes = await askConfirm({
+    title: `按这份建议剪？`,
+    desc: `${plan.id}：留 ${built.keep} 镜 / 删 ${built.cut} 镜 / 约 ${built.seconds}s${scLine}`
+      + (cutList.length ? `\n\n删掉：${cutList.slice(0, 12).join('、')}${cutList.length > 12 ? ` 等 ${cutList.length} 镜` : ''}` : '')
+      + (trimList.length ? `\n缩短：${trimList.slice(0, 8).join('、')}${trimList.length > 8 ? ` 等 ${trimList.length} 镜` : ''}` : '')
+      + '\n\n只记成剪辑决定书，不动任何视频文件。'
+      + '\n确认后去「剪辑」页点「导剪映草稿」，写出来的草稿就按这份剪。',
+    okText: '采纳',
+  })
+  if (!yes) return
+  state.autoEdl = {
+    // 必须带 projectId：章节 id 每本书都从 C01 开始，只比 chapterId 的话
+    // 切到另一本书、恰好停在同号章节时，会把上一本书的决定书套上去 ——
+    // 每一镜按别人的时长剪，台词直接被切断。
+    projectId: state.project.id,
+    chapterId: plan.chapterId,
+    edl: built.edl,
+    summary: `采纳 ${plan.id}：留 ${built.keep} 镜，约 ${built.seconds}s`,
+  }
+  // 落库模式下也存一份，跟「按配音自动收镜」保持一致：关窗再打开还在。
+  if (localStorage.getItem('manju.edlDraft') === 'store') {
+    api.editSaveDraftEdl(state.project.id, plan.chapterId, {
+      edl: built.edl,
+      summary: state.autoEdl.summary,
+    }).catch(() => { /* 存不进去不影响这次使用 */ })
+  }
+  toast(`已采纳：去「剪辑」页导草稿就按这份剪`)
+  switchTab('edit')
+}
+
 function editPlanCard(plan) {
   const card = el('article', 'card')
   card.dataset.id = plan.id
@@ -5352,6 +5517,14 @@ function editPlanCard(plan) {
   head.appendChild(el('span', 'card-name', plan.provider || 'AI 排剪'))
   const saved = Math.round((plan.originalSeconds || 0) - (plan.plannedSeconds || 0))
   head.appendChild(el('span', 'card-ver', saved > 0 ? `省 ${saved}s` : `${Math.round(plan.plannedSeconds || 0)}s`))
+  // 五维评分徽标（core/concat/rank.js）。没有 score 的是老建议，不显示。
+  if (plan.score) {
+    const badge = el('span', 'card-ver', `${plan.score.grade} ${plan.score.total}`)
+    badge.title = `五维评分：开头 ${plan.score.scores.hook} / 连贯 ${plan.score.scores.coherence}`
+      + ` / 信息 ${plan.score.scores.value} / 节奏 ${plan.score.scores.energy} / 平台 ${plan.score.scores.platform_fit}`
+      + (plan.score.pass ? '' : '\n有硬问题，别直接导')
+    head.appendChild(badge)
+  }
   card.appendChild(head)
 
   const body = el('div', 'card-body')
@@ -5382,6 +5555,10 @@ function editPlanCard(plan) {
 
   const foot = el('footer', 'card-foot')
   foot.appendChild(el('span', 'foot-spacer'))
+  // 闸门：建议要能「采纳」，否则它永远只是卡片（见 edlFromPlan 顶部注释）
+  const adopt = el('button', 'mini', '按这份剪')
+  adopt.onclick = () => adoptEditPlan(plan)
+  foot.appendChild(adopt)
   const more = el('button', 'mini', '看全部')
   more.onclick = () => openEditPlanModal(plan)
   foot.appendChild(more)
@@ -5487,8 +5664,30 @@ function shotCard(shot, tab) {
   head.appendChild(el('span', 'card-name', shot.name || ''))
 
   const ver = curVer(cardObj)
+  // 版本切换（Backlot 的「渲染版本名」）：有多版时头部给个下拉，挑哪一版进成片。
+  // 只改 current，旧版本一个都不删 —— 随时能切回来。
   if (cardObj?.versions?.length > 1) {
-    head.appendChild(el('span', 'card-ver', `v${cardObj.current}`))
+    const sel = el('select', 'card-ver-sel')
+    sel.title = `这一镜有 ${cardObj.versions.length} 版，挑哪一版进成片（旧版都留着，随时切回来）`
+    sel.style.maxWidth = '78px'
+    sel.style.fontSize = '11px'
+    sel.style.padding = '1px 2px'
+    for (const v of [...cardObj.versions].sort((a, b) => Number(b.n) - Number(a.n))) {
+      const o = el('option', null, `v${v.n}`)
+      o.value = String(v.n)
+      if (Number(v.n) === Number(cardObj.current)) o.selected = true
+      sel.appendChild(o)
+    }
+    sel.onclick = (e) => e.stopPropagation()
+    sel.onchange = async () => {
+      const want = Number(sel.value)
+      const r = await api.shotSetVersion(state.project.id, shot.id, tab, want)
+      if (!r?.ok) { toast(r?.error || '切换失败', 'error'); return }
+      await refreshProject()
+      renderCards()
+      toast(`${shot.id} 切到 v${want}`)
+    }
+    head.appendChild(sel)
   }
   // 出图/出视频那次的提示（「MOSS 编辑模式…」「参考图只用了前 3 张」）收成卡头一个 ⚠：
   // 原来是一整段灰字压在卡里，几十张卡一起看的时候全是字，图反而被挤小了。
@@ -5596,6 +5795,8 @@ function cardBody(shot, tab) {
       a.className = 'audio-thumb'
       a.src = api.mediaUrl(absOf(af))
       a.controls = true
+      // 波形条放在播放器上面：先看形状再决定要不要听（见 waveformBar 注释）
+      box.appendChild(waveformBar(a, a.src))
       box.appendChild(a)
       const acts = el('div', 'lines-seg-acts')
       const dl = el('button', 'mini', '下载音频')
@@ -6865,7 +7066,29 @@ async function runTranscribe() {
  * 候选来自剪映自己的资源目录（只给免费卡）—— 写一个本机没有的 id，
  * 剪映要么去下、要么静默退回硬切，后者是最难查的那种 bug。
  * 返回 {transition, inAnim, effect, filter, sticker}，取消返回 null。
+ *
+ * 2026-12-06 加「批次模板」：上次选的那套记在 localStorage 里，下次默认填好。
+ * 抄的是 OpenMontage clip-factory 的 batch_template（五字段锁一致性）——
+ * 它的用意是「一批片子共用同一套字幕样式/转场/淡入时长」，否则每条片子都长得不一样。
+ * 许愿台这边一次导一章，所以模板记的是「这一套效果」，同一部剧连导几章不用重选。
  */
+
+/** 批次模板存在 localStorage：跟项目无关，同一台机器上所有项目共用。 */
+const JY_TPL_KEY = 'manju.jyTemplate'
+
+function jyTemplateGet() {
+  try {
+    const o = JSON.parse(localStorage.getItem(JY_TPL_KEY) || '{}')
+    return o && typeof o === 'object' ? o : {}
+  } catch {
+    return {}
+  }
+}
+
+function jyTemplateSet(t) {
+  try { localStorage.setItem(JY_TPL_KEY, JSON.stringify(t || {})) } catch { /* 存不下就算了，不影响导出 */ }
+}
+
 async function askJianyingExtras() {
   let cat = []
   try {
@@ -6873,6 +7096,8 @@ async function askJianyingExtras() {
     if (r?.ok) cat = r.data || []
   } catch { cat = [] }
   const byKind = new Map(cat.map((k) => [k.kind, k.options || []]))
+  // 上次用的那套（批次模板）
+  const tpl = jyTemplateGet()
 
   // [资源类目, extras 里的键, 行标题, 说明]
   const rows = [
@@ -6953,12 +7178,20 @@ async function askJianyingExtras() {
         op.value = n
         sel.appendChild(op)
       }
-      if (key === 'transition' && opts.includes('叠化')) sel.value = '叠化'
+      // 默认：模板里存过的优先；没有就转场默认「叠化」（用户要的就是它）
+      if (tpl[key] && opts.includes(tpl[key])) sel.value = tpl[key]
+      else if (key === 'transition' && opts.includes('叠化')) sel.value = '叠化'
       picks[key] = sel
       addRow(label, note, sel)
     }
     addRow('运镜', '每一镜整段做同一个镜头运动（关键帧）', motionSel)
     addRow('倍速', '整章统一倍速；0.5× 需要素材比成片长', speedSel)
+    // 模板预填（运镜/倍速是字符串值，直接对上）
+    if (tpl.motion && MOTIONS.some(([v]) => v === tpl.motion)) motionSel.value = tpl.motion
+    if (tpl.speed && SPEEDS.some(([v]) => v === tpl.speed)) speedSel.value = tpl.speed
+    if (Object.keys(tpl).length) {
+      inner.appendChild(el('p', 'hint', '这套效果记住了，下次导别的章会默认按它填。想清空就全选「不设置」再导一次。'))
+    }
     if (!sels.length) {
       inner.appendChild(el('p', 'hint', '剪映资源目录读不到，这次只能纯拼接。'))
     }
@@ -6987,6 +7220,12 @@ async function askJianyingExtras() {
       // 免得用户拖出一个剪映里会跳帧的大数（planner 上限 0.5）。
       if (motionSel.value) out.motion = { type: motionSel.value, amount: 0.12 }
       if (speedSel.value) out.speedRamp = { from: 1, to: Number(speedSel.value) }
+      // 记成批次模板：存的是下拉的**原始字符串**（不是转好的对象），下次直接填回 select
+      const tplOut = {}
+      for (const [k, sel] of Object.entries(picks)) tplOut[k] = sel.value
+      tplOut.motion = motionSel.value
+      tplOut.speed = speedSel.value
+      jyTemplateSet(tplOut)
       finish(out)
     }
     cancel.onclick = () => finish(null)
@@ -6995,10 +7234,418 @@ async function askJianyingExtras() {
   })
 }
 
+/**
+ * 按配音自动收镜。
+ *
+ * 后端逐镜跑 ffmpeg 的 silencedetect 量出「配音到底说了多久」，然后给一份
+ * 收过尾巴的 EDL。这里只负责把结果摊开给人看 + 记在 state 里，
+ * 真正生效是在「导剪映草稿」那一步（exportJianyingDraft 会带上它）。
+ *
+ * 为什么不直接写盘：决定书是给人看的，先看清「哪几镜收了多少秒」再决定要不要，
+ * 比写完草稿发现某一镜被切在气口上要好得多。
+ */
+/**
+ * 剪辑页顶部的「阶段条 + 状态条」（抄 Backlot 的左侧阶段圆点 + header）。
+ *
+ * Backlot 的看板逻辑是：一个阶段一个圆点，点开抽屉看这个阶段产出了什么、
+ * 要不要人点头。许愿台这边一章的剪辑正好是四段：
+ *
+ *   ① 选镜（哪些镜有视频、能进成片）
+ *   ② 排剪（AI 出的剪辑建议，core/edit-planner.js）
+ *   ③ 批准（采纳成决定书，state.autoEdl）
+ *   ④ 导草稿（剪映草稿，project.jianyingDrafts）
+ *
+ * 为什么值得摆出来：这四个状态原本散在四个地方（工具栏计数、剪辑建议标签、
+ * 剪辑页提示、草稿卡），用户得自己拼。摆成一条之后，「我现在卡在哪一步」一眼就看见。
+ *
+ * header 那一行（Backlot 的「标题/项目数/LIVE 灯/花费条」）：
+ * 状态灯用真实任务状态；**花费这条做不了** —— project.json 里没有任何金额字段，
+ * 配置里也没有单价表，编一个数字出来比不显示更坏。所以这里显示的是
+ * 「生成次数」（Σ 各卡 versions 的条数），它是真实可数、且和花费强相关的东西。
+ */
+function editFlowBar(p, ch, shots) {
+  const bar = el('div', 'edit-flow-bar')
+  // 独占一整行（工具栏是 flex，用 order + flex-basis 把它顶到最上面）
+  bar.style.cssText = 'flex:1 1 100%;order:-1;display:flex;flex-wrap:wrap;align-items:center;'
+    + 'gap:8px;padding:6px 2px 8px;border-bottom:1px solid var(--line);margin-bottom:6px;font-size:11.5px'
+
+  // ---- 状态灯
+  const running = Boolean(state.task && !state.task.done)
+  const lamp = el('span', null, running ? '● 运行中' : '● 空闲')
+  lamp.style.cssText = `font-weight:600;color:${running ? 'var(--accent)' : 'var(--muted)'}`
+  if (running && state.task?.title) lamp.title = state.task.title
+  bar.appendChild(lamp)
+
+  // ---- 这一章：几镜有视频 / 生成次数
+  const totalShots = (p.shots ?? []).filter((s) => (s.chapterId || ch?.id) === ch?.id).length
+  let imgN = 0
+  let vidN = 0
+  let audN = 0
+  for (const s of p.shots ?? []) {
+    if ((s.chapterId || ch?.id) !== ch?.id) continue
+    imgN += (s.image?.versions ?? []).length
+    vidN += (s.video?.versions ?? []).length
+    audN += (s.audio?.versions ?? []).length
+  }
+  const info = el('span', 'hint', `${ch?.name || ch?.id || ''} · ${shots.length}/${totalShots} 镜有视频`
+    + ` · 生成：图 ${imgN} / 视频 ${vidN} / 配音 ${audN}`)
+  info.title = '生成次数 = 每张卡的历史版本条数之和（能进成片的只有当前版本）。'
+    + '\n项目里没有金额字段，所以这里不报钱 —— 不编数字。'
+  bar.appendChild(info)
+
+  // ---- 四个阶段
+  const plans = (p.editPlans ?? []).filter((x) => x.chapterId === ch?.id)
+  const drafts = (p.jianyingDrafts ?? []).filter((x) => x.chapterId === ch?.id)
+  const approved = autoEdlFor(ch)
+
+  const stages = [
+    { key: 'pick', label: '选镜', done: shots.length > 0, text: shots.length ? `${shots.length} 镜可剪` : '还没出视频' },
+    { key: 'plan', label: '排剪', done: plans.length > 0, text: plans.length ? `${plans.length} 份建议` : '未跑' },
+    { key: 'approve', label: '批准', done: Boolean(approved), text: approved ? '已采纳' : '未批准' },
+    { key: 'export', label: '导草稿', done: drafts.length > 0, text: drafts.length ? `${drafts.length} 份` : '未导' },
+  ]
+  const sep = el('span', 'hint', '·')
+  bar.appendChild(sep)
+  for (const [i, st] of stages.entries()) {
+    const dot = el('button', 'edit-flow-dot')
+    dot.style.cssText = 'display:inline-flex;align-items:center;gap:5px;background:none;border:0;'
+      + 'padding:2px 4px;cursor:pointer;font-size:11.5px;border-radius:6px'
+    dot.title = `点开看「${st.label}」这一步的产物`
+    const circle = el('span', null, String(i + 1))
+    circle.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;'
+      + 'border-radius:50%;font-size:9.5px;font-weight:700;'
+      + (st.done
+        ? 'background:var(--accent);color:var(--on-accent)'
+        : 'background:transparent;color:var(--muted);box-shadow:inset 0 0 0 1px var(--line)')
+    dot.appendChild(circle)
+    dot.appendChild(el('span', null, st.label))
+    dot.appendChild(el('span', 'hint', st.text))
+    dot.onclick = () => openStageDrawer(st.key, p, ch, shots)
+    bar.appendChild(dot)
+    if (i < stages.length - 1) bar.appendChild(el('span', 'hint', '→'))
+  }
+  return bar
+}
+
+/**
+ * 阶段抽屉（Backlot 的「点阶段圆点开抽屉」+ CLOSE ✕）。
+ *
+ * 只读：把这一步的产物摊开。要动手就去对应的地方（剪辑建议标签 / 剪辑页按钮）。
+ */
+function openStageDrawer(key, p, ch, shots) {
+  const TITLES = { pick: '选镜', plan: '排剪', approve: '批准', export: '导草稿' }
+  const box = el('div', 'modal show')
+  const inner = el('div', 'modal-box ask-box')
+  inner.style.maxWidth = '620px'
+
+  const head = el('div')
+  head.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:8px'
+  const h = el('h2', null, `阶段 · ${TITLES[key] || key}`)
+  h.style.margin = '0'
+  head.appendChild(h)
+  head.appendChild(el('span', 'foot-spacer'))
+  // CLOSE ✕
+  const close = el('button', 'icon-btn', '✕')
+  close.title = '关掉（Esc 也行）'
+  close.onclick = () => finish()
+  head.appendChild(close)
+  inner.appendChild(head)
+
+  const body = el('div')
+  body.style.cssText = 'max-height:52vh;overflow:auto;font-size:12px;line-height:1.7'
+  inner.appendChild(body)
+
+  if (key === 'pick') {
+    if (!shots.length) body.appendChild(el('p', 'muted', '这一章还没有出好的视频。先去「视频」标签把镜头生成出来。'))
+    else {
+      body.appendChild(el('p', 'muted', `${shots.length} 镜有视频，按镜号排好了 —— 导草稿只导这些。`))
+      const ul = el('div')
+      for (const s of shots) {
+        const n = (s.video?.versions ?? []).length
+        ul.appendChild(el('div', null, `${s.id} · ${Number(s.duration) || 0}s · ${n} 版`))
+      }
+      body.appendChild(ul)
+    }
+  } else if (key === 'plan') {
+    const plans = (p.editPlans ?? []).filter((x) => x.chapterId === ch?.id)
+    if (!plans.length) {
+      body.appendChild(el('p', 'muted', '还没跑过 AI 排剪。去「剪辑建议」标签点「跑一遍剪辑建议」。'))
+    } else {
+      for (const pl of plans) {
+        const sc = pl.score ? ` · 评分 ${pl.score.grade} ${pl.score.total}${pl.score.pass ? '' : '（有硬问题）'}` : ''
+        body.appendChild(el('div', null,
+          `${pl.id} · 原 ${Math.round(pl.originalSeconds)}s → 建议 ${Math.round(pl.plannedSeconds)}s`
+          + ` · 留 ${(pl.decisions ?? []).filter((d) => d.keep !== 'cut').length} 镜${sc}`))
+      }
+    }
+  } else if (key === 'approve') {
+    const ap = autoEdlFor(ch)
+    if (!ap) {
+      body.appendChild(el('p', 'muted', '还没批准任何剪辑决定书。可以在「剪辑建议」卡上点「按这份剪」，或在剪辑页点「按配音自动收镜」。'))
+    } else {
+      body.appendChild(el('p', null, ap.summary || ''))
+      const kept = (ap.edl?.shots ?? []).filter((d) => d.keep === 'keep').length
+      const cut = (ap.edl?.shots ?? []).filter((d) => d.keep === 'cut').length
+      body.appendChild(el('p', 'muted', `决定书：留 ${kept} 镜 / 砍 ${cut} 镜。导草稿时会按它剪。`))
+      const pre = el('pre')
+      pre.style.cssText = 'max-height:26vh;overflow:auto;font-size:10.5px;background:var(--mat);padding:8px;border-radius:8px;white-space:pre-wrap'
+      pre.textContent = JSON.stringify(ap.edl, null, 1)
+      body.appendChild(pre)
+    }
+  } else if (key === 'export') {
+    const drafts = (p.jianyingDrafts ?? []).filter((x) => x.chapterId === ch?.id)
+    if (!drafts.length) {
+      body.appendChild(el('p', 'muted', '还没导过剪映草稿。在剪辑页点「导剪映草稿（推荐）」。'))
+    } else {
+      for (const d of drafts) {
+        const row = el('div')
+        row.style.cssText = 'display:flex;gap:8px;align-items:center;margin:4px 0'
+        row.appendChild(el('span', null, `${d.name || '未命名'} · ${Math.round(Number(d.seconds) || 0)}s`))
+        row.appendChild(el('span', 'foot-spacer'))
+        const open = el('button', 'mini', '打开目录')
+        open.onclick = () => api.jianyingOpen(d.dir)
+        row.appendChild(open)
+        body.appendChild(row)
+      }
+    }
+  }
+
+  const acts = el('div', 'modal-actions')
+  const done = el('button', 'btn primary', '关掉')
+  done.onclick = () => finish()
+  acts.appendChild(done)
+  inner.appendChild(acts)
+  box.appendChild(inner)
+  document.body.appendChild(box)
+
+  let closed = false
+  const onKey = (e) => { if (e.key === 'Escape') finish() }
+  function finish() {
+    if (closed) return
+    closed = true
+    document.removeEventListener('keydown', onKey)
+    box.remove()
+  }
+  document.addEventListener('keydown', onKey)
+  box.onclick = (e) => { if (e.target === box) finish() }
+}
+
+/**
+ * 波形条（抄 Backlot 的「点波形播旁白」）。
+ *
+ * 为什么值得画：`<audio controls>` 只告诉你「有声音」，看不出哪里是空的。
+ * 一段 6 秒配音如果前 3 秒全是静音，波形一眼就看见；播放器要听一遍才知道。
+ * 这也正好和「按配音自动收镜」对上 —— 收的就是波形上那两头的空白。
+ *
+ * 实现：fetch 音频 → WebAudio decodeAudioData → 取每段峰值 → 画到 canvas。
+ * 解不出来（编码不支持 / 跨域 / 文件没了）就**不画**，audio 控件照旧能用 ——
+ * 画不出波形不是错误，别让它挡住播音频。
+ *
+ * @param {HTMLAudioElement} audioEl  已经挂好的播放器（点波形就是操作它）
+ * @param {string} url                同一个音频的地址
+ */
+function waveformBar(audioEl, url) {
+  const cv = document.createElement('canvas')
+  cv.style.cssText = 'width:100%;height:38px;display:block;cursor:pointer;border-radius:6px;'
+    + 'background:var(--mat);margin:6px 0'
+  cv.title = '点一下从那里开始播'
+  let peaks = null
+
+  // canvas 的 fillStyle **不认 CSS 变量**（写 'var(--accent)' 会被静默忽略，
+  // 于是整条波形都是默认黑色，已播/未播看不出区别）。这里在第一次画的时候
+  // 把变量解析成真实颜色，之后一直用。
+  let colOn = ''
+  let colOff = ''
+  const readColors = () => {
+    if (colOn) return
+    try {
+      const cs = getComputedStyle(document.body)
+      colOn = cs.getPropertyValue('--accent').trim() || '#c2410c'
+      colOff = cs.getPropertyValue('--muted').trim() || '#8a8079'
+    } catch {
+      colOn = colOn || '#c2410c'
+      colOff = colOff || '#8a8079'
+    }
+  }
+
+  const draw = () => {
+    // 卡片被重画时这块 canvas 已经不在页面上了：顺手把 resize 监听摘掉，
+    // 否则每打开一次配音就多挂一个（翻五十镜就是五十个空转的监听）。
+    if (!cv.isConnected) {
+      window.removeEventListener('resize', draw)
+      return
+    }
+    readColors()
+    const dpr = window.devicePixelRatio || 1
+    const w = Math.max(80, cv.clientWidth || 300)
+    const h = 38
+    cv.width = Math.round(w * dpr)
+    cv.height = Math.round(h * dpr)
+    const g = cv.getContext('2d')
+    if (!g) return
+    g.setTransform(dpr, 0, 0, dpr, 0, 0)
+    g.clearRect(0, 0, w, h)
+    if (!peaks) return
+    const n = peaks.length
+    const mid = h / 2
+    // 已播部分用强调色，剩下用灰 —— 和播放器进度条一个语义
+    const dur = Number(audioEl.duration) || 0
+    const at = dur > 0 ? (Number(audioEl.currentTime) || 0) / dur : 0
+    for (let i = 0; i < n; i++) {
+      const x = (i / n) * w
+      const v = Math.max(0.02, peaks[i]) * (mid - 2)
+      const played = (i / n) <= at
+      g.fillStyle = played ? colOn : colOff
+      g.globalAlpha = played ? 0.95 : 0.45
+      g.fillRect(x, mid - v, Math.max(1, w / n - 0.6), v * 2)
+    }
+    g.globalAlpha = 1
+  }
+
+  cv.onclick = (e) => {
+    const r = cv.getBoundingClientRect()
+    const p = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width))
+    const dur = Number(audioEl.duration) || 0
+    if (dur > 0) audioEl.currentTime = p * dur
+    audioEl.play?.().catch(() => { /* 自动播放被拦就等用户按播放器 */ })
+  }
+  audioEl.addEventListener('timeupdate', draw)
+  window.addEventListener('resize', draw)
+
+  ;(async () => {
+    let ac = null
+    try {
+      const res = await fetch(url)
+      if (!res.ok) return
+      const buf = await res.arrayBuffer()
+      const AC = window.AudioContext || window.webkitAudioContext
+      if (!AC) return
+      ac = new AC()
+      const decoded = await ac.decodeAudioData(buf)
+      const ch = decoded.getChannelData(0)
+      const W = 320
+      const step = Math.max(1, Math.floor(ch.length / W))
+      const out = new Float32Array(W)
+      for (let i = 0; i < W; i++) {
+        let m = 0
+        for (let j = 0; j < step; j++) {
+          const v = Math.abs(ch[i * step + j] || 0)
+          if (v > m) m = v
+        }
+        out[i] = m
+      }
+      peaks = out
+      draw()
+    } catch {
+      // 解不出来就不画：audio 控件还在，不影响听
+    } finally {
+      // 一定要关：浏览器同时只允许几个 AudioContext，解失败的次数攒够了
+      // 后面的波形就全画不出来了（而且不会报错，只是静默失效）。
+      try { ac?.close?.() } catch { /* 已经关了 */ }
+    }
+  })()
+
+  return cv
+}
+
+async function autoTrimByVoice() {
+  if (!state.project) return
+  const ch = currentChapter()
+  if (!ch) return toast('先选一章', 'warn')
+  if (state.autoTrimming) return toast('上一次还在测，等它跑完（或者点那个「取消」）', 'warn')
+
+  // 跑起来之后工具栏随时会被重画（切章、进度回调），挂在工具栏里会被一起清掉。
+  // 所以挂到 body 上、固定在右下角，自己管自己的生死。
+  state.autoTrimming = true
+  const bar = el('div', 'auto-trim-bar')
+  bar.appendChild(el('span', 'hint', '正在逐镜测配音…（一镜几百毫秒）'))
+  const stop = el('button', 'btn ghost mini', '取消')
+  stop.onclick = async () => {
+    stop.disabled = true
+    stop.textContent = '正在停…'
+    try { await api.editCancelAutoEdl() } catch { /* 主进程没起来就算了 */ }
+  }
+  bar.appendChild(stop)
+  document.body.appendChild(bar)
+
+  let r
+  try {
+    r = await api.editAutoEdl(state.project.id, ch.id)
+  } finally {
+    state.autoTrimming = false
+    bar.remove()
+  }
+  if (!r?.ok) {
+    const msg = r?.error || '测不了：配音或 ffmpeg 有问题'
+    return toast(msg, /取消/.test(msg) ? 'warn' : 'error')
+  }
+  const d = r.data
+  const rep = d?.report
+  if (!rep) return toast('没拿到结果', 'error')
+  if (!rep.trimmed && !rep.slowed) {
+    toast('每镜都已经很紧了，没有可收的尾巴')
+    return
+  }
+
+  const lines = rep.rows.filter((x) => x.saved > 0).slice(0, 10)
+    .map((x) => `${x.id}  ${x.src.toFixed(1)}s → ${x.out.toFixed(1)}s（配音 ${x.speechEnd.toFixed(1)}s 说完）`)
+  const more = rep.trimmed > 10 ? `\n…还有 ${rep.trimmed - 10} 镜` : ''
+  // 配音比画面长的镜：慢放装下，不然剪映会把台词截断（而且不报错）
+  const slow = rep.rows.filter((x) => (x.speed || 1) < 1)
+  const slowLines = slow.slice(0, 8)
+    .map((x) => `${x.id}  配音 ${x.need.toFixed(1)}s / 画面 ${x.src.toFixed(1)}s → 慢放到 ${x.speed.toFixed(2)}×`)
+  const slowMore = slow.length > 8 ? `\n…还有 ${slow.length - 8} 镜` : ''
+  const delta = rep.before - rep.after
+  const head = `${rep.chapterName}：${rep.before.toFixed(1)}s → ${rep.after.toFixed(1)}s，`
+    + (delta >= 0 ? `省 ${delta.toFixed(1)}s。` : `长 ${(-delta).toFixed(1)}s（慢放换来的）。`)
+  const yes = await askConfirm({
+    title: rep.slowed
+      ? `收 ${rep.trimmed} 镜尾巴、慢放 ${rep.slowed} 镜装下长配音？`
+      : `收掉 ${rep.trimmed} 镜的尾巴？`,
+    desc: head + '\n\n'
+      + (lines.length ? `收尾巴：\n${lines.join('\n')}${more}\n\n` : '')
+      + (slowLines.length
+        ? `慢放（这一镜配音比画面长，不快不慢地放完比切断台词好）：\n${slowLines.join('\n')}${slowMore}\n\n`
+        : '')
+      + '只改剪辑决定书，视频、配音、字幕一个都不动。'
+      + '\n确认后点「导剪映草稿」才会写进草稿。',
+    okText: '记下这份决定书',
+  })
+  if (!yes) return
+
+  const summary = `${rep.before.toFixed(1)}s → ${rep.after.toFixed(1)}s，`
+    + (delta >= 0 ? `省 ${delta.toFixed(1)}s` : `长 ${(-delta).toFixed(1)}s`)
+    + (rep.slowed ? `，慢放 ${rep.slowed} 镜` : '')
+  state.autoEdl = {
+    projectId: state.project.id,
+    chapterId: ch.id,
+    edl: d.edl,
+    summary,
+  }
+  // 「落库」模式才写盘。写失败不影响这次使用，只是关窗后会丢 —— 说清楚。
+  const tail = rep.slowed ? `；${rep.slowed} 镜慢放装下长配音` : ''
+  if (localStorage.getItem('manju.edlDraft') === 'store') {
+    try {
+      const w = await api.editSaveDraftEdl(state.project.id, ch.id, { edl: d.edl, summary })
+      if (w?.ok) toast(`记下并存进项目了：导草稿时按这份收镜（${summary}）`)
+      else toast(`记下了（${summary}），但没存进项目：${w?.error || '写不进去'}`, 'warn')
+    } catch (e) {
+      toast(`记下了（${summary}），但没存进项目：${e?.message || e}`, 'warn')
+    }
+  } else {
+    toast(`记下了：导草稿时按这份收镜（${summary}${tail}）`)
+  }
+  renderToolbar()
+}
+
 async function exportJianyingDraft() {
   if (!state.project) return
   const ch = currentChapter()
   if (!ch) return toast('先选一章', 'warn')
+
+  // 刚才点过「按配音自动收镜」就带上那份决定书；否则导出来还是默认「全留 + 叠化」。
+  // 只在章节对得上时才用 —— 切了章还拿上一章的 EDL 会直接校验失败。
+  const autoEdl = autoEdlFor(ch)?.edl ?? null
 
   const st = await api.filmStatus(state.project.id, ch.id)
   if (!st.ok) return toast(st.error, 'error')
@@ -7023,7 +7670,7 @@ async function exportJianyingDraft() {
 
   // 写之前先看一眼：会写成什么样、字幕切成几条、有没有镜缺素材。
   // 这一步不落盘，几秒钟的事 —— 比写完发现少了镜再重来便宜得多。
-  const pv = await api.jianyingPreview(state.project.id, ch.id, { extras })
+  const pv = await api.jianyingPreview(state.project.id, ch.id, { extras, edl: autoEdl })
   if (!pv?.ok) return toast(pv?.error || '预览失败', 'error')
   const p = pv.data
   const cueLines = (p.cues || []).slice(0, 8)
@@ -7032,9 +7679,9 @@ async function exportJianyingDraft() {
     `草稿名「${p.name}」`,
     `${Math.round(p.seconds)} 秒 · ${p.shots} 镜 · ${p.size.width}×${p.size.height}`,
     `轨道：画面 ${p.tracks.video} / 配音 ${p.tracks.voice} / 字幕 ${p.tracks.text}${p.tracks.bgm ? ` / 配乐 ${p.tracks.bgm}` : ''}`,
+    autoEdl ? `按配音收镜：${state.autoEdl.summary}` : '',
     p.cues?.length ? `\n字幕会切成 ${p.cues.length} 条：\n${cueLines.join('\n')}${p.cues.length > 8 ? `\n…还有 ${p.cues.length - 8} 条` : ''}` : '',
-    (p.notes || []).length ? `\n提醒：\n${p.notes.map((n) => '· ' + n).join('\n')}` : '',
-    (p.warns || []).length ? `\n校验提醒：\n${p.warns.map((n) => '· ' + n).join('\n')}` : '',
+    (p.notes || []).length ? `\n提醒：\n${p.notes.map((n) => '· ' + n).join('\n')}` : '',    (p.warns || []).length ? `\n校验提醒：\n${p.warns.map((n) => '· ' + n).join('\n')}` : '',
   ].filter(Boolean).join('\n')
 
   const go = await askConfirm({ title: '这样写可以吗', desc, okText: '写草稿', cancelText: '再调调' })
@@ -7047,7 +7694,7 @@ async function exportJianyingDraft() {
     if (d?.message) updateTask({ message: d.message, index: d.index, total: d.total })
   })
   try {
-    const r = await api.jianyingExport(state.project.id, ch.id, { extras })
+    const r = await api.jianyingExport(state.project.id, ch.id, { extras, edl: autoEdl })
     if (!r.ok) { toast(r.error, 'error'); return }
     const d = r.data
     await refreshProject()
@@ -7157,9 +7804,38 @@ function openEditPlanModal(plan, review) {
 
   const foot = $('#pane-card').querySelector('.pane-card-actions')
   foot.innerHTML = ''
-  // 不给「采纳 / 照这个剪」按钮：剪是用户自己在剪映里做的事，
-  // 这里只要把建议摆清楚。留一个返回就够了。
-  const back = el('button', 'btn primary', '看完了，返回')
+
+  // 原始产物（Backlot 的 OPEN FULL ARTIFACT）：
+  // 界面上的摘要永远是取舍过的，要复制出去对账、或者怀疑哪里算错了，就得看原样。
+  let rawBox = null
+  const raw = el('button', 'btn ghost', '看原始 JSON')
+  raw.onclick = () => {
+    if (rawBox) {
+      rawBox.remove()
+      rawBox = null
+      raw.textContent = '看原始 JSON'
+      return
+    }
+    rawBox = el('pre')
+    rawBox.style.cssText = 'max-height:44vh;overflow:auto;font-size:11px;line-height:1.55;'
+      + 'background:var(--mat);padding:10px;border-radius:8px;white-space:pre-wrap;word-break:break-all;margin-top:10px'
+    rawBox.textContent = JSON.stringify(plan, null, 2)
+    body.appendChild(rawBox)
+    raw.textContent = '收起原始 JSON'
+    rawBox.scrollIntoView({ block: 'nearest' })
+  }
+  foot.appendChild(raw)
+
+  // 采纳（闸门）：这条链是「建议 → 人点头 → 决定书 → 导草稿」，
+  // 少了这一步，AI 排剪出来的东西永远只是卡片（见 edlFromPlan 顶部注释）。
+  const adopt = el('button', 'btn primary', '按这份剪')
+  adopt.onclick = async () => {
+    exitPane()
+    await adoptEditPlan(plan)
+  }
+  foot.appendChild(adopt)
+
+  const back = el('button', 'btn ghost', '看完了，返回')
   back.onclick = () => exitPane()
   foot.appendChild(back)
 }
@@ -8984,6 +9660,8 @@ function modalBody(tab, p, shot) {
       a.className = 'audio-thumb'
       a.src = api.mediaUrl(absOf(af))
       a.controls = true
+      // 波形条放在播放器上面：先看形状再决定要不要听（见 waveformBar 注释）
+      box.appendChild(waveformBar(a, a.src))
       box.appendChild(a)
       const acts = el('div', 'lines-seg-acts')
       const dl = el('button', 'mini', '下载音频')
@@ -19520,12 +20198,30 @@ function renderEditSection(c) {
     $('#fold-sum-edit').textContent = '未选'
     return
   }
-  // 这条通道不单独填 key：key 在「文本模型」那一份里，同一家共用
+  // 这条通道不单独填 key：key 在「文本模型」那一份里，同一家共用。
+  //
+  // 所以这里**不摆输入框**：一个空的、禁用的大文本框只会让人以为漏填了
+  // （用户 m31661 截图里就是这样一个空盒子）。换成一行小提示，把「去哪填」说清。
   const keyInp = $('#cfg-edit-key')
   if (keyInp) {
     keyInp.disabled = true
     keyInp.value = ''
     keyInp.placeholder = '不用填：Key 在「文本模型」里，同一家共用'
+    keyInp.hidden = true
+    const eye = document.querySelector('.key-eye[data-key-for="cfg-edit-key"]')
+    if (eye) eye.hidden = true
+    const row = $('#cfg-edit-key-row')
+    if (row) {
+      // 标签原来写着「可填多个，一行一个」—— 这一栏既然共用 key，那句就是假的，改掉
+      if (row.firstChild && row.firstChild.nodeType === 3) row.firstChild.nodeValue = 'API Key'
+      if (!$('#cfg-edit-key-shared')) {
+        const tip = document.createElement('span')
+        tip.id = 'cfg-edit-key-shared'
+        tip.className = 'key-shared-tip'
+        tip.textContent = '跟「文本模型」共用同一把 Key —— 要改就去上面那栏改'
+        row.appendChild(tip)
+      }
+    }
   }
   const baseInp = $('#cfg-edit-base')
   if (baseInp) {
