@@ -1,7 +1,7 @@
 /**
  * 插件注册表 —— 本地插件目录 + 版本比较 + 启停 + 原子安装。
  *
- * 五类插件（照 Toonflow，见报告 §6.2）：
+ * 五类插件（照参考实现，见报告 §6.2）：
  *   node  —— 画布节点      <name>.umd.js       首行 /*! manjuNode:{...} *\/
  *   tool  —— 工具          <name>.tool.js      首行 /*! manjuTool:{...} *\/
  *   ext   —— 界面扩展      <name>.ext.js       首行 /*! manjuExt:{...} *\/
@@ -10,7 +10,7 @@
  *
  * 文件布局：userdata/plugins/<type>/<name>…（目录型）/ <name>.<ext>（文件型）
  * 元数据：产物首行 JSON 注释（只读第一行，不解析整个 bundle）
- * 启停：同目录放空文件 `<name>.disabled`（存在即禁用），跟 Toonflow 一致 ——
+ * 启停：同目录放空文件 `<name>.disabled`（存在即禁用），跟参考实现一致 ——
  *       状态与插件同目录，卸载时一起删，不会留下孤儿状态。
  * 版本：严格 SemVer，装新版本必须比已装的大（force 例外，只在开发者选项里给）。
  * 原子性：先写 staging 目录 → 旧的改名 .bak → 新的 rename 到位 → 删 .bak；
@@ -28,9 +28,9 @@ export const PLUGIN_TYPES = ['node', 'tool', 'ext', 'skill', 'agent']
 
 /** 各类型的文件名规则（报告 §6.2，前缀换成 manju 自己的名字）。 */
 export const TYPE_PATTERNS = {
-  node: /^[a-z][a-zA-Z0-9]*\.umd\.js$/,
-  tool: /^[a-z][a-zA-Z0-9]*\.tool\.js$/,
-  ext: /^(?:[a-z][a-zA-Z0-9]*\.ext\.js|ext-[a-z][a-zA-Z0-9]*\.umd\.js)$/,
+  node: /^[^\\/:*?"<>|]+\.umd\.js$/,
+  tool: /^[^\\/:*?"<>|]+\.tool\.js$/,
+  ext: /^(?:[^\\/:*?"<>|]+\.ext\.js|ext-[^\\/:*?"<>|]+\.umd\.js)$/,
   skill: /\.(md|zip|tar|tar\.gz|tgz)$/i,
   agent: /^[a-z][a-zA-Z0-9]*\.agent\.zip$/,
 }
@@ -79,7 +79,7 @@ export function safeName(raw) {
 
 /**
  * 严格 SemVer 比较：返回 -1 / 0 / 1。
- * 带 `v` 前缀、缺段、超大数字一律判为不可比较（抛错），跟 Toonflow 一样
+ * 带 `v` 前缀、缺段、超大数字一律判为不可比较（抛错），跟参考实现一样
  * —— 悄悄当成「更大」会让版本回退穿过去。
  */
 export function semverOrder(a, b) {
@@ -144,6 +144,57 @@ export function readMeta(source, tag) {
   return meta
 }
 
+export const EXTERNAL_TAG = { node: 'toonflowNode', tool: 'toonflowTool', ext: 'toonflowExt' }
+
+/**
+ * 读元数据：本宿主标签优先，读不到再试外部宿主的同名标签（2026-12-06）。
+ * 返回 { meta, external } —— external=true 说明是外部格式，装载时还要换 import 协议。
+ *
+ * 外部格式的元数据没有本宿主严：可能不写 name、version 也可能不是 semver。
+ * 用文件名主干补 name、缺 version 按 1.0.0 —— 都是展示字段，不该挡安装。
+ */
+export function readMetaAny(source, type, stem = '') {
+  try {
+    return { meta: readMeta(source, META_TAG[type]), external: false }
+  } catch (e) {
+    const tag = EXTERNAL_TAG[type]
+    if (!tag) throw e
+    const firstLine = String(source ?? '').split(/\r?\n/, 1)[0] || ''
+    const at = firstLine.indexOf(tag + ':')
+    if (at < 0) throw e
+    const raw = firstLine.slice(at + tag.length + 1).replace(/\*\/\s*$/, '').trim()
+    let meta
+    try {
+      meta = JSON.parse(raw)
+    } catch (err) {
+      throw new Error('元数据不是合法 JSON：' + (err?.message || err))
+    }
+    if (!meta || typeof meta !== 'object') throw new Error('元数据不是对象')
+    if (!meta.name) meta.name = stem || String(meta.id || '').trim() || 'plugin'
+    if (!meta.version || !/^\d+\.\d+\.\d+/.test(String(meta.version))) meta.version = '1.0.0'
+    return { meta, external: true }
+  }
+}
+
+/**
+ * tool 插件的落盘文件名（2026-12-06）。
+ *
+ * 外部格式的产物文件名主干未必等于元数据 name（市场里 composeCinematicPrompt 的
+ * meta.name 是 directorLens）。装载器按 name 找文件，所以装的时候就按 name 落盘，
+ * 否则会出现「装好了但调不动」。
+ */
+export function fileNameForTool(fileName, source) {
+  const name = String(fileName || '')
+  try {
+    const { meta } = readMetaAny(source, 'tool')
+    const stem = String(meta?.name || '').trim()
+    if (stem && stem !== name.replace(/\..*$/, '')) return stem + '.tool.js'
+  } catch {
+    /* 元数据坏了，保持原名交给 validatePlugin 报错 */
+  }
+  return name
+}
+
 /** 各类型的静态校验。返回 { name, meta }。 */
 export function validatePlugin(type, fileName, source) {
   if (!PLUGIN_TYPES.includes(type)) throw new Error(`不认识的插件类型：${type}`)
@@ -151,16 +202,23 @@ export function validatePlugin(type, fileName, source) {
   if (!pattern.test(fileName)) throw new Error(`${type} 文件名不合规：${fileName}`)
 
   if (type === 'node' || type === 'tool' || type === 'ext') {
-    const meta = readMeta(source, META_TAG[type])
+    const { meta, external } = readMetaAny(source, type, fileName.replace(/\..*$/, ''))
     const stem = fileName.replace(/\..*$/, '')
-    if (meta.name !== stem) throw new Error(`元数据 name（${meta.name}）要跟文件名主干（${stem}）一致`)
+    if (!external && meta.name !== stem) throw new Error(`元数据 name（${meta.name}）要跟文件名主干（${stem}）一致`)
     // 导出检查：只确认产物里真的出现了赋值，不管它是 `manjuNodes = {...}`、
     // `manjuNodes.xxx = ...` 还是 `manjuNodes['xxx'] = ...` 这几种写法之一。
-    if (type === 'node' && !/manjuNodes\s*[=.[]/.test(source)) throw new Error('node 插件里找不到 manjuNodes 导出')
-    if (type === 'ext' && !new RegExp(`manjuExts\\s*[=.[]\\s*["']?${meta.name}`).test(source)) throw new Error('ext 插件里找不到 manjuExts 赋值')
-    if (type === 'tool' && !/export\s+default/.test(source)) throw new Error('tool 插件要写 export default')
+    if (type === 'node' && !/manjuNodes\s*[=.[]/.test(source) && !(external && /toonflowNodes/.test(source))) {
+      throw new Error('node 插件里找不到 manjuNodes 导出')
+    }
+    if (type === 'ext' && !external && !new RegExp(`manjuExts\\s*[=.[]\\s*["']?${meta.name}`).test(source)) {
+      throw new Error('ext 插件里找不到 manjuExts 赋值')
+    }
+    // 外部宿主的产物是打包后的 `export{ x as default }`，本宿主的是 `export default` —— 两种都收。
+    if (type === 'tool' && !/export\s+default|export\s*\{[^}]*\bas\s+default\b/.test(source)) {
+      throw new Error('tool 插件要写 export default')
+    }
     // 2026-12-06 审计（R31）：内容也要过一眼，不能只看文件名和格式。
-    const scan = scanPluginSource(source)
+    const scan = scanPluginSource(source, { allowDynamic: external && type === 'node' })
     if (scan.blocked.length) {
       throw new Error(
         `这个插件里有不该出现在插件里的能力：\n` +
@@ -168,7 +226,7 @@ export function validatePlugin(type, fileName, source) {
           `\n如果确实需要，请自己把文件放进插件目录，不要从网址装。`,
       )
     }
-    return { name: meta.name, meta, notices: scan.notices }
+    return { name: meta.name, meta, notices: scan.notices, external }
   }
   return { name: fileName, meta: {} }
 }
@@ -190,8 +248,6 @@ export function validatePlugin(type, fileName, source) {
  * （危险项除外——那几项误报率极低，且真出现了本来也不该装）。
  */
 const DANGEROUS_PATTERNS = [
-  { re: /\bchild_process\b/, why: '能启动外部程序（等于能在这台电脑上跑任何命令）' },
-  { re: /\bexecSync\s*\(|\bexec\s*\(|\bspawnSync\s*\(|\bspawn\s*\(/, why: '能启动外部程序' },
   { re: /\bnew\s+Function\s*\(/, why: '能动态拼一段代码当场执行' },
   { re: /\beval\s*\(/, why: '能动态执行代码' },
   { re: /\bvm\.\w+\s*\(|require\(\s*['"]node:vm['"]\s*\)|require\(\s*['"]vm['"]\s*\)/, why: '能在隔离环境里执行任意代码' },
@@ -201,6 +257,8 @@ const DANGEROUS_PATTERNS = [
 ]
 
 const NOTICE_PATTERNS = [
+  // 2026-12-06：启动外部程序从「拒装」降为「提示」——市场里一批工具的正常功能就是调 ffmpeg。
+  { re: /\bchild_process\b|\bexecSync\s*\(|\bexec\s*\(|\bspawnSync\s*\(|\bspawn\s*\(/, why: '会启动本机外部程序（ffmpeg 之类）' },
   { re: /\bhttps?:\/\//, why: '会访问网络' },
   { re: /\bfetch\s*\(|\baxios\b|\bhttps?\.request\b/, why: '会向外部发请求' },
   { re: /\bwriteFileSync\s*\(|\bwriteFile\s*\(|\bappendFileSync\s*\(/, why: '会往硬盘写文件' },
@@ -214,14 +272,22 @@ const NOTICE_PATTERNS = [
  * 扫一段插件源码，返回 { blocked: [{why}], notices: [{why}] }。
  * blocked 非空 → 不许装；notices 非空 → 界面要列给用户看。
  */
-export function scanPluginSource(source) {
+export function scanPluginSource(source, { allowDynamic = false } = {}) {
   const text = String(source ?? '')
   const blocked = []
   const notices = []
   const seenB = new Set()
   const seenN = new Set()
+  // 外部节点包是别人的 UMD 产物，里面自带 `new Function` / `vm` 这类运行时垫片（不是恶意行为），
+  // 而节点只在渲染层被加载、不在主进程执行 —— 这类包只提示、不拒装。
+  const dynamicWhy = new Set(['能动态拼一段代码当场执行', '能动态执行代码', '能在隔离环境里执行任意代码'])
   for (const it of DANGEROUS_PATTERNS) {
-    if (it.re.test(text) && !seenB.has(it.why)) { seenB.add(it.why); blocked.push({ why: it.why }) }
+    if (!it.re.test(text)) continue
+    if (allowDynamic && dynamicWhy.has(it.why)) {
+      if (!seenN.has(it.why)) { seenN.add(it.why); notices.push({ why: it.why }) }
+      continue
+    }
+    if (!seenB.has(it.why)) { seenB.add(it.why); blocked.push({ why: it.why }) }
   }
   for (const it of NOTICE_PATTERNS) {
     if (it.re.test(text) && !seenN.has(it.why)) { seenN.add(it.why); notices.push({ why: it.why }) }
@@ -252,7 +318,9 @@ function resolveEntryName(root, type, name) {
   try {
     if (fs.existsSync(exact)) return name
   } catch { }
-  for (const ext of ['.js', '.mjs', '.cjs']) {
+  // 2026-12-07：外部格式的后缀（.umd.js / .tool.js / .ext.js）也要试 ——
+  // 以前只试 .js/.mjs/.cjs，导致 pluginSource 与卸载都报「没装」。
+  for (const ext of ['.js', '.mjs', '.cjs', '.umd.js', '.tool.js', '.ext.js']) {
     try {
       if (fs.existsSync(exact + ext)) return name + ext
     } catch { }
@@ -290,7 +358,8 @@ export function listPlugins(dataRoot, type = '') {
         // 元数据读失败不该让整张清单挂掉，卡片保持可见、标出错误
         try {
           const src = fs.readFileSync(abs, 'utf8')
-          const meta = readMeta(src, META_TAG[t])
+          const { meta, external } = readMetaAny(src, t, n.replace(/\..*$/, ''))
+          if (external) row.external = true
           row.displayName = meta.displayName || meta.name
           row.version = meta.version
           row.description = meta.description || ''
@@ -439,7 +508,7 @@ export function installFile(dataRoot, type, fileName, source, opts = {}) {
     try { fs.unlinkSync(tmp) } catch { }
     throw e
   }
-  // 装上了就解除禁用（跟 Toonflow 一致：安装 = 可用）
+  // 装上了就解除禁用（跟参考实现一致：安装 = 可用）
   try { fs.unlinkSync(path.join(dir, `${fileName}.disabled`)) } catch { }
 
   return { type, name: v.name, fileName, version: v.meta.version, path: dest, forced: Boolean(opts.force) }
@@ -604,6 +673,29 @@ export function normalizeConfigRules(rules) {
   if (!Array.isArray(rules)) return []
   const out = []
   const seen = new Set()
+  // 外部宿主的字段写法是 {field,title,type:'inputNumber',value,help,props:{min,max,options}}，
+  // 不是本宿主的 {key,label,type,default}。先在循环头把它翻译过来；hidden:true 的是运行时状态，跳过。
+  const EXT_TYPE = { inputNumber: 'number', slider: 'number', switch: 'boolean', select: 'select', password: 'password', textarea: 'text', input: 'text' }
+  const translated = []
+  for (const r of rules) {
+    if (!r || typeof r !== 'object') continue
+    if (r.field && !r.key && !r.hidden) {
+      const props = r.props && typeof r.props === 'object' ? r.props : {}
+      translated.push({
+        key: String(r.field),
+        label: String(r.title || r.field),
+        type: EXT_TYPE[r.type] || 'text',
+        description: String(r.help || ''),
+        default: r.value,
+        min: props.min,
+        max: props.max,
+        options: Array.isArray(props.options) ? props.options : undefined,
+      })
+      continue
+    }
+    translated.push(r)
+  }
+  rules = translated
   for (const r of rules) {
     if (!r || typeof r !== 'object') continue
     const key = String(r.key ?? '').trim()
@@ -682,19 +774,21 @@ export function readPluginConfig(dataRoot, type, name) {
   if (!PLUGIN_TYPES.includes(type)) throw new Error(`不认识的插件类型：${type}`)
   const n = safeName(name)
   const list = listPlugins(dataRoot, type)
-  const row = list.find((p) => p.name === n)
+  // 名字有三种叫法：文件名（批量连线.umd.js）、元数据名（批量连线）、显示名。
+  // 界面上点的是文件名，模型/人会直接说元数据名 —— 三种都认，否则点「设置」会报没装。
+  const row = list.find((p) => p.name === n || p.displayName === n || p.name.replace(/\..*$/, '') === n)
   if (!row) throw new Error(`没装这个插件：${type}/${n}`)
 
   const rules = normalizeConfigRules(row.configRules)
   let stored = {}
   try {
-    stored = JSON.parse(fs.readFileSync(pluginConfigPath(dataRoot, type, n), 'utf8'))
+    stored = JSON.parse(fs.readFileSync(pluginConfigPath(dataRoot, type, row.name), 'utf8'))
   } catch {
     stored = {}
   }
   return {
     type,
-    name: n,
+    name: row.name,
     displayName: row.displayName || n,
     version: row.version || '',
     description: row.description || '',
@@ -702,8 +796,26 @@ export function readPluginConfig(dataRoot, type, name) {
     rules,
     values: coerceConfig(rules, stored),
     hasForm: rules.length > 0,
+    external: Boolean(row.external),
     loadError: row.loadError || '',
   }
+}
+
+/**
+ * 读一个插件的源码文本（给节点宿主页加载用，2026-12-07）。
+ *
+ * 只给文件型插件（node/tool/ext）；目录型（skill/agent）没有单文件入口，直接拒。
+ * 上限 8MB —— 节点包现在最大 300KB 级，超过这个数基本不是插件而是别的什么东西。
+ */
+export function readPluginSource(dataRoot, type, name) {
+  if (!PLUGIN_TYPES.includes(type)) throw new Error(`不认识的插件类型：${type}`)
+  const n = resolveEntryName(pluginsRoot(dataRoot), type, String(name || ''))
+  const abs = path.join(pluginsRoot(dataRoot), type, n)
+  let st
+  try { st = fs.statSync(abs) } catch { throw new Error(`没装这个插件：${type}/${name}`) }
+  if (st.isDirectory()) throw new Error('目录型插件没有单文件源码（Skill / Agent）')
+  if (st.size > 8 * 1024 * 1024) throw new Error('插件文件太大（超过 8MB），不在页面里直接加载')
+  return { name: n, size: st.size, source: fs.readFileSync(abs, 'utf8') }
 }
 
 /** 存一个插件的设置：先按规则收敛，再原子写。 */

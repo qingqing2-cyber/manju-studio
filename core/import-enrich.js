@@ -31,7 +31,7 @@ function firstPara(text) {
  * 已有同名条目就跳过 —— 人可能已经写过章纲了，重跑一次不该把它冲掉。
  * 摘要是「正文第一段前 110 字」：认得出这一章讲什么，又不是正文的复读。
  */
-export function makeChapterOutlines(projectId) {
+export function makeChapterOutlines(projectId, { onProgress } = {}) {
   const p = store.readProject(projectId)
   const chapters = Array.isArray(p.chapters) ? p.chapters : []
   if (!chapters.length) return { added: 0, skipped: 0, items: [] }
@@ -43,7 +43,12 @@ export function makeChapterOutlines(projectId) {
 
   const added = []
   let skipped = 0
+  const total = chapters.length
+  onProgress?.({ phase: 'import', stage: 'outline', index: 0, total, message: `正在补章纲：0/${total}…` })
   for (const ch of chapters) {
+    if (added.length && added.length % 5 === 0) {
+      onProgress?.({ phase: 'import', stage: 'outline', index: added.length, total, message: `正在补章纲：${added.length}/${total}…` })
+    }
     const title = String(ch.name || '').trim() || String(ch.id || '')
     if (existing.has(title)) {
       skipped++
@@ -103,10 +108,12 @@ const CHAR_FALLBACK = {
  * 合并而不是覆盖：导入的书可能已经有人在角色页加过设定，
  * 抽一次就把人写过的东西冲掉，比抽不出来糟得多。
  */
-export async function extractCharacters(projectId, { max = 12 } = {}) {
+export async function extractCharacters(projectId, { max = 12, onProgress, signal } = {}) {
   const s = sampleForCharacters(projectId)
   if (!s.text.trim()) throw new Error('这本书还没有正文，抽不了角色')
 
+  // 一次请求、没有中间进度：把「现在在等模型」说清楚，界面上配不定态进度条（用户 m34871）。
+  onProgress?.({ phase: 'import', stage: 'characters', message: '正在让模型读样本、认角色…（一次请求，通常 20~60 秒）' })
   const spec = promptLoader.overlay('promptNovelCharacters', CHAR_FALLBACK, { sample: s.text })
   const r = await llm.chat({
     messages: [
@@ -115,6 +122,7 @@ export async function extractCharacters(projectId, { max = 12 } = {}) {
     ],
     llm: store.resolveLlm(),
     jsonMode: true,
+    signal,
   })
 
   let parsed = null

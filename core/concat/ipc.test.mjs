@@ -43,7 +43,7 @@ const PAIRS = [
   ['writeEdl', 'edit:writeEdl'],
   ['previewEdl', 'edit:previewEdl'],
   ['reviewFilm', 'edit:reviewFilm'],
-  // 外部 MCP（Toonflow）通道：main.js 真注册 + preload 真能调
+  // 外部 MCP（ 参考实现）通道：main.js 真注册 + preload 真能调
   ['mcpList', 'mcp:list'],
   ['mcpAddToonflow', 'mcp:addToonflow'],
   ['mcpUpsert', 'mcp:upsert'],
@@ -57,7 +57,7 @@ const PAIRS = [
   ['flowCall', 'flow:call'],
   ['flowActions', 'flow:actions'],
   ['preflight', 'flow:preflight'],
-  // 内置 Toonflow 三能力 + Agent 步数/续跑：仍是本地只读，零余额
+  // 内置参考实现三能力 + Agent 步数/续跑：仍是本地只读，零余额
   ['toonflow', 'flow:toonflow'],
   ['agentLimits', 'flow:agentLimits'],
   // 软件内工作区窗口：只开本地窗口，不连外部应用、不联网

@@ -21,6 +21,7 @@ import { sortProviders, sortLabelsBy, initialOf } from './sort.js'
 import { friendly } from './friendly.js'
 import { esc, svgAsImg } from './esc.js'
 import { renderSkillPanes } from './skill-panes.js'
+import { createMarketView } from './market-ui.js'
 
 const api = window.manju
 
@@ -913,29 +914,24 @@ async function renderRetrievalCat() {
 // 直接用就行，函数体是运行期才求值的。
 let marketState = { items: [], types: [], type: '', q: '', source: '', error: '', name: '', updated: '' }
 
+// 市场界面本体与短剧模式共用 `market-ui.js`。这里只造一次视图，把本文件的
+// el / toast / 确认框（签名是 body 不是 desc）递进去。
+let marketView = null
+function ensureMarketView() {
+  if (marketView) return marketView
+  marketView = createMarketView({
+    api,
+    el,
+    toast,
+    friendly: (e) => String(e?.message || e),
+    askConfirm: (o = {}) => askConfirm({ title: o.title, body: o.desc ?? o.body ?? '', okText: o.okText }),
+  })
+  marketView.bind()
+  return marketView
+}
+
 async function renderMarketCat() {
-  const box = $('#market-list')
-  const st = $('#market-status')
-  if (!box) return
-  if (st) st.textContent = '读取中…'
-  const r = await api.marketList().catch((e) => ({ ok: false, error: String(e?.message || e) }))
-  box.innerHTML = ''
-  if (!r?.ok) {
-    if (st) st.textContent = r?.error || '读不到市场索引'
-    return
-  }
-  const d = r.data || {}
-  marketState = {
-    items: d.items || [],
-    types: d.types || [],
-    type: marketState.type,
-    q: marketState.q,
-    source: d.source || '',
-    error: d.error || '',
-    name: d.name || '',
-    updated: d.updated || '',
-  }
-  paintMarket()
+  await ensureMarketView().render()
 }
 
 /** 只重画列表与筛选 chips（不动输入框，避免打字时丢焦点）。 */
@@ -972,7 +968,7 @@ function paintMarket() {
 
   box.innerHTML = ''
   if (!items.length) {
-    box.appendChild(el('div', 'market-empty', '这份索引里没有插件。可以点「恢复内置索引」回到内置那两条，或者拉一份自己的索引。'))
+    box.appendChild(el('div', 'market-empty', '这份索引里没有插件。把插件仓库的索引地址粘到上面点「拉取索引」，或者把索引 JSON 直接粘贴进来（格式见 market 目录下的示例）。'))
     return
   }
   if (!shown.length) {
@@ -1009,6 +1005,8 @@ function marketCard(it) {
   if (it.version) head.appendChild(el('span', 'mk-ver', it.version))
   if (it.installed && !it.upgradable) head.appendChild(el('span', 'mk-badge', `已装 ${it.installedVersion || ''}`.trim()))
   if (it.upgradable) head.appendChild(el('span', 'mk-badge up', `可升级 ${it.installedVersion} → ${it.version}`))
+  if (it.sha256) head.appendChild(el('span', 'mk-badge', '校验'))
+  if (it.incompatible) head.appendChild(el('span', 'mk-badge warn', it.incompatible))
   body.appendChild(head)
   if (it.description) body.appendChild(el('p', 'mk-desc', it.description))
   const tagBits = []
@@ -1023,6 +1021,11 @@ function marketCard(it) {
 
   const acts = el('div', 'mk-actions')
   const btn = el('button', 'btn mini', it.installed && !it.upgradable ? '重装' : (it.upgradable ? '升级' : '安装'))
+  if (it.incompatible) {
+    btn.disabled = true
+    btn.textContent = '版本不够'
+    btn.title = it.incompatible
+  }
   btn.onclick = async () => {
     btn.disabled = true
     btn.textContent = '装…'
@@ -1051,44 +1054,8 @@ function bindMarketCat() {
       if (!r?.ok) toast(r?.error || '打不开开发者文档', 'error')
     }
   }
-  const refresh = $('#btn-market-refresh')
-  if (refresh) refresh.onclick = () => renderMarketCat().catch(() => {})
-  const reset = $('#btn-market-reset')
-  if (reset) {
-    reset.onclick = async () => {
-      const ok = await askConfirm({
-        title: '恢复内置索引',
-        body: '会删掉你换过的那份 market.json，回到内置那两条示例。已经装上的插件不受影响。',
-        okText: '恢复',
-      })
-      if (!ok) return
-      const r = await api.marketReset().catch((e) => ({ ok: false, error: String(e?.message || e) }))
-      if (!r?.ok) return toast(r?.error || '恢复失败', 'error')
-      toast('已恢复内置索引')
-      marketState.type = ''
-      marketState.q = ''
-      const s = $('#market-search')
-      if (s) s.value = ''
-      await renderMarketCat()
-    }
-  }
-  const pull = $('#btn-market-pull')
-  if (pull) {
-    pull.onclick = async () => {
-      const inp = $('#market-index-url')
-      const url = String(inp?.value || '').trim()
-      if (!url) return toast('先填一个索引地址', 'error')
-      const st = $('#market-status')
-      if (st) st.textContent = '拉取索引…'
-      const r = await api.marketSetIndex({ url }).catch((e) => ({ ok: false, error: String(e?.message || e) }))
-      if (!r?.ok) {
-        if (st) st.textContent = ''
-        return toast(r?.error || '拉不下来', 'error')
-      }
-      toast(`索引已换：${(r.data?.index?.items || []).length} 个插件`)
-      await renderMarketCat()
-    }
-  }
+  // 刷新 / 恢复内置索引 / 拉取索引 / 搜索 / 页签 / 订阅源 都由同构模块绑
+  ensureMarketView()
   const paste = $('#btn-market-paste')
   if (paste) {
     paste.onclick = async () => {
@@ -1105,10 +1072,7 @@ function bindMarketCat() {
       await renderMarketCat()
     }
   }
-  const search = $('#market-search')
-  if (search) {
-    search.oninput = () => { marketState.q = search.value; paintMarket() }
-  }
+  // 搜索框的 oninput 由市场模块自己绑（它要维护页签/类型筛选后的重画）
 }
 
 // ------------------------------------------------------------------ 插件（文件型）
@@ -2591,7 +2555,7 @@ async function addAccountFor(id, label) {
 let acctLoading = false
 
 /**
- * 账号型免费渠道：复用 Our Free Model 里已登录的账号。
+ * 账号型免费渠道：复用本机已登录的账号（四家都在本软件里登录）。
  * 「能聊天」和「只能查额度」必须分开说，否则会以为 TRAE 也能直接拿来写正文。
  *
  * 跟短剧那版的差别只有一处：末尾不再追挂 WorkBuddy / 豆包 / 可灵 / 即梦
@@ -2629,9 +2593,9 @@ async function renderAccountCat() {
 
       let val
       if (!c.accountCount && !c.supported) {
-        val = el('span', 'quota-value bad', c.canQuota ? '还没登录（去 Our Free Model 登录）' : (c.note || '做不到'))
+        val = el('span', 'quota-value bad', c.canQuota ? '还没登录（点「添加账号」登录）' : (c.note || '做不到'))
       } else if (!c.accountCount) {
-        val = el('span', 'quota-value bad', c.error ? '读不到登录态（见上面的原因）' : '还没登录（去 Our Free Model 登录）')
+        val = el('span', 'quota-value bad', c.error ? '读不到登录态（见上面的原因）' : '还没登录（点「添加账号」登录）')
       } else {
         val = el('span', 'quota-value', `${c.accountCount} 个账号 · 查额中…`)
       }
@@ -2763,7 +2727,7 @@ async function renderAccountCat() {
       }
       list.appendChild(row)
     }
-    if (hint) hint.textContent = `${(r.data || []).length} 家 · 读的是 Our Free Model 的登录态`
+    if (hint) hint.textContent = `${(r.data || []).length} 家 · 读的是本机登录态`
     const chatty = (r.data || []).filter((c) => c.canChat && c.accountCount).length
     const sum = $('#fold-sum-acct')
     if (sum) sum.textContent = `${(r.data || []).length} 家 · ${chatty} 家能聊天`
@@ -3025,15 +2989,10 @@ function explainAddAccount(label = '') {
   const box = el('div', 'modal show over-drawer')
   const inner = el('div', 'modal-box ask-box')
   inner.appendChild(el('h4', 'form-h', label ? `添加 ${label} 账号` : '添加账号'))
-  inner.appendChild(el('p', 'hint-sm', 'Loomy / Raccoon / TRAE / MiniMax 这四家的登录是在 Our Free Model 里做的，本软件没有它们的登录接口，没法代你登录。'))
-  inner.appendChild(el('p', 'hint-sm', '做法：在 DSH 里打开 Our Free Model 的账号页登录一次，回到这里点「刷新账号额度」，新账号就会自动出现。'))
+  inner.appendChild(el('p', 'hint-sm', 'Loomy / Raccoon / TRAE / MiniMax 这四家都能在本软件里直接登录（在账号列表里点「添加账号」）。'))
+  inner.appendChild(el('p', 'hint-sm', '这家暂时没有登记登录流程；能在这里登录的是 Loomy / Raccoon / TRAE / MiniMax / WorkBuddy。'))
   const acts = el('div', 'row')
-  const open = el('button', 'btn primary', '打开 DSH')
-  open.type = 'button'
-  // 地址走主进程的配置（dev.dshWebUrl），不再写死端口 —— 见 main.js dshWebUrl()
-  open.onclick = () => api.dshOpenWeb().catch((e) => toast(friendly(e), 'error'))
-  acts.appendChild(open)
-  const ok = el('button', 'btn ghost', '知道了')
+    const ok = el('button', 'btn ghost', '知道了')
   ok.type = 'button'
   ok.onclick = () => box.remove()
   acts.appendChild(ok)
@@ -4211,41 +4170,199 @@ function usageListHtml(title, rows, emptyText, wide) {
   return `<div class="usage-block${wide ? ' usage-block-wide' : ''}"><div class="usage-block-head"><span>${title}</span><span class="usage-block-n">${rows.length} 个</span></div>${body}</div>`
 }
 
-function usageChartHtml(hourly) {
-  if (!hourly.length) return `<div class="usage-block"><div class="usage-block-head"><span>趋势</span></div><div class="usage-empty">这个时间范围还没有调用记录</div></div>`
-  if (hourly.length < 2) {
-    return `<div class="usage-block"><div class="usage-block-head"><span>趋势</span><span class="usage-block-n">累计 ${usageFmtNum(hourly[0].total)}</span></div><div class="usage-empty">只有 1 个时间点，再跑几次就有趋势线了</div></div>`
-  }
+function usageChartHtml(hourly, days = 0) {
   const W = 1000
-  const H = 180
-  const pad = 8
-  const max = Math.max(...hourly.map((h) => h.total), 1)
-  const n = hourly.length
-  const x = (i) => pad + (i * (W - pad * 2)) / (n - 1)
-  const y = (v) => H - pad - (v / max) * (H - pad * 2)
-  const pts = hourly.map((h, i) => `${x(i).toFixed(1)},${y(h.total).toFixed(1)}`).join(' ')
-  const area = `${pad},${H - pad} ${pts} ${(W - pad).toFixed(1)},${H - pad}`
-  const fmtT = (t) => {
-    const d = new Date(t)
-    return `${String(d.getHours()).padStart(2, '0')}:00`
+  const H = 200
+  const padY = 14
+  const DAY = 86400000
+  const num = (v) => {
+    const n = Number(v) || 0
+    if (n >= 1e9) return (n / 1e9).toFixed(n % 1e9 ? 1 : 0) + 'B'
+    if (n >= 1e6) return (n / 1e6).toFixed(n % 1e6 ? 1 : 0) + 'M'
+    if (n >= 1e3) return (n / 1e3).toFixed(n % 1e3 ? 1 : 0) + 'K'
+    return String(Math.round(n))
   }
-  const grids = [1 / 3, 2 / 3, 1]
-    .map((f) => `<line x1="${pad}" y1="${y(max * f).toFixed(1)}" x2="${W - pad}" y2="${y(max * f).toFixed(1)}" class="usage-grid-line"></line>`)
+  const two = (x) => String(x).padStart(2, '0')
+  const head = (note) =>
+    `<div class="usage-block-head"><span>趋势</span><span class="usage-block-n">${note}</span></div>`
+  if (!hourly.length) {
+    return `<div class="usage-block usage-block-wide">${head('')}<div class="usage-empty">这个时间范围还没有调用记录</div></div>`
+  }
+
+  // 横轴按真实时间铺满整个范围；中间没有记录的那些桶补 0 ——
+  // 线要一直连下去，空闲时段贴着基线走（用户 m36365，照 DSH 的样子）。
+  const now = Date.now()
+  const startRaw = days > 0 ? now - days * DAY : hourly[0].t
+  const end = days > 0 ? now : hourly[hourly.length - 1].t
+  const bucket = days <= 1 ? 600000 : days <= 7 ? 3600000 : DAY
+  const start = Math.floor(startRaw / bucket) * bucket
+  const byT = new Map()
+  for (const h of hourly) {
+    const k = Math.floor(h.t / bucket) * bucket
+    byT.set(k, (byT.get(k) || 0) + h.total)
+  }
+  const series = []
+  for (let t = start; t <= end; t += bucket) series.push({ t, v: byT.get(t) || 0 })
+
+  const peak = Math.max(...series.map((s) => s.v), 1)
+  const pow = Math.pow(10, Math.floor(Math.log10(peak)))
+  const rate = peak / pow
+  const top = (rate <= 1 ? 1 : rate <= 2 ? 2 : rate <= 5 ? 5 : 10) * pow
+  const spanMs = Math.max(end - start, 1)
+  const x = (t) => Math.min(W, Math.max(0, ((t - start) / spanMs) * W))
+  const y = (v) => H - padY - (Math.min(v, top) / top) * (H - padY * 2)
+  const pts = series.map((s) => ({ t: s.t, v: s.v, x: x(s.t), y: y(s.v) }))
+
+  // Catmull-Rom → 三次贝塞尔（DSH 那种圆滑折线）
+  let line = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i]
+    const p1 = pts[i]
+    const p2 = pts[i + 1]
+    const p3 = pts[i + 2] || p2
+    const c1x = p1.x + (p2.x - p0.x) / 6
+    const c1y = p1.y + (p2.y - p0.y) / 6
+    const c2x = p2.x - (p3.x - p1.x) / 6
+    const c2y = p2.y - (p3.y - p1.y) / 6
+    line += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
+  }
+  const area = `${line} L ${pts[pts.length - 1].x.toFixed(1)} ${H} L ${pts[0].x.toFixed(1)} ${H} Z`
+
+  const ticks = [1, 2 / 3, 1 / 3, 0]
+  const grid = ticks
+    .map((f) => {
+      const yy = (H - padY - f * (H - padY * 2)).toFixed(1)
+      return `<line class="usage-grid-line" x1="0" y1="${yy}" x2="${W}" y2="${yy}"></line>`
+    })
     .join('')
-  return `<div class="usage-block">
-    <div class="usage-block-head"><span>趋势</span><span class="usage-block-n">峰值 ${usageFmtNum(max)}</span></div>
-    <svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-      ${grids}
-      <polygon points="${area}" class="usage-area"></polygon>
-      <polyline points="${pts}" class="usage-line"></polyline>
-    </svg>
-    <div class="usage-axis"><span>${fmtT(hourly[0].t)}</span><span>${fmtT(hourly[n - 1].t)}</span></div>
-  </div>`
+  const yaxis = ticks.map((f) => `<span>${num(top * f)}</span>`).join('')
+
+  const stamp = (t) => {
+    const d = new Date(t)
+    return days > 1 ? `${two(d.getMonth() + 1)}-${two(d.getDate())}` : `${two(d.getHours())}:${two(d.getMinutes())}`
+  }
+  const total = hourly.reduce((s, h) => s + h.total, 0)
+  const data = JSON.stringify(series.map((s) => ({ t: s.t, v: s.v })))
+
+  return `<div class="usage-block usage-block-wide">
+  <div class="usage-block-head"><span>趋势</span><span class="usage-block-n">峰值 ${num(peak)} · 累计 ${num(total)}</span></div>
+  <div class="usage-chart-body">
+    <div class="usage-yaxis">${yaxis}</div>
+    <div class="usage-plot" data-points='${data}' data-start="${start}" data-end="${end}">
+      <svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${grid}
+        <path class="usage-area" d="${area}"></path>
+        <path class="usage-line" d="${line}"></path>
+        <line class="usage-guide" x1="0" y1="0" x2="0" y2="${H}" style="display:none"></line>
+        <circle class="usage-hover-dot" r="5" style="display:none"></circle>
+      </svg>
+      <div class="usage-tip" hidden></div>
+    </div>
+  </div>
+  <div class="usage-xaxis"><span>${stamp(start)}</span><span>${stamp(start + spanMs / 2)}</span><span>${stamp(end)}</span></div>
+</div>`
 }
+
+/** 趋势图的悬停读数（用户 m36337）：跟着鼠标找最近的一个点，显示时间与 token。 */
+function attachUsageHover(root) {
+  if (!root) return
+  const plot = root.querySelector('.usage-plot')
+  if (!plot || plot.dataset.bound) return
+  plot.dataset.bound = '1'
+  const svg = plot.querySelector('svg')
+  const tip = plot.querySelector('.usage-tip')
+  const guide = plot.querySelector('.usage-guide')
+  const dot = plot.querySelector('.usage-hover-dot')
+  let pts = []
+  try {
+    pts = JSON.parse(plot.dataset.points || '[]')
+  } catch {
+    pts = []
+  }
+  if (!pts.length || !svg) return
+  const start = Number(plot.dataset.start) || 0
+  const end = Number(plot.dataset.end) || start + 1
+  const W = 1000
+  const H = 200
+  const padY = 14
+  const peak = Math.max(...pts.map((p) => p.v), 1)
+  const pow = Math.pow(10, Math.floor(Math.log10(peak)))
+  const rate = peak / pow
+  const top = (rate <= 1 ? 1 : rate <= 2 ? 2 : rate <= 5 ? 5 : 10) * pow
+  const yOf = (v) => H - padY - (Math.min(v, top) / top) * (H - padY * 2)
+  const fmt = (v) => {
+    const n = Number(v) || 0
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M'
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'
+    return String(Math.round(n))
+  }
+  const label = (t) => {
+    const d = new Date(t)
+    const two = (x) => String(x).padStart(2, '0')
+    return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
+  }
+
+  const move = (ev) => {
+    const r = plot.getBoundingClientRect()
+    const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(r.width, 1)))
+    const tAt = start + frac * (end - start)
+    let best = pts[0]
+    for (const p of pts) if (Math.abs(p.t - tAt) < Math.abs(best.t - tAt)) best = p
+    const xv = ((best.t - start) / Math.max(end - start, 1)) * W
+    const yv = yOf(best.v)
+    if (guide) {
+      guide.setAttribute('x1', xv.toFixed(1))
+      guide.setAttribute('x2', xv.toFixed(1))
+      guide.style.display = ''
+    }
+    if (dot) {
+      dot.setAttribute('cx', xv.toFixed(1))
+      dot.setAttribute('cy', yv.toFixed(1))
+      dot.style.display = ''
+    }
+    if (tip) {
+      tip.hidden = false
+      tip.innerHTML = `<b>${fmt(best.v)}</b><span>${label(best.t)}</span>`
+      const px = (xv / W) * r.width
+      tip.style.left = Math.min(Math.max(px, 60), r.width - 60) + 'px'
+      tip.style.top = '6px'
+    }
+  }
+  const leave = () => {
+    if (tip) tip.hidden = true
+    if (guide) guide.style.display = 'none'
+    if (dot) dot.style.display = 'none'
+  }
+  plot.addEventListener('mousemove', move)
+  plot.addEventListener('mouseleave', leave)
+}
+
+
+
 
 let usageBoundNovel = false
 
+
+// 用量页自己刷：Agent 跑完一轮，人不该还要回去点「刷新」。
+// 只在页面可见（宽高不为 0）且窗口在前台时刷，切走就安静。
+let usagePollTimer = null
+function ensureUsagePolling() {
+  if (usagePollTimer) return
+  usagePollTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible') return
+    const host = document.querySelector('#usage-cards')
+    if (!host || !host.isConnected) return
+    if (!host.getBoundingClientRect().width) return
+    renderUsagePage().catch(() => {})
+  }, 4000)
+}
+
+let usageRenderSeq = 0
+
 async function renderUsagePage() {
+  // 只让最后一次渲染写 DOM：轮询与「切范围」会同时进来，晚到的旧结果不能覆盖新结果。
+  const seq = ++usageRenderSeq
+  ensureUsagePolling()
   const cards = document.querySelector('#usage-cards')
   if (!cards) return
   const rangeSel = document.querySelector('#usage-range')
@@ -4281,6 +4398,7 @@ async function renderUsagePage() {
     cards.innerHTML = `<div class="usage-empty">读不到用量数据：${esc(String(e?.message || e))}</div>`
     return
   }
+  if (seq !== usageRenderSeq) return
   if (!sum || !sum.totals) return
 
   const t = sum.totals
@@ -4313,7 +4431,9 @@ async function renderUsagePage() {
     /* 下拉填不上就保持原样 */
   }
 
-  document.querySelector('#usage-chart').innerHTML = usageChartHtml(sum.hourly || [])
+  if (seq !== usageRenderSeq) return
+  document.querySelector('#usage-chart').innerHTML = usageChartHtml(sum.hourly || [], days)
+  attachUsageHover(document.querySelector('#usage-chart'))
   // 三块排版（2026-12-05 m28221，与 renderer/app.js 的 renderUsagePage 同口径）：
   // 一个项目（一本书）就一个会话，「会话」这一维恒等于「项目」，删掉。
   // 项目名长 → 整行；模型 / 供应商名字短 → 并排两列，不留空格子。

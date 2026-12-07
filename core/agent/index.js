@@ -1236,6 +1236,11 @@ async function askModel(projectId, st, providerId, signal, capNote = '') {
     jsonMode: !useNative,
     signal,
     tools: useNative ? nativeTools(projectMode) : undefined,
+    // 用量记账要带上项目 id：token-usage 靠它查 project.json 的 mode 来分
+    // 「短剧 / 小说」两本账（core/token-usage.js 的 modeOf）。不带的话
+    // 记录里 j 是空串，两个模式的用量页都统计不到 —— 用户 m35795 报的
+    // 「刚问了 Agent 一个问题，用量页什么都没有」就是这个。
+    ctx: { projectId },
   })
   // 原生 tool_calls：转成和文本协议一模一样的动作对象，后面的问人/拦截/记账全不用改。
   // 同一轮多个调用时，第一个现在执行，其余按顺序排进 st.queue，下一圈直接取。

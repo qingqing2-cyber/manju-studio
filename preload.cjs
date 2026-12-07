@@ -557,7 +557,7 @@ const api = {
   previewEdl: (id, chapterId, edl) => call('edit:previewEdl', id, chapterId, edl),
   reviewFilm: (id, chapterId, file) => call('edit:reviewFilm', id, chapterId, file),
 
-  // ── 外部 MCP（Toonflow 本地画布等）：token 只进主进程 ──
+  // ── 外部 MCP（ 参考实现本地画布等）：token 只进主进程 ──
   mcpList: (mode) => call('mcp:list', mode),
   // 设置界面用：每条多一个 resolved（命令会翻成哪个真实路径、缺什么）
   mcpListDetailed: (mode) => call('mcp:listDetailed', mode),
@@ -581,12 +581,12 @@ const api = {
   /** 出图前角色一致性体检：只算不发，零余额。 */
   preflight: (projectId, opts) => call('flow:preflight', projectId, opts),
 
-  /** 内置 Toonflow 能力：读画布 / 跑节点工作流 / 读方法论，本地离线，零余额。 */
+  /** 内置参考实现能力：读画布 / 跑节点工作流 / 读方法论，本地离线，零余额。 */
   toonflow: (projectId, opts) => call('flow:toonflow', projectId, opts),
   /** Agent 步数限制与自动续跑配置；只读。 */
   agentLimits: () => call('flow:agentLimits'),
 
-  /** 在软件内新开一个本地工作区窗口（Toonflow / Concat）；不连外部应用、不联网、零余额。 */
+  /** 在软件内新开一个本地工作区窗口（ 参考实现/ Concat）；不连外部应用、不联网、零余额。 */
   openWorkspace: (kind, projectId, opts) => call('workspace:open', kind, projectId, opts),
 
   /** 项目画布：读结构 / 存覆盖层 / 执行一次画布动作。只碰本地文件，零余额。 */
@@ -817,14 +817,18 @@ const api = {
   pluginUninstall: (type, name) => call('plugin:uninstall', type, name),
 
   /** 单个插件的设置（插件在元数据里声明 configRules，宿主据此生成表单）。 */
+  pluginSource: (type, name) => call('plugin:source', type, name),
   pluginConfigGet: (type, name) => call('plugin:config:get', type, name),
   pluginConfigSave: (type, name, values) => call('plugin:config:save', type, name, values),
 
-  /** 插件市场：索引（内置或本地 market.json）+ 一键安装。 */
+  /** 插件市场：索引（内置或本地 market.json）+ 多源订阅 + 一键安装。 */
   marketList: () => call('market:list'),
   marketSetIndex: (opts) => call('market:setIndex', opts),
   marketReset: () => call('market:reset'),
   marketInstall: (id, opts) => call('market:install', id, opts),
+  marketSources: () => call('market:sources'),
+  marketSourcesAdd: (url) => call('market:sourcesAdd', url),
+  marketSourcesRemove: (url) => call('market:sourcesRemove', url),
 
   /** 开发者文档：现渲一张网页（<userData>/docs-web/index.html）并用浏览器打开。 */
   docOpenWeb: () => call('doc:openWeb'),

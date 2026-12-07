@@ -1573,15 +1573,15 @@ async function writeVisualEn(projectId, shotId, en) {
   return true
 }
 
-// =================================================================== 外部 MCP + Toonflow 方法论资产
+// =================================================================== 外部 MCP + 参考实现方法论资产
 /**
  * 这块是「接进来的外部能力」，跟上面管项目数据的工具分开：
  *
- *  · Toonflow（或任意 MCP 服务）**不搬源码**，走 core/mcp/servers.js 的短连接。
+ *  · 参考实现（或任意 MCP 服务）**不搬源码**，走 core/mcp/servers.js 的短连接。
  *    列/读都是只读（kind:read）；mcp_call 会在外部系统里动手甚至跑它自己的
  *    Agent（可能花钱），所以标 gen —— step/auto 下一定停下来等人点头。
- *  · Toonflow 的提示词/工作流资产归档在 vendor/toonflow/skills/（34 个 md）。
- *    它们描述的是 Toonflow 自己的画布操作，本软件没有同名工具，所以**不放进
+ *  · 参考实现的提示词/工作流资产归档在 vendor/methods/skills/（34 个 md）。
+ *    它们描述的是参考实现自己的画布操作，本软件没有同名工具，所以**不放进
  *    SKILL_DIRS 让模型照抄**（会诱导它去调 getCanvas 这种我们表里没有的工具）；
  *    改成由 list_references / read_reference 按需取，读哪一篇由模型自己挑。
  */
@@ -1785,15 +1785,15 @@ const AUDIO_TOOLS = [
 ]
 
 const VENDOR_SKILLS = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'vendor', 'toonflow', 'skills',
+  path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'vendor', 'methods', 'skills',
 )
 
-/** 把相对路径锁在 vendor/toonflow/skills 里，挡掉 ../ 目录穿越。 */
+/** 把相对路径锁在 vendor/methods/skills 里，挡掉 ../ 目录穿越。 */
 function resolveRef(rel) {
   const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '')
   const abs = path.resolve(VENDOR_SKILLS, clean)
   if (abs !== VENDOR_SKILLS && !abs.startsWith(VENDOR_SKILLS + path.sep)) {
-    throw new Error('这个路径不在 Toonflow 资产目录里')
+    throw new Error('这个路径不在资产目录里')
   }
   return abs
 }
@@ -1820,7 +1820,7 @@ const MCP_TOOLS = [
     name: 'mcp_servers',
     kind: 'read',
     label: '看接了哪些外部 MCP 服务',
-    desc: '列出配置好的外部 MCP 服务（Toonflow 本地画布等），含 id / 名称 / 地址 / 有没有填凭证。想借外部工具干活前先看这里，拿到 id 再用 mcp_tools。凭证不会回显。',
+    desc: '列出配置好的外部 MCP 服务（ 参考实现本地画布等），含 id / 名称 / 地址 / 有没有填凭证。想借外部工具干活前先看这里，拿到 id 再用 mcp_tools。凭证不会回显。',
     params: {},
     run: async (ctx) => {
       const list = listEnabledServers(ctx?.mode || "drama")
@@ -1836,7 +1836,7 @@ const MCP_TOOLS = [
     name: 'mcp_tools',
     kind: 'read',
     label: '看某台 MCP 服务有哪些工具',
-    desc: '连上某台外部 MCP 服务，列出它提供的工具名和说明。Toonflow 常见：getAppState / listAppOperations / appOperation / runAgent / workspaceFiles / getDocument / writeDocument。拿到工具名和说明后，再用 mcp_call 调。',
+    desc: '连上某台外部 MCP 服务，列出它提供的工具名和说明。 参考实现常见：getAppState / listAppOperations / appOperation / runAgent / workspaceFiles / getDocument / writeDocument。拿到工具名和说明后，再用 mcp_call 调。',
     params: { id: '服务器 id，例如 toonflow' },
     run: async (ctx, a) => {
       const id = String(a?.id ?? '').trim()
@@ -1853,7 +1853,7 @@ const MCP_TOOLS = [
     name: 'mcp_call',
     kind: 'gen',
     label: '调外部 MCP 服务的一个工具',
-    desc: '把 args 原样透传给外部 MCP 服务的一个工具。Toonflow 的业务工具形状是 {target:{connectionId,directory,canvasId},args:{...}}，按 mcp_tools 里读到的说明自己拼。这会在外部系统里动手，可能改画布/写文档/跑它自己的 Agent，所以跑之前会问人。',
+    desc: '把 args 原样透传给外部 MCP 服务的一个工具。 参考实现的业务工具形状是 {target:{connectionId,directory,canvasId},args:{...}}，按 mcp_tools 里读到的说明自己拼。这会在外部系统里动手，可能改画布/写文档/跑它自己的 Agent，所以跑之前会问人。',
     params: { id: '服务器 id', tool: '工具名（跟 mcp_tools 里逐字一致）', args: '传给工具的参数对象，例如 {"target":{...},"args":{...}}' },
     run: async (ctx, a) => {
       const id = String(a?.id ?? '').trim()
@@ -1871,7 +1871,7 @@ const MCP_TOOLS = [
     name: 'mcp_resources',
     kind: 'read',
     label: '看某台 MCP 服务有哪些资源',
-    desc: '列外部 MCP 服务的资源（Toonflow 用 toonflow://skills/... 暴露 skill 文档）。拿到 uri 后用 mcp_read 读正文。',
+    desc: '列外部 MCP 服务的资源（ 参考实现用 toonflow://skills/... 暴露 skill 文档）。拿到 uri 后用 mcp_read 读正文。',
     params: { id: '服务器 id' },
     run: async (ctx, a) => {
       const id = String(a?.id ?? '').trim()
@@ -1905,21 +1905,21 @@ const MCP_TOOLS = [
   {
     name: 'list_references',
     kind: 'read',
-    label: '看 Toonflow 方法论资产清单',
-    desc: '列出归档在 vendor/toonflow/skills/ 里的全部 Toonflow 方法论 md（编剧/改编/画风/分镜/图像与视频提示词/画布执行等）。想按某套成熟方法干活，先用这个看有哪些文件，再 read_reference 读具体那篇。',
+    label: '看方法论文档清单',
+    desc: '列出随软件分发的方法论文档（编剧/改编/画风/分镜/图像与视频提示词/画布执行等）。想按某套成熟方法干活，先用这个看有哪些文件，再 read_reference 读具体那篇。',
     params: {},
     run: async () => {
       const files = await walkMd(VENDOR_SKILLS)
-      if (!files.length) return bad('没找到 Toonflow 资产（vendor/toonflow/skills 为空）')
-      return ok(`有 ${files.length} 篇 Toonflow 方法论文档`, { files })
+      if (!files.length) return bad('没找到方法论文档（资产目录为空）')
+      return ok(`有 ${files.length} 篇方法论文档`, { files })
     },
   },
   {
     name: 'read_reference',
     kind: 'read',
-    label: '读一篇 Toonflow 方法论文档',
-    desc: '读 vendor/toonflow/skills/ 下某一篇 md 的正文（路径写相对路径，例如 workflow/references/methods/storyDevelopment.md 或 v118workflow/references/knowledge/visualStyles.md）。名字不确定就先 list_references。正文会截到 16000 字。',
-    params: { path: '相对 vendor/toonflow/skills/ 的路径，例如 workflow/SKILL.md' },
+    label: '读一篇方法论文档',
+    desc: '读 vendor/methods/skills/ 下某一篇 md 的正文（路径写相对路径，例如 workflow/references/methods/storyDevelopment.md 或 v118workflow/references/knowledge/visualStyles.md）。名字不确定就先 list_references。正文会截到 16000 字。',
+    params: { path: '相对 vendor/methods/skills/ 的路径，例如 workflow/SKILL.md' },
     run: async (ctx, a) => {
       const rel = String(a?.path ?? a?.name ?? '').trim()
       if (!rel) return bad('要给相对路径，例如 read_reference({path:"workflow/references/methods/visualDesign.md"})')

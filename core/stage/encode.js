@@ -1,7 +1,7 @@
 /**
  * 逐帧编码成 MP4：WebCodecs + mp4-muxer。
  *
- * 为什么不用 MediaRecorder（Toonflow 原来那套）：
+ * 为什么不用 MediaRecorder（ 参考实现原来那套）：
  *   1. 它录的是实时画面，导出耗时 ≈ 动画时长。3 秒的片子就得等 3 秒，
  *      60 秒的片子等 60 秒，还要窗口一直可见、不能最小化。
  *   2. document.hidden 一为真它就停，用户切个窗口片子就废了。

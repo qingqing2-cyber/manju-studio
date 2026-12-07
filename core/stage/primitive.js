@@ -1,7 +1,7 @@
 /**
- * 九种基础几何体：替掉 Toonflow 用的 threejson 包。
+ * 九种基础几何体：替掉参考实现用的 threejson 包。
  *
- * Toonflow 那套靠 threejson 把一份 JSON 描述变成 three 对象；我们只需要它的
+ * 参考实现那套靠 threejson 把一份 JSON 描述变成 three 对象；我们只需要它的
  * 九种 objType，没必要为一个 alpha 版依赖背包袱，所以这里手写。
  * 参数名与 three 的几何体构造参数一致（segments 之类），调用方不用改。
  */

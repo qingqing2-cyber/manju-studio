@@ -7,7 +7,7 @@
  *   2. 渲染层（scene.js / sceneAnimation.js）只需要"已经校验过的干净文档"，
  *      不用自己再判断一次。
  *
- * 规则与 Toonflow 的 zod schema 等价，错误信息保持中文。
+ * 规则与参考实现的 zod schema 等价，错误信息保持中文。
  */
 import { MANNEQUIN_JOINTS } from './joints.js'
 

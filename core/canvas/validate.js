@@ -53,7 +53,7 @@ export function validateEdge(source, target, existingEdges = []) {
     return { ok: false, code: 'not-connectable', error: '便签和分组不参与连线。' }
   }
 
-  // 三步顺序照 Toonflow 的约定：先拒自连（上面已做），再比 handle 类型，最后看目标存不存在。
+  // 三步顺序照参考实现的约定：先拒自连（上面已做），再比 handle 类型，最后看目标存不存在。
   let type = ''
   if (st === 'shot' && dt === 'character') type = 'casts'
   else if (st === 'project' && dt === 'chapter') type = 'contains'

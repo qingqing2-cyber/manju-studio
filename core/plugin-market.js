@@ -40,40 +40,41 @@ export function marketPath(dataRoot) {
   return path.join(dataRoot, 'plugins', MARKET_FILE)
 }
 
-/** 内置起步索引：两条真能装的示例，用来证明「一键安装」不是画饼。 */
+/**
+ * 内置起步索引。
+ *
+ * 2026-12-06 按用户要求清空：原来挂着两个示例（hello 工具 / counter 画布节点），
+ * 用户说「把那个两个示例插件删掉」。索引机制本身不变 —— 粘一份自己的索引地址
+ * 或 JSON 进来就有货；空索引时界面会提示去拉索引，不再提「内置那两条」。
+ */
 export function builtinIndex() {
   return {
     schema: MARKET_SCHEMA,
-    name: '内置起步索引',
-    updated: '2026-11-27',
-    items: [
-      {
-        id: 'hello-tool',
-        type: 'tool',
-        name: 'hello',
-        displayName: 'Hello 工具',
-        version: '1.0.0',
-        description: '示例工具插件：装上就能在「插件」页点开它，改问候语和大写开关。',
-        author: 'manju',
-        tags: ['示例', '工具'],
-        file: 'market/hello.tool.js',
-      },
-      {
-        id: 'counter-node',
-        type: 'node',
-        name: 'counter',
-        displayName: '计数器节点',
-        version: '1.0.0',
-        description: '示例画布节点：输入一个数，输出它加一。',
-        author: 'manju',
-        tags: ['示例', '画布节点'],
-        file: 'market/counter.umd.js',
-      },
-    ],
+    name: '内置索引（空）',
+    updated: '2026-12-06',
+    items: [],
   }
 }
 
 /** 单条条目的收敛：认不出的类型、缺字段、非法 id 一律丢掉（不抛错，坏条目不该让整份索引打不开）。 */
+/**
+ * 发布方在索引里能给出的额外承诺：
+ * - `sha256`：文件内容的哈希。给了就**必须**对上，对不上拒绝安装 ——
+ *   这是「索引被半路改掉 / 下载到半截 / CDN 回错源」唯一的硬保证。
+ * - `minApp`：能装这个插件的最低应用版本（严格 x.y.z）。低于它直接不列出来，
+ *   省得装上一个依赖新接口的插件后整页白屏。
+ * 两个都是可选的（老索引照样能用），但自己的市场应该一律写 sha256。
+ */
+function normSha(v) {
+  const s = String(v ?? '').trim().toLowerCase()
+  return /^[0-9a-f]{64}$/.test(s) ? s : ''
+}
+
+function normMinApp(v) {
+  const s = String(v ?? '').trim()
+  return /^\d+\.\d+\.\d+$/.test(s) ? s : ''
+}
+
 export function normalizeItem(raw) {
   if (!raw || typeof raw !== 'object') return null
   const type = String(raw.type ?? '').trim().toLowerCase()
@@ -100,9 +101,48 @@ export function normalizeItem(raw) {
     author: String(raw.author ?? ''),
     homepage: String(raw.homepage ?? ''),
     tags: (Array.isArray(raw.tags) ? raw.tags : []).map((t) => String(t)).filter(Boolean).slice(0, 8),
+    sha256: normSha(raw.sha256),
+    minApp: normMinApp(raw.minApp),
+    // 展示用字段（DSH 那套市场里都有，我们照抄形状；缺了不影响安装）
+    icon: String(raw.icon ?? ''),
+    screenshots: (Array.isArray(raw.screenshots) ? raw.screenshots : []).map((s) => String(s)).filter(Boolean).slice(0, 6),
+    descriptionZh: String(raw.descriptionZh ?? ''),
+    updatedAt: String(raw.updatedAt ?? raw.pushedAt ?? ''),
+    curated: Boolean(raw.curated),
+    stars: Number.isFinite(Number(raw.stars)) ? Number(raw.stars) : 0,
+    score: raw.score && typeof raw.score === 'object'
+      ? { total: Number(raw.score.total) || 0, confidence: Number(raw.score.confidence) || 0 }
+      : { total: 0, confidence: 0 },
+    source: String(raw.source ?? ''),
+    // 产物是按谁家的契约写的。空 = 本宿主（manju）；`toonflow` 这类只当目录看，
+    // 装进来也跑不起来，客户端会把安装按钮换成「仅目录」。
+    engine: String(raw.engine ?? '').trim().toLowerCase(),
     file,
     url,
   }
+}
+
+/**
+ * 多份索引合成一份：按 id 去重，版本高的留下（同版本先到先得）。
+ * 每条带上 `sourceUrl`，界面据此显示「来自哪个源」，也方便排查「为什么这条装不上」。
+ */
+export function mergeIndexes(parts) {
+  const byId = new Map()
+  for (const part of (Array.isArray(parts) ? parts : [])) {
+    for (const it of (part?.items || [])) {
+      const cur = byId.get(it.id)
+      if (!cur) {
+        byId.set(it.id, { ...it, sourceUrl: part.sourceUrl || '' })
+        continue
+      }
+      try {
+        if (semverOrder(it.version, cur.version) > 0) byId.set(it.id, { ...it, sourceUrl: part.sourceUrl || '' })
+      } catch {
+        /* 版本号比不了就保留先到的那条 */
+      }
+    }
+  }
+  return [...byId.values()]
 }
 
 /** 整份索引的收敛：schema 不对、items 不是数组一律当空索引。 */

@@ -1,5 +1,5 @@
 /**
- * core/mcp/servers.js + 外部 MCP/Agent 工具/Toonflow 资产 的单元测试。
+ * core/mcp/servers.js + 外部 MCP/Agent 工具/ 参考实现资产 的单元测试。
  *
  * 用 MANJU_STUDIO_HOME 沙盒，绝不碰真实配置。跑法：node core/mcp/servers.test.mjs
  * 覆盖：CRUD、token 脱敏、增量 upsert、7 个 MCP/参考工具、目录穿越防护、方法论索引 skill。
@@ -26,33 +26,33 @@ const servers = await import('./servers.js')
 await t('导出齐全', () => {
   for (const k of ['listServers', 'upsertServer', 'addToonflow', 'removeServer', 'testServer', 'serverTools', 'serverCall', 'serverResources', 'serverRead'])
     assert.equal(typeof servers[k], 'function', k)
-  assert.equal(servers.TOONFLOW_PRESET.id, 'toonflow')
+  assert.equal(servers.TOONFLOW_PRESET.id, 'external-canvas')
 })
 await t('listServers() 默认空数组', async () => {
   assert.ok(Array.isArray(await servers.listServers()))
 })
 await t('addToonflow 预设 + token 脱敏', async () => {
   await servers.addToonflow()
-  const s = (await servers.listServers()).find((x) => x.id === 'toonflow')
+  const s = (await servers.listServers()).find((x) => x.id === 'external-canvas')
   assert.ok(s, '有 toonflow 预设')
   assert.ok(!('token' in s), '不回明文 token')
   assert.equal(s.hasToken, false)
   assert.equal(s.url, 'http://127.0.0.1:10588/mcp')
 })
 await t('upsert 增量更新保留 token 且始终不回显', async () => {
-  await servers.upsertServer({ id: 'toonflow', token: 'SECRET123' })
-  await servers.upsertServer({ id: 'toonflow', name: '改个名' })
-  const s = (await servers.listServers()).find((x) => x.id === 'toonflow')
+  await servers.upsertServer({ id: 'external-canvas', token: 'SECRET123' })
+  await servers.upsertServer({ id: 'external-canvas', name: '改个名' })
+  const s = (await servers.listServers()).find((x) => x.id === 'external-canvas')
   assert.equal(s.hasToken, true, 'token 被保留')
   assert.equal(s.name, '改个名')
   assert.ok(!('token' in s), '仍不回明文')
 })
 await t('removeServer 删得掉', async () => {
-  await servers.removeServer('toonflow')
-  assert.ok(!(await servers.listServers()).find((x) => x.id === 'toonflow'))
+  await servers.removeServer('external-canvas')
+  assert.ok(!(await servers.listServers()).find((x) => x.id === 'external-canvas'))
 })
 
-console.log('\n[2] Agent 工具：MCP 调用 + Toonflow 方法论资产')
+console.log('\n[2] Agent 工具：MCP 调用 + 参考实现方法论资产')
 const agentTools = await import('../agent/tools.js')
 const byName = (n) => agentTools.TOOLS.find((x) => x.name === n)
 await t('TOOLS 含 7 个 MCP/参考工具且名字唯一', () => {
@@ -62,7 +62,7 @@ await t('TOOLS 含 7 个 MCP/参考工具且名字唯一', () => {
   assert.equal(new Set(names).size, names.length, '工具名不重复')
   assert.equal(byName('mcp_call').kind, 'gen', 'mcp_call 会动手，必须是 gen')
 })
-await t('list_references 列全 Toonflow 方法论文档', async () => {
+await t('list_references 列全参考实现方法论文档', async () => {
   const r = await byName('list_references').run({}, {})
   assert.equal(r.ok, true, r.summary)
   let expected = 0
@@ -73,7 +73,7 @@ await t('list_references 列全 Toonflow 方法论文档', async () => {
       else if (e.name.toLowerCase().endsWith('.md')) expected++
     }
   }
-  await walk(path.join(ROOT, 'vendor', 'toonflow', 'skills'))
+  await walk(path.join(ROOT, 'vendor', 'methods', 'skills'))
   assert.equal(r.files.length, expected, `工具列 ${r.files.length} 篇，磁盘有 ${expected} 篇`)
   assert.ok(expected > 30, `只数到 ${expected} 篇，资产可能没归档全`)
 })
@@ -89,13 +89,13 @@ await t('read_reference 挡住 ../ 目录穿越', async () => {
 
 console.log('\n[3] 方法论索引 skill 能被 list_skills 发现')
 const skills = await import('../agent/skills.js')
-await t('listSkills 发现 toonflow-methods 且 description 是完整块标量', async () => {
-  const s = (await skills.listSkills()).find((x) => x.name === 'toonflow-methods')
-  assert.ok(s, 'toonflow-methods 在列')
+await t('listSkills 发现 methods-index 且 description 是完整块标量', async () => {
+  const s = (await skills.listSkills()).find((x) => x.name === 'methods-index')
+  assert.ok(s, 'methods-index 在列')
   assert.ok(s.description && s.description.length > 20, `desc=${JSON.stringify(s.description)}`)
 })
 await t('readSkill 读到索引正文', async () => {
-  const s = await skills.readSkill('toonflow-methods')
+  const s = await skills.readSkill('methods-index')
   assert.ok(s.text.includes('按任务查表'))
 })
 

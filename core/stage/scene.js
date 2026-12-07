@@ -1,7 +1,7 @@
 /**
  * 白模场景：搭舞台、摆物体、打灯、算阴影。
  *
- * 搬自 Toonflow 的 director3dNode/scene.ts，改动三处：
+ * 搬自参考实现的 director3dNode/scene.ts，改动三处：
  *   1. zod 校验抽到 validate.js（纯函数，Node 里能直接测）；
  *   2. threejson 的 createJsonScene 换成这里直接拼 Scene + WebGLRenderer
  *      （我们只要九种基础几何体 + 内置人偶，不需要那层通用 JSON 渲染器）；

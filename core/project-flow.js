@@ -6198,10 +6198,18 @@ export async function recognizeNovelInto({ projectId, chapters, title = '', repl
 /**
  * 导入一本 TXT：读文件 → 切章 → 建项目 → 原文落盘。
  * 只做确定性的事，摘要和章节卡要用户点按钮再跑。
+ *
+ * 2026-12-07 用户 m06500：「短剧模式的导入TXT也没有这个功能，甚至什么都选不了」。
+ * 以前选完文件就直接建项目，片名取文件名、画幅写死 9:16、风格写死 cel、
+ * 位置只能是默认的书库 —— 人没有一步能选。现在这几个都由导入弹窗带进来，
+ * 位置（root）跟「新建项目」是同一套：留空 = userdata/projects/<id>。
+ * 三个可选项都没给时，落出来的东西和以前一模一样。
  */
-export async function importNovelFile({ filePath, aspectRatio = '9:16', style = 'cel', mode = 'drama', onProgress } = {}) {
+export async function importNovelFile({ filePath, aspectRatio = '9:16', style = 'cel', mode = 'drama', title = '', root = '', onProgress } = {}) {
   onProgress?.({ phase: 'novel-read', message: '正在读文件…' })
   const nv = await novel.readNovelFile(filePath)
+  // 片名：用户填了就用用户的（去首尾空白），没填才取文件名
+  const bookTitle = String(title || '').trim() || nv.title
 
   onProgress?.({ phase: 'novel-split', message: '正在切章…' })
   const { chapters, truncated, byMarker } = novel.buildChapters(nv.text)
@@ -6218,12 +6226,14 @@ export async function importNovelFile({ filePath, aspectRatio = '9:16', style = 
   const novelMode = mode === 'novel'
 
   const project = createProject({
-    title: nv.title,
+    title: bookTitle,
     duration: chapters[0] ? novel.estimateDuration(chapters[0].chars) : 120,
     aspectRatio,
     style,
     idea: '',
     mode: novelMode ? 'novel' : 'drama',
+    // 用户自选的文件夹；留空走默认书库。校验（书库根 / 盘符根 / 已有 project.json）在 createProject 里
+    root: String(root || ''),
     chapters: chapters.map((c, i) =>
       normalizeChapter({ id: c.id, name: c.name, chars: c.chars, summary: '', duration: novel.estimateDuration(c.chars) }, i),
     ),
@@ -6257,6 +6267,8 @@ export async function importNovelFile({ filePath, aspectRatio = '9:16', style = 
     byMarker,
     truncated,
     mode: novelMode ? 'novel' : 'drama',
+    // 实际落盘的位置：导入弹窗的提示要报出它，人才能当场确认书建在了哪
+    root: projectPath(project.id),
   }
 }
 
@@ -6672,7 +6684,7 @@ export async function migrateFormIdentities(projectId, { force = false, onlyIds 
  * 不重新生图、不调文本/视频模型、不花额度；旧版本挪进 versions/ 留着可回退。
  * 串行由渲染层控制（一次一张），这里单张失败就抛，上层记清单继续下一张。
  */
-export async function optimizeOneImage(projectId, target) {
+export async function optimizeOneImage(projectId, target, { signal } = {}) {
   const p = await readProject(projectId)
   const t = target || {}
   let card, srcRel, dir, stem, keepAs
@@ -6715,7 +6727,7 @@ export async function optimizeOneImage(projectId, target) {
   while (base.endsWith('/')) base = base.slice(0, -1)
   if (!base) throw new Error('本地 ComfyUI 没填 baseUrl')
 
-  const res = await enhanceImageViaComfy(base, srcAbs)
+  const res = await enhanceImageViaComfy(base, srcAbs, signal)
   const ext = res.ext || 'png'
 
   // 落盘顺序照抄 generateCharacterShowcase / importCharacterImage：

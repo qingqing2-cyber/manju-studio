@@ -1,9 +1,9 @@
 /**
- * 外部 MCP 服务器能力层 —— 把 Toonflow（以及任何说 MCP 的服务）接进软件。
+ * 外部 MCP 服务器能力层 —— 把参考实现（以及任何说 MCP 的服务）接进软件。
  *
  * ## 为什么是这一层，而不是把 packages/mcp 的 TS 源码搬过来
  *
- * Toonflow 的 packages/mcp 是给**宿主当服务端**用的（Express Router + Bearer + sessions），
+ * 参考实现的 packages/mcp 是给**宿主当服务端**用的（Express Router + Bearer + sessions），
  * 依赖 Bun workspace 包（@toonflow/file / @modelcontextprotocol/sdk v2 / zod）和一整套
  * monorepo 构建。我们是 Electron + 原生 ESM，没有 Bun、没有那些 workspace 包。
  * 整包搬进来只会多一堆跑不起来的依赖。
@@ -13,19 +13,19 @@
  * 把 stdio + HTTP Streamable 两种传输都实现了。所以这边只落「配置 + 预设 + 脱敏 +
  * 连接测试 + 调用」，一行第三方依赖都不加。
  *
- * ## Toonflow 的两条连接形态（见 vendor/toonflow/mcp/README.md）
+ * ## 参考实现的两条连接形态（见 vendor/toonflow/mcp/README.md）
  *
  *  ① HTTP Streamable：`http://127.0.0.1:10588/mcp`，仅回环，设置→MCP 里复制 Bearer 凭证。
- *     默认开关是关的，用户要在 Toonflow 里先打开。
+ *     默认开关是关的，用户要在参考实现里先打开。
  *  ② stdio 桥：`node build/mcp/stdio.js --runtime <运行信息文件绝对路径>`，
- *     运行信息文件在 Toonflow 的 data/mcpRuntime*.json，内容 {pid,url,token}。
+ *     运行信息文件在参考实现的 data/mcpRuntime*.json，内容 {pid,url,token}。
  *
  * 两种都用同一份配置形状，transport 决定怎么连。
  *
  * ## 一条硬规矩：凭证绝不回到渲染层 / 模型上下文
  *
  * token 只进主进程、只用于握手请求头。listServers() 给界面/模型看的是脱敏视图
- * （hasToken 布尔，不给明文）。报错里的 url / token 也要抹掉（照 Toonflow
+ * （hasToken 布尔，不给明文）。报错里的 url / token 也要抹掉（照参考实现
  * getMcpError 的 [REDACTED] 思路），免得一次连接失败把凭证写进日志或对话。
  *
  * ## 短连接
@@ -39,16 +39,18 @@ import { loadConfig, patchConfig } from '../store.js'
 import { McpClient } from './client.js'
 import { resolveServer, probeRuntime } from './resolve.js'
 
-/** Toonflow 本地画布服务的一键预设。token 留空 = 等用户去 Toonflow 设置里复制。 */
+/** 参考实现本地画布服务的一键预设。token 留空 = 等用户去参考实现设置里复制。 */
 export const TOONFLOW_PRESET = {
-  id: 'toonflow',
-  name: 'Toonflow 本地画布',
-  kind: 'toonflow',
+  // id/kind 会显示在设置页（形如「external-canvas · 远程 http」），
+  // 2026-12-06 起不再用别人的产品名；旧配置里的老 id 由 servers() 迁移。
+  id: 'external-canvas',
+  name: '外部画布服务',
+  kind: 'external-canvas',
   transport: 'http',
   url: 'http://127.0.0.1:10588/mcp',
   token: '',
   enabled: true,
-  note: '在 Toonflow 里：设置 → MCP → 打开开关，把访问凭证复制到本页 Token 栏。端口通常是 10588。',
+  note: '在对方软件里：设置 → MCP → 打开开关，把访问凭证复制到本页 Token 栏。端口通常是 10588。',
 }
 
 /** 允许的配置字段白名单 —— 别让界面把奇怪的键塞进配置。 */
@@ -263,10 +265,10 @@ export function upsertServer(input) {
   return listServers()
 }
 
-/** 一键加 Toonflow 预设（已存在就更新为预设的默认 url / note，不动用户填的 token）。 */
+/** 一键加参考实现预设（已存在就更新为预设的默认 url / note，不动用户填的 token）。 */
 export function addToonflow() {
   const all = servers()
-  const i = all.findIndex((x) => x.id === 'toonflow')
+  const i = all.findIndex((x) => x.id === TOONFLOW_PRESET.id)
   if (i >= 0) {
     all[i] = { ...all[i], ...TOONFLOW_PRESET, token: all[i].token || '' }
   } else {
@@ -393,7 +395,7 @@ export async function serverTools(id, mode = "") {
 }
 
 /**
- * 调一个工具。args 原样透传 —— Toonflow 的业务工具形如
+ * 调一个工具。args 原样透传 —— 参考实现的业务工具形如
  * `{ target:{connectionId,directory,canvasId}, args:{...} }`，那是调用方按
  * 工具说明自己拼的，这里不替它猜形状。
  */

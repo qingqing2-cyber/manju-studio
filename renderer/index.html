@@ -432,15 +432,6 @@
         </div>
       </div>
 
-      <!-- 常驻过程条：在 #messages 外面，renderMessages 整块重画也清不掉。
-           主标签写「此刻在干什么」，右边走秒证明它没死。 -->
-      <div id="agent-tracebar" class="tracebar" hidden>
-        <i class="tracebar-dot"></i>
-        <span class="tracebar-main"></span>
-        <span class="tracebar-time"></span>
-        <span class="tracebar-sum" hidden></span>
-        <span class="tracebar-stall" hidden></span>
-      </div>
 
       <div class="composer">
         <!-- 快捷指令：把原来塞在 placeholder 里那三条示例变成可点的按钮 -->
@@ -694,7 +685,7 @@
         </div>
       </section>
 
-      <!-- 画布快捷键：Toonflow 那一屏的键位表。这里只做「看得见 + 能改」，
+      <!-- 画布快捷键： 参考实现那一屏的键位表。这里只做「看得见 + 能改」，
            键位存在 config.ui.hotkeys，画布读它。 -->
       <section class="settings-section wide" data-cat="general">
         <div class="section-head">
@@ -743,7 +734,7 @@
           </button>
           <div class="fold-body" id="fold-body-llm">
             <div id="llm-provider-note" class="provider-note"></div>
-            <label id="cfg-llm-key-row">API Key（可填多个，一行一个）<textarea id="cfg-llm-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-llm-key" title="显示 / 隐藏">显示</button></label>
+            <label id="cfg-llm-key-row">API Key<textarea id="cfg-llm-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-llm-key" title="显示 / 隐藏">显示</button></label>
             <label>Base URL<input id="cfg-llm-base" placeholder="https://..." /></label>
             <label>模型<select id="cfg-llm-model-select" data-mp data-mp-kind="llm"></select></label>
             <label>上下文窗口（token）<input id="cfg-llm-context" type="number" min="4096" step="1024" placeholder="留空自动判断（猜不到按 128000）" /></label>
@@ -814,7 +805,7 @@
           <div class="fold-body" id="fold-body-image">
             <div id="image-provider-note" class="provider-note"></div>
             <div id="image-provider-fields" class="image-provider-fields">
-              <label id="cfg-image-key-row">API Key（可填多个，一行一个）<textarea id="cfg-image-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-image-key" title="显示 / 隐藏">显示</button></label>
+              <label id="cfg-image-key-row">API Key<textarea id="cfg-image-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-image-key" title="显示 / 隐藏">显示</button></label>
               <label>Base URL<input id="cfg-image-base" placeholder="https://..." /></label>
               <div class="model-pick-row">
                 <label>模型<select id="cfg-image-model" data-mp data-mp-kind="image"></select></label>
@@ -869,7 +860,7 @@
           <div class="fold-body" id="fold-body-video">
             <div id="video-provider-note" class="provider-note"></div>
             <div id="video-provider-fields" class="image-provider-fields">
-              <label id="cfg-video-key-row">API Key（可填多个，一行一个）<textarea id="cfg-video-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-video-key" title="显示 / 隐藏">显示</button></label>
+              <label id="cfg-video-key-row">API Key<textarea id="cfg-video-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-video-key" title="显示 / 隐藏">显示</button></label>
               <label>Base URL<input id="cfg-video-base" placeholder="https://..." /></label>
               <div class="model-pick-row">
                 <label>模型<select id="cfg-video-model" data-mp data-mp-kind="video"></select></label>
@@ -914,7 +905,7 @@
           <div class="fold-body" id="fold-body-tts">
             <div id="tts-provider-note" class="provider-note"></div>
             <div id="tts-provider-fields" class="image-provider-fields">
-              <label id="cfg-tts-key-row">API Key（可填多个，一行一个）<textarea id="cfg-tts-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-tts-key" title="显示 / 隐藏">显示</button></label>
+              <label id="cfg-tts-key-row">API Key<textarea id="cfg-tts-key" class="key-mask" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-tts-key" title="显示 / 隐藏">显示</button></label>
               <label id="tts-appid-row" style="display:none">App ID<input id="cfg-tts-appid" placeholder="豆包语音的「应用 ID」" /></label>
               <label>Base URL<input id="cfg-tts-base" placeholder="https://..." /></label>
               <div class="model-pick-row">
@@ -971,7 +962,7 @@
           <div class="fold-body" id="fold-body-edit">
             <div id="edit-provider-note" class="provider-note"></div>
             <div id="edit-provider-fields" class="image-provider-fields">
-              <label id="cfg-edit-key-row">API Key（可填多个，一行一个）<textarea id="cfg-edit-key" class="key-mask" rows="2" placeholder="sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-edit-key" title="显示 / 隐藏">显示</button></label>
+              <label id="cfg-edit-key-row">API Key<textarea id="cfg-edit-key" class="key-mask" rows="2" placeholder="sk-...（一行一个，额度用完自动换下一个）"></textarea><button type="button" class="key-eye" data-key-for="cfg-edit-key" title="显示 / 隐藏">显示</button></label>
               <label>Base URL<input id="cfg-edit-base" /></label>
               <label>模型<select id="cfg-edit-model" data-mp data-mp-kind="edit"></select></label>
             </div>
@@ -1154,8 +1145,8 @@
         </div>
         <p class="hint" style="margin:0 0 10px">
           市场是<b>索引驱动</b>的：一份 JSON 列着有哪些插件、各自的类型和下载地址。
-          索引默认用内置那份（<code>market/</code> 下两个真能装的示例）；
-          换成你自己的索引，就填一个 JSON 地址，或者直接把 JSON 粘进来。
+          可以挂多个<b>订阅源</b>（下面那排），也能直接填一份索引地址或把 JSON 粘进来。
+          条目带 <code>sha256</code> 的会在安装前核对；带 <code>minApp</code> 的版本不够会拦下。
         </p>
         <div class="row plugin-install-row">
           <input id="market-index-url" class="text-input grow" type="text" placeholder="https://example.com/market.json" spellcheck="false" />
@@ -1288,7 +1279,7 @@
            「打开数据目录」挪到「关于」的路径块（#btn-about-open-data）；
            「重新跑一遍首次设置」与上面「首次使用引导 → 重置并打开引导页」重复，一并去掉。 -->
 
-      <!-- 开发者选项：照 Toonflow 那一屏。全在本机，不联网、不改项目数据。
+      <!-- 开发者选项：照参考实现那一屏。全在本机，不联网、不改项目数据。
            只有「从 URL 安装节点」会发一次请求，且要用户自己点。 -->
       <section class="settings-section wide" data-cat="dev">
         <h3>开发者选项</h3>
@@ -1316,10 +1307,7 @@
           <button id="btn-reset-wizard" class="btn ghost mini" type="button">重置并打开引导页</button>
         </div>
 
-        <div class="sw-row">
-          <div class="sw-text"><b>更新说明</b><span>看这一版改了什么。</span></div>
-          <button id="btn-show-changelog" class="btn ghost mini" type="button">查看更新说明</button>
-        </div>
+        <!-- 2026-12-06 按用户要求去掉「更新说明」一行：这一版改了什么，用户说自己看就行。 -->
 
         <h3 style="margin-top:20px">自定义更新源</h3>
         <p class="hint" style="margin:0 0 8px">留空则用内置地址。改完下次启动检查更新时生效。</p>
@@ -1328,37 +1316,10 @@
           <button id="btn-save-update-source" class="btn ghost mini" type="button">保存</button>
         </div>
 
-        <h3 style="margin-top:20px">DSH 地址</h3>
-        <p class="hint" style="margin:0 0 8px">
-          「打开 DSH」按钮跳转的地址。DSH 每次启动端口可能不同，留空则用
-          <code>http://127.0.0.1:52234</code>。
-        </p>
-        <div class="inline-row">
-          <input id="cfg-dsh-web-url" placeholder="http://127.0.0.1:52234" />
-          <button id="btn-save-dsh-web-url" class="btn ghost mini" type="button">保存</button>
-        </div>
-
-        <h3 style="margin-top:20px">手动安装插件</h3>
-        <p class="hint" style="margin:0 0 8px">
-          节点是 <code>.umd.js</code> 单文件。装进 <code>userdata/nodes/</code>，重启后在画布节点菜单里出现。
-        </p>
-        <div class="inline-row" style="margin-bottom:8px">
-          <select id="cfg-node-target" class="mini-select" style="flex:none;width:190px">
-            <option value="board">画布节点</option>
-            <option value="provider">供应商通道</option>
-            <option value="skill">Skill</option>
-          </select>
-          <button id="btn-pick-node-file" class="btn ghost mini" type="button">选择本地节点文件</button>
-          <span id="node-install-status" class="hint"></span>
-        </div>
-        <div class="inline-row">
-          <input id="cfg-node-url" placeholder="https://example.com/imageNode.umd.js" />
-          <button id="btn-install-node-url" class="btn ghost mini" type="button">从 URL 安装</button>
-        </div>
-        <label class="row" style="margin-top:10px">
-          <input type="checkbox" id="cfg-force-install" style="width:auto;margin-right:6px" />
-          <span class="hint" style="margin:0">强制安装（允许覆盖同版本或降级）</span>
-        </label>
+        <!-- 2026-12-06 移除「手动安装插件」：它落到 userdata/nodes/，而插件页读的是
+             userdata/plugins/<type>/，画布也没有任何代码消费 manjuNodes 导出 ——
+             装了既不在节点菜单出现、也不在插件页出现，等于装了个寂寞。
+             要装插件走上面那一页（支持选文件 / 从 URL 装）。 -->
 
         <h3 style="margin-top:20px">浏览器持久缓存</h3>
         <p class="hint" style="margin:0 0 8px">
@@ -1632,7 +1593,7 @@
           <div class="about-title">
             <b>许愿台</b>
             <span class="about-ver" id="about-ver">—</span>
-            <p>本地跑的分镜 / 出图 / 出片工作台。画布与白模预演融合自 Toonflow；项目数据全在本机，不上传。</p>
+            <p>本地跑的分镜 / 出图 / 出片工作台。项目数据全在本机，不上传。</p>
           </div>
         </div>
         <div class="about-grid">
@@ -1819,6 +1780,46 @@
       <div class="modal-actions">
         <button id="btn-cancel-new" class="btn ghost">取消</button>
         <button id="btn-create" class="btn primary">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 导入 TXT 弹层（2026-12-07 用户 m06500：「短剧模式的导入TXT也没有这个功能，
+       甚至什么都选不了」）。以前点「导入 TXT」选完文件就直接建项目：片名取文件名、
+       画幅写死 9:16、风格写死 cel、只能建在默认书库 —— 一步都选不了。
+       现在选完文件先进这里，确认了才建。字段与「新建项目」一一对应，
+       项目文件夹复用同一套 .root-row：留空 = userdata/projects/<id>。
+       .modal 靠 .show 类显隐，初始没 .show = 关着。 -->
+  <div id="modal-import-novel" class="modal">
+    <div class="modal-box">
+      <h2>导入 TXT</h2>
+      <label>文件
+        <span class="root-row">
+          <input id="in-file" placeholder="还没选，点右边「选择…」挑一本 TXT" readonly />
+          <button id="btn-in-pick" class="btn ghost" type="button">选择…</button>
+        </span>
+      </label>
+      <label>片名<input id="in-title" placeholder="默认取文件名" /></label>
+      <label>画幅
+        <select id="in-aspect">
+          <option value="16:9">16:9 横屏</option>
+          <option value="9:16">9:16 竖屏</option>
+          <option value="1:1">1:1 方形</option>
+          <option value="4:3">4:3</option>
+        </select>
+      </label>
+      <label>风格<select id="in-style"></select></label>
+      <!-- 项目文件夹：留空 = userdata/projects/<id>。选了就把整个项目（含全部资产）落在那里 -->
+      <label>项目文件夹
+        <span class="root-row">
+          <input id="in-root" placeholder="留空 = 默认位置（userdata/projects）" readonly />
+          <button id="btn-in-root" class="btn ghost" type="button">选择…</button>
+          <button id="btn-in-root-clear" class="btn ghost" type="button" title="改回默认位置">默认</button>
+        </span>
+      </label>
+      <div class="modal-actions">
+        <button id="btn-in-cancel" class="btn ghost" type="button">取消</button>
+        <button id="btn-in-go" class="btn primary" type="button" disabled>导入</button>
       </div>
     </div>
   </div>

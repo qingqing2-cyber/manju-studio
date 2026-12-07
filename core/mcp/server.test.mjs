@@ -96,7 +96,7 @@ test('buildDefaultServer 真装：工具表全是 read，manju_list_skills 能�
   assert.ok(!names.includes('mcp_call'), 'mcp_call 是 gen，不该出现在反向 server')
   const r = await srv.handleMessage(req(1, 'tools/call', { name: 'manju_list_skills', arguments: {} }))
   assert.equal(r.result.isError, false)
-  assert.ok(r.result.content[0].text.includes('toonflow-methods'), '已装的方法论索引 skill 能被外部客户端读到')
+  assert.ok(r.result.content[0].text.includes('methods-index'), '已装的方法论索引 skill 能被外部客户端读到')
   const info = await srv.handleMessage(req(2, 'resources/read', { uri: 'manju://server/info' }))
   assert.ok(info.result.contents[0].text.includes('read-only-mcp'))
 })

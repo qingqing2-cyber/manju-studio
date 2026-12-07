@@ -1,7 +1,7 @@
 /**
  * 场景动画：把「谁在什么时候转到哪个角度」编成关键帧轨道。
  *
- * 搬自 Toonflow 的 director3dNode/sceneAnimation.ts，改动两处：
+ * 搬自参考实现的 director3dNode/sceneAnimation.ts，改动两处：
  *   1. zod 校验抽到 validate.js（纯函数，Node 里能直接测）；
  *   2. getObjectByThreeJsonId 换成 runtime.objects.get（scene.js 自己维护的 Map）。
  * 关键帧轨道的构造方式没动——QuaternionKeyframeTrack 走四元数插值才不会在

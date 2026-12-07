@@ -116,7 +116,7 @@ kind: params.get('kind') === 'concat' ? 'concat' : 'toonflow'
   - `shot:<id>` → `character:<名字>`（边 type `casts`，line 167）
   - 带 `hasMore` / `nextCursor` 分页
 - `runWorkflow(project, {workflowId})`：两条内置 DAG（`canvas-audit` / `identity-audit`）
-- `listMethods()` / `readMethod(path)`：读 `vendor/toonflow/skills/**`（24000 字符截断）
+- `listMethods()` / `readMethod(path)`：读 `vendor/methods/skills/**`（24000 字符截断）
 
 所有返回都带 `offline:true / external:false / modelCalled:false / networkCalled:false / balanceUsed:false`，硬约束是「零模型、零网络、零余额、零外部进程」。
 

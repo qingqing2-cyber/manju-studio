@@ -1452,9 +1452,9 @@ export const DEFAULT_CONFIG = {
   },
 
   /**
-   * 外部 MCP 服务器（Toonflow 本地画布，或任意说 MCP 的服务）。
+   * 外部 MCP 服务器（ 参考实现本地画布，或任意说 MCP 的服务）。
    *
-   * 只存配置，不搬 Toonflow 的 TS 源码（那是 Bun workspace 的服务端实现，
+   * 只存配置，不搬参考实现的 TS 源码（那是 Bun workspace 的服务端实现，
    * 塞不进 Electron）。连接与调用走 core/mcp/servers.js + core/mcp/client.js。
    * servers[] 里每项形状见 servers.js 的 FIELDS 白名单；token 是敏感字段，
    * 只留在主进程，界面/模型拿到的是脱敏视图。
@@ -1612,7 +1612,7 @@ export const DEFAULT_CONFIG = {
   /**
    * 个性化（设置 → 个性化）。
    *
-   * prompt 是「Toonflow 说明」那个大文本框：追加到每次对话的系统提示后面。
+   * prompt 是「 参考实现说明」那个大文本框：追加到每次对话的系统提示后面。
    * 20000 字上限由界面拦，这里只存。
    */
   personal: {

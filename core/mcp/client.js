@@ -5,7 +5,7 @@
  *
  * 我们手上要接的外壳长得完全不一样：
  *   · Concat      Rust 程序，`concat --mcp`，stdio，AGPL-3.0
- *   · Toonflow    Bun 程序，两种形态：stdio 桥 或 HTTP Streamable，MIT
+ *   · 参考实现 Bun 程序，两种形态：stdio 桥 或 HTTP Streamable，MIT
  * 但它们对外说的是**同一种话**：JSON-RPC 2.0，方法就那五个
  * （initialize / tools/list / tools/call / resources/list / resources/read）。
  *
@@ -18,7 +18,7 @@
  *    Concat 只能用这条（它没有 HTTP 口）。
  * ② **HTTP Streamable**：POST 一个 JSON-RPC 到某个 URL，回包可能是
  *    `application/json`（一条）或 `text/event-stream`（SSE，多条）。
- *    这是 2025 版规范的标准传输。Toonflow 的常驻服务走这条。
+ *    这是 2025 版规范的标准传输。 参考实现的常驻服务走这条。
  *
  * 两条共用同一套「发请求 → 等 id → 回包」的逻辑，只是底下怎么送出去不一样。
  *

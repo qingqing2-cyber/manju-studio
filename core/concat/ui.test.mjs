@@ -188,7 +188,7 @@ app.whenReady().then(async () => {
     deleteRunCalls++
     return { ok: true, data: { deleted: true, runId, kept: 0 } }
   })
-  // 内置 Toonflow：假报告 + Agent 步数/进度 + 出图调用计数（点检查必须 0 次 = 零余额）。
+  // 内置参考实现：假报告 + Agent 步数/进度 + 出图调用计数（点检查必须 0 次 = 零余额）。
   const tfReport = {
     ok: true,
     offline: true,
@@ -204,8 +204,8 @@ app.whenReady().then(async () => {
       { name: 'listMethods', label: '列方法论资源', readOnly: true },
       { name: 'readMethod', label: '读方法论资源', readOnly: true },
     ],
-    vendorRoot: 'vendor/toonflow/skills',
-    note: '内置能力，不连外部 Toonflow、不需要 Token、不需要它正在运行；全程离线，零余额。',
+    vendorRoot: 'vendor/methods/skills',
+    note: '内置能力，不连外部参考实现、不需要 Token、不需要它正在运行；全程离线，零余额。',
   }
   stub('flow:toonflow', () => tfReport)
   stub('flow:agentLimits', () => ({ maxSteps: 200, autoContinue: true, autoContinueRounds: 2 }))
@@ -752,7 +752,7 @@ app.whenReady().then(async () => {
       }
     })()
   `)
-  if (!polish.oldBtn && !polish.oldModal) ok('内置 Toonflow 能力入口已收掉，能力留在工作区里')
+  if (!polish.oldBtn && !polish.oldModal) ok('内置参考实现能力入口已收掉，能力留在工作区里')
   else no(`重复入口还在：${JSON.stringify(polish)}`)
   if (polish.resetInFoot && polish.beforeSave && /恢复默认/.test(polish.resetText))
     ok('恢复默认设置已放在保存设置左边')

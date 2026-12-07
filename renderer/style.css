@@ -1,4 +1,4 @@
-﻿/* 许愿台 —— 界面样式（卡牌流 · 暖心浅色） */
+/* 许愿台 —— 界面样式（卡牌流 · 暖心浅色） */
 
 :root {
   /* 底色：奶油米 / 浅咖 / 暖白 */
@@ -5006,7 +5006,7 @@ input, textarea, select, button, optgroup, option {
 .rail-btn-accent:hover { border-color: var(--accent); background: var(--accent-soft); }
 
 /* ══════════════════════════════════════════════════════════════
-   设置页 · 照 Toonflow 那一套补的十页（语言 / 外观 / 通用 / 快捷键 /
+   设置页 · 照参考实现那一套补的十页（语言 / 外观 / 通用 / 快捷键 /
    Skill / 开发者 / MCP / 个性化 / 网络 / 关于）
    规则：新类一律自带，不改动上面已有的 .settings-section 系列，
    免得影响还没重排的文本 / 媒体两页。
@@ -5394,6 +5394,8 @@ input, textarea, select, button, optgroup, option {
 .plugin-detail .pd-err { color: var(--err); font-size: 11.5px; margin: 0 0 8px; }
 .plugin-detail .pd-loading { color: var(--fg-3); font-size: 12px; }
 .plugin-detail .pd-empty { margin: 4px 0 0; }
+/* 外部格式插件的限制说明（节点/扩展）：一句话讲清「为什么装完了没反应」 */
+.plugin-detail .pd-note { margin: 0 0 10px; padding: 7px 10px; font-size: 11.5px; line-height: 1.65; color: var(--ink-2, var(--ink)); background: color-mix(in srgb, var(--accent) 7%, transparent); border-left: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); border-radius: 4px; }
 .pd-form { display: flex; flex-direction: column; gap: 9px; margin-top: 4px; }
 .pd-line { display: flex; flex-direction: column; gap: 4px; }
 .pd-label { font-size: 12px; font-weight: 600; color: var(--fg-2); }
@@ -5440,6 +5442,8 @@ input, textarea, select, button, optgroup, option {
   background: var(--accent-soft); color: var(--accent);
 }
 .market-card .mk-badge.up { background: var(--warn-soft); color: var(--warn); }
+/* 「版本不够」这类硬性不兼容：和「可升级」区分开，颜色更重一点 */
+.market-card .mk-badge.warn { background: var(--danger-soft, var(--warn-soft)); color: var(--danger, var(--warn)); }
 .market-card .mk-desc { margin: 4px 0 0; color: var(--fg-3); font-size: 11.5px; line-height: 1.5; }
 .market-card .mk-tags { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
 .market-card .mk-tag {
@@ -5449,6 +5453,86 @@ input, textarea, select, button, optgroup, option {
 .market-card .mk-actions { flex: none; display: flex; gap: 6px; align-items: center; }
 .market-card .mk-actions .btn[disabled] { opacity: .5; cursor: default; }
 .market-empty { color: var(--fg-3); font-size: 12px; padding: 10px 2px; }
+
+/* ---- 市场（同构模块 market-ui.js 用的那套） ---- */
+/* 类型 chips 和搜索框在同一个 .row 里（HTML 是老的），让它独占一行，
+   否则「全部」一个胶囊会孤零零贴在搜索框右边 */
+#market-types { flex: 1 0 100%; margin-top: 6px; }
+.market-tabs { display: flex; align-items: center; gap: 6px; margin: 10px 0 2px; }
+.market-tabs .mt-tab {
+  padding: 4px 12px; border: 1px solid transparent; border-radius: 999px;
+  background: transparent; color: var(--fg-3); font-size: 12px; cursor: pointer;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.market-tabs .mt-tab:hover { color: var(--fg-2); background: var(--bg-2); }
+.market-tabs .mt-tab.on {
+  background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent);
+  font-weight: 650;
+}
+.market-tabs .mt-grow { flex: 1; }
+.market-sources {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  margin: 8px 0 2px; padding: 7px 9px; border: 1px dashed var(--line);
+  border-radius: var(--radius-sm);
+}
+.market-sources .ms-cap { color: var(--fg-3); font-size: 11px; letter-spacing: .04em; }
+.market-sources .ms-chips { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+.market-sources .ms-chip {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 320px;
+  padding: 2px 4px 2px 8px; border-radius: 999px; background: var(--bg-3);
+  color: var(--fg-2); font-size: 11px;
+}
+.market-sources .ms-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.market-sources .ms-x {
+  border: 0; background: transparent; color: var(--fg-3); cursor: pointer;
+  font-size: 10px; line-height: 1; padding: 2px 3px; border-radius: 50%;
+}
+.market-sources .ms-x:hover { background: var(--danger-soft, var(--warn-soft)); color: var(--danger, var(--warn)); }
+.market-sources .ms-empty { font-size: 11px; }
+.market-sources input.text-input { flex: 1 1 240px; min-width: 180px; margin: 0; }
+.market-card .mk-icon {
+  flex: none; width: 34px; height: 34px; border-radius: 9px; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--bg-3); color: var(--fg-3); font-size: 13px; font-weight: 650;
+}
+.market-card .mk-icon img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.market-card .mk-badge.type { background: var(--bg-3); color: var(--fg-3); }
+.market-card .mk-badge.good { background: var(--accent-soft); color: var(--accent); }
+.market-card .mk-fav { font-size: 14px; line-height: 1; padding: 3px 7px; }
+.market-card .mk-fav.on { color: var(--warn); border-color: var(--warn-soft); background: var(--warn-soft); }
+
+.mk-detail-mask {
+  position: fixed; inset: 0; z-index: 160; display: flex; align-items: center; justify-content: center;
+  padding: 28px; background: rgba(0, 0, 0, .42);
+}
+.mk-detail {
+  width: min(720px, 100%); max-height: 84vh; overflow: auto;
+  padding: 18px 20px 16px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--bg); box-shadow: 0 18px 50px rgba(0, 0, 0, .28);
+}
+.mk-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.mk-detail-title { font-size: 15px; font-weight: 700; color: var(--fg); }
+.mk-detail-title .mk-detail-meta { font-weight: 400; }
+.mk-detail-meta { margin-top: 4px; color: var(--fg-3); font-size: 11.5px; }
+.mk-detail-desc { margin: 12px 0 0; color: var(--fg-2); font-size: 12.5px; line-height: 1.7; white-space: pre-wrap; }
+.mk-detail-shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin-top: 12px; }
+.mk-detail-shots img {
+  width: 100%; border-radius: var(--radius-sm); border: 1px solid var(--line);
+  background: var(--bg-2); display: block;
+}
+.mk-detail-facts {
+  display: grid; grid-template-columns: 84px 1fr; gap: 5px 12px;
+  margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.mk-detail-facts dt { color: var(--fg-3); }
+.mk-detail-facts dd {
+  margin: 0; color: var(--fg-2); overflow-wrap: anywhere;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+.mk-detail-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.mk-detail-foot a.btn { text-decoration: none; }
+
 
 /* ── 开发者文档：只留一个超链接（文档站在浏览器里看） ──
  *
@@ -7175,12 +7259,13 @@ select.mp-native {
 textarea.key-mask { -webkit-text-security: disc; letter-spacing: 1px; }
 textarea.key-mask.key-shown { -webkit-text-security: none; letter-spacing: normal; }
 
-/* API Key 输入框（设置页 · 参数与模型）。
-   原来是一个贴满整行、又高又空的框，key 被遮成圆点也看不出填了几个（用户 m31661）。
-   现在：固定视觉高度的等宽小框，聚焦时描边变强调色；「显示」按钮挪到框的右上角里侧，
-   不再单独占一行。 */
-#cfg-edit-key-row { display: block; position: relative; }
-#cfg-edit-key {
+/* API Key 输入框（设置页 5 个通道共用，2026-12-07 统一）。
+   以前每处都是一个又高又空的 textarea，「显示」按钮还单独占一行（用户 m34587）。
+   现在 bindKeyMasks() 把 textarea 和按钮包进 .key-field，按钮压在框内右上角；
+   高度 56~132px，可纵向拖大；等宽字体，聚焦描边。 */
+label[id$="-key-row"] { display: block; }
+.key-field { position: relative; display: block; margin-top: 6px; }
+.key-field > textarea.key-mask {
   width: 100%; min-height: 56px; max-height: 132px; resize: vertical;
   font: 12px/1.7 ui-monospace, "Cascadia Mono", Consolas, monospace;
   padding: 9px 64px 9px 11px;
@@ -7188,12 +7273,23 @@ textarea.key-mask.key-shown { -webkit-text-security: none; letter-spacing: norma
   background: var(--mat); color: var(--fg-1);
   transition: border-color .15s, box-shadow .15s;
 }
-#cfg-edit-key:focus {
+.key-field > textarea.key-mask:focus {
   outline: none; border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(0, 0, 0, .06);
 }
-#cfg-edit-key::placeholder { color: var(--fg-3); letter-spacing: 0; }
-#cfg-edit-key-row .key-eye {
+.key-field > textarea.key-mask::placeholder { color: var(--fg-3); letter-spacing: 0; }
+/* 导入向导里的三个 key（单行 input）：跟设置页同一套视觉，别一处圆角一处方角。 */
+#wz-llm-key, #wz-image-key, #wz-tts-key {
+  width: 100%; height: 40px; margin-top: 4px;
+  font: 12px/1.6 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  padding: 0 12px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--mat); color: var(--fg-1);
+}
+#wz-llm-key:focus, #wz-image-key:focus, #wz-tts-key:focus {
+  outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 0, 0, .06);
+}
+
+.key-field > .key-eye {
   position: absolute; top: 8px; right: 8px; margin: 0;
   padding: 1px 8px; font-size: 10.5px; line-height: 1.8;
   border-radius: 999px; background: var(--bg);
@@ -7214,3 +7310,54 @@ textarea.key-mask.key-shown { -webkit-text-security: none; letter-spacing: norma
   background: transparent; color: var(--fg-3);
 }
 .key-eye:hover { color: var(--fg-1); border-color: var(--fg-3); }
+
+/* Agent 状态文字流动（同小说模式，用户 m35877）。 */
+/* 「正在思考」要明显（用户 m36056）：颜色本身在几个色相之间循环，比同色系渐变扫光更容易看见。
+   只动这一处，别的状态文案不受影响。 */
+/* 「正在思考」只给对话流里那一行上色（用户 m36222）：顶部状态条保持原色。
+   颜色在几个色相之间慢慢循环，4.5s 一轮，别闪得太急。 */
+.atrace.doing .atrace-text {
+  font-weight: 600;
+  animation: nmThinkColor 4.5s ease-in-out infinite;
+}
+@keyframes nmThinkColor {
+  0%   { color: var(--accent); }
+  22%  { color: #7b61ff; }
+  45%  { color: #ff8a3d; }
+  68%  { color: #17b8a6; }
+  88%  { color: #e0509b; }
+  100% { color: var(--accent); }
+}
+
+/* 用量趋势（用户 m36106）：照 DSH 的样子 —— 左侧纵轴刻度、虚线网格、平滑曲线 + 面积。 */
+.usage-chart-body { display: flex; gap: 10px; align-items: stretch; }
+.usage-yaxis {
+  display: flex; flex-direction: column; justify-content: space-between;
+  min-width: 40px; padding: 2px 0; font-size: 11px; color: var(--fg-3);
+  text-align: right; font-variant-numeric: tabular-nums;
+}
+.usage-plot { flex: 1 1 auto; min-width: 0; }
+.usage-chart-body .usage-svg { width: 100%; height: 150px; display: block; color: var(--accent); }
+.usage-xaxis {
+  display: flex; justify-content: space-between; margin-top: 6px; padding-left: 50px;
+  font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums;
+}
+.usage-note { margin-top: 2px; padding-left: 50px; font-size: 11px; color: var(--fg-3); }
+.usage-chart-body .usage-line { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.usage-chart-body .usage-area { fill: currentColor; opacity: .10; stroke: none; }
+.usage-chart-body .usage-dot { fill: currentColor; }
+
+/* 趋势图悬停读数（用户 m36337）：十字辅助线 + 最近点高亮 + 小浮层。 */
+.usage-plot { position: relative; }
+.usage-guide { stroke: var(--fg-3); stroke-width: 1; stroke-dasharray: 3 3; opacity: .55; vector-effect: non-scaling-stroke; }
+.usage-hover-dot { fill: var(--accent); stroke: var(--bg-2); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.usage-tip {
+  position: absolute; transform: translateX(-50%); pointer-events: none;
+  display: flex; flex-direction: column; align-items: center; gap: 1px;
+  padding: 5px 9px; border-radius: 8px; font-size: 11.5px; line-height: 1.35;
+  background: var(--bg); border: 1px solid var(--line); box-shadow: 0 4px 14px rgba(0,0,0,.10);
+  color: var(--fg); white-space: nowrap; z-index: 2;
+}
+.usage-tip[hidden] { display: none; }
+.usage-tip b { font-size: 13px; font-variant-numeric: tabular-nums; }
+.usage-tip span { color: var(--fg-3); font-variant-numeric: tabular-nums; }

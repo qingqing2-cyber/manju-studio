@@ -931,6 +931,13 @@ export function writeDocFiles(projectId, doc) {
 
 /** 角色文件里按 `## 小标题` 分的字段。顺序就是文件里的顺序。 */
 const CHAR_FIELDS = [
+  // 角色卡表单（用户 m36617 给的版式）新增的几块，顺序就是文件里的顺序。
+  ['aliases', '别名'],
+  ['gender', '性别'],
+  ['tags', '标签'],
+  ['background', '背景'],
+  ['bio', '人物小传'],
+  ['quotes', '台词'],
   ['identity', '身份'],
   ['personality', '性格'],
   ['speakingStyle', '说话方式'],
@@ -942,6 +949,9 @@ const CHAR_FIELDS = [
   ['outfit', '服装'],
   ['props', '随身物'],
 ]
+
+/** 这几项在 project.json 里是数组，落到 md 里一行一个。 */
+const ARRAY_CHAR_FIELDS = new Set(['relations', 'aliases', 'tags'])
 
 /** project.json 的 mtime —— 人物镜像文件的 mtime 会被设成它。 */
 function projectJsonMtime(projectId) {
@@ -992,7 +1002,7 @@ export function writeCharacters(projectId, characters) {
     const parts = []
     for (const [key, label] of CHAR_FIELDS) {
       let v = c[key]
-      if (key === 'relations') {
+      if (ARRAY_CHAR_FIELDS.has(key)) {
         v = Array.isArray(v) ? v.map((r) => (typeof r === 'string' ? r : r?.name || '')).filter(Boolean).join('\n') : v
       }
       const s = String(v ?? '').trim()
@@ -1052,7 +1062,7 @@ export function readCharacterOverrides(projectId, characters) {
     for (const [k, label] of CHAR_FIELDS) {
       if (!buf[label]) continue
       const v = buf[label].join('\n').trim()
-      patch[k] = k === 'relations' ? v.split('\n').map((s) => s.trim()).filter(Boolean) : v
+      patch[k] = ARRAY_CHAR_FIELDS.has(k) ? v.split('\n').map((s) => s.trim()).filter(Boolean) : v
     }
     if (meta.title && meta.title !== cur.name) patch.name = meta.title
     Object.assign(cur, patch)

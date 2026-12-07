@@ -201,7 +201,7 @@ export function readFileForImport(absPath) {
  * 建书。章序按切出来的顺序，原文一字不改写进 章节/Cxx.md。
  * 失败中途不回滚 —— 半本书也是书，人能自己删章；清空重来会连已写的正文一起毁掉。
  */
-export async function createBookFromText({ title = '', author = '', text = '', root = '' } = {}) {
+export async function createBookFromText({ title = '', author = '', text = '', root = '', onProgress } = {}) {
   const split = splitChapters(text)
   if (!split.chapters.length) throw new Error('这份文本是空的')
   const first = split.chapters[0]
@@ -217,9 +217,15 @@ export async function createBookFromText({ title = '', author = '', text = '', r
     ],
   })
   const made = []
+  const total = split.chapters.length
+  onProgress?.({ phase: 'import', stage: 'create', index: 1, total, message: `正在建书：写第 1/${total} 章…` })
   if (first.text) manuscript.writeChapterText(project.id, 'C01', first.text)
   made.push({ id: 'C01', title: first.title, chars: first.chars })
   for (const c of split.chapters.slice(1)) {
+    // 每 5 章报一次：114 章的书建书本身要几秒，不报进度会被当成卡住（用户 m34871）。
+    if (made.length % 5 === 0) {
+      onProgress?.({ phase: 'import', stage: 'create', index: made.length + 1, total, message: `正在建书：写第 ${made.length + 1}/${total} 章…` })
+    }
     const ch = manuscript.addChapter(project.id, { name: c.title })
     if (c.text) manuscript.writeChapterText(project.id, ch.id, c.text)
     made.push({ id: ch.id, title: c.title, chars: c.chars })

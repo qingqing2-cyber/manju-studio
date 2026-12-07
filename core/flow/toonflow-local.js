@@ -1,16 +1,16 @@
 /**
- * 内置 Toonflow 能力（本地离线版）—— 不再「借用」外部应用。
+ * 内置参考实现能力（本地离线版）—— 不再「借用」外部应用。
  *
- * 用户 m04169：「不能直接把 Toonflow 的工具读画布、跑节点工作流、取方法论资源
- * 都直接融合到我的软件里吗，还要借用」。Toonflow 是**另一款应用**，要连它得先
+ * 用户 m04169：「不能直接把参考实现的工具读画布、跑节点工作流、取方法论资源
+ * 都直接融合到我的软件里吗，还要借用」。 参考实现是**另一款应用**，要连它得先
  * 在它自己的「设置 → MCP」打开开关、复制 Bearer 凭证，默认还没开。用户要的是
  * 「我这套软件自己就有」，所以这里把三件事做成漫剧工坊的本地能力：
  *
  *   ① readCanvas()      —— 读**本软件**的项目画布：章节 / 分镜 / 角色 → 节点 + 边，
- *                          带分页（对齐 Toonflow getCanvas 的 hasMore/nextCursor 约定）。
+ *                          带分页（对齐参考实现 getCanvas 的 hasMore/nextCursor 约定）。
  *   ② runWorkflow()     —— 跑**本地**节点工作流：DAG 每步基于项目算出结果，
  *                          不调模型、不写项目、不落磁盘。
- *   ③ listMethods() / readMethod() —— 读随软件分发的 vendor/toonflow/skills/**
+ *   ③ listMethods() / readMethod() —— 读随软件分发的 vendor/methods/skills/**
  *                          方法论资源（30+ 篇 md），防路径穿越。
  *
  * 硬约束：**零模型、零网络、零余额、零外部进程**。每个对外返回都带
@@ -18,8 +18,8 @@
  *   balanceUsed:false。不 import core/mcp/*、不 import core/llm.js、
  *   不 import core/image.js；只读 fs 与 store.readProject。
  *
- * 外部 Toonflow MCP 连接仍保留在设置页，但降级成「高级选项」：只有用户真的
- * 想连另一个正在运行的 Toonflow 实例才用，内置能力不需要 Token、不需要它开着。
+ * 外部参考实现 MCP 连接仍保留在设置页，但降级成「高级选项」：只有用户真的
+ * 想连另一个正在运行的参考实现实例才用，内置能力不需要 Token、不需要它开着。
  *
  * 刻意不塞进 core/flow/bridge.js 的 38 项 FLOW_ACTIONS：那条是反向 MCP 的
  * 只读 allow-list 契约，bridge.test.mjs 钉死了数量。这里走独立 flow:toonflow IPC。
@@ -31,7 +31,7 @@ import { readProject } from '../store.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PROJECT_ROOT = path.resolve(HERE, '..', '..')
-const VENDOR_SKILLS = path.resolve(PROJECT_ROOT, 'vendor', 'toonflow', 'skills')
+const VENDOR_SKILLS = path.resolve(PROJECT_ROOT, 'vendor', 'methods', 'skills')
 const MAX_METHOD_CHARS = 24000
 
 const offline = (extra = {}) => ({
@@ -53,7 +53,7 @@ const CAPABILITIES = [
   { name: 'describe', label: '能力清单', readOnly: true, description: '列出内置能力，不碰项目' },
   { name: 'readCanvas', label: '读项目画布', readOnly: true, description: '章节 / 分镜 / 角色 → 节点 + 边，带分页' },
   { name: 'runWorkflow', label: '跑本地节点工作流', readOnly: true, description: '本地 DAG 逐步算结果，不写项目' },
-  { name: 'listMethods', label: '列方法论资源', readOnly: true, description: '列出随软件分发的 Toonflow 方法论 md' },
+  { name: 'listMethods', label: '列方法论资源', readOnly: true, description: '列出随软件分发的方法论文档 md' },
   { name: 'readMethod', label: '读方法论资源', readOnly: true, description: '按相对路径读一篇 md，防路径穿越' },
 ]
 
@@ -62,8 +62,8 @@ export function describe() {
     ok: true,
     capability: 'describe',
     capabilities: CAPABILITIES.map((c) => ({ ...c })),
-    vendorRoot: 'vendor/toonflow/skills',
-    note: '内置能力，不连外部 Toonflow、不需要 Token、不需要它正在运行；全程离线，零余额。',
+    vendorRoot: 'vendor/methods/skills',
+    note: '内置能力，不连外部软件、不需要 Token、不需要它正在运行；全程离线，零余额。',
   })
 }
 
@@ -92,7 +92,7 @@ export function listMethods() {
     capability: 'methods',
     total: methods.length,
     methods,
-    root: 'vendor/toonflow/skills',
+    root: 'vendor/methods/skills',
   })
 }
 

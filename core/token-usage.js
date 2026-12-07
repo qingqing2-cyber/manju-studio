@@ -186,11 +186,17 @@ export function modeOf(dataRoot, projectId) {
   if (modeCache.has(key)) return modeCache.get(key)
   let mode = ''
   try {
-    const f = path.join(dataRoot, 'projects', projectId, 'project.json')
+    const dir = path.join(dataRoot, 'projects', projectId)
+    const f = path.join(dir, 'project.json')
     if (fs.existsSync(f)) {
       const j = JSON.parse(fs.readFileSync(f, 'utf8'))
       // 老项目没有 mode 字段，按短剧算（那时只有短剧模式）
       mode = String(j.mode || 'drama')
+    } else if (fs.existsSync(path.join(dir, '本书详情'))) {
+      // 小说书没有 project.json，靠这套目录认出来（用户 m36382）。
+      // 这里写字面量而不是 import novel-fs 的 LAYOUT：token-usage 是底层模块，
+      // 不想为了一个目录名把整条小说链路拉进来。
+      mode = 'novel'
     }
   } catch {
     /* 读不到就当未知 */
@@ -263,7 +269,9 @@ export function summary(dataRoot, opts = {}) {
     add(byProject, r.j, r.j)
     add(bySession, r.s, r.s)
     // 趋势按小时分桶（1d 看小时，更长看天）
-    const bucketMs = days > 3 ? DAY : 3600000
+    // 桶的粒度跟着时间范围走：1 天内按 10 分钟、一周内按小时、再长按天。
+    // 原来 1 天也按小时分桶，两次调用落在同一小时就只剩一个点，趋势图等于没有（用户 m35911）。
+    const bucketMs = days <= 1 ? 600000 : days <= 7 ? 3600000 : DAY
     const b = Math.floor(r.t / bucketMs) * bucketMs
     byHour.set(b, (byHour.get(b) || 0) + (r.i || 0) + (r.o || 0))
   }

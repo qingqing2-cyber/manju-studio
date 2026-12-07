@@ -136,7 +136,7 @@ const ZH = {
   'manju-shot-video-prompt': ['分镜视频提示词', '写分镜画面描述与喂给可灵/即梦/Seedance 的视频提示词，含运镜与动作。'],
   'code-animation-prompts': ['代码动画风格', '341 种代码动画风格提示词，用来选型、做片头转场花字或整片动效。'],
   'comfyflash': ['ComfyFlash 引擎', '本机 ComfyFlash 出图出片引擎（当前缺权重，未就绪）的能力登记。'],
-  'toonflow-methods': ['ToonFlow 方法', 'ToonFlow 的创作方法论索引：改编、分镜、画风、提示词、量产、光线。'],
+  'methods-index': ['方法论索引', '外部创作方法论索引：改编、分镜、画风、提示词、量产、光线。'],
   'brand-promo-video-generator': ['品牌宣传片', '品牌素材 → 事实表 → 镜头表 → 逐镜出片 → 成片的完整宣传片流水线。'],
   'video-generate': ['单镜出片', '按提示词 + 参考图/首帧生成一段单镜头视频（r2v / i2v）。'],
   'video-studio': ['素材成片', '把一个素材目录做成成片：选段、转场、文字、配乐、调色、封面。'],

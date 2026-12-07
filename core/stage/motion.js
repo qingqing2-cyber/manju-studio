@@ -1,7 +1,7 @@
 /**
  * 运镜：机位关键帧 + 时间采样。
  *
- * 搬自 Toonflow 的 director3dNode/motion.ts。改动只有一处：它用 zod 校验，
+ * 搬自参考实现的 director3dNode/motion.ts。改动只有一处：它用 zod 校验，
  * 这里改从 validate.js 取（那边是纯函数，Node 里能直接测）。
  * sampleMotion 的插值逻辑一行没改——那是这个模块唯一真正值钱的东西。
  */

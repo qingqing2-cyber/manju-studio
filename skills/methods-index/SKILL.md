@@ -1,10 +1,10 @@
 ---
-name: toonflow-methods
+name: methods-index
 version: "1.0.0"
 description: |
-  Toonflow 方法论资产索引（地图，不是操作手册）。
+  外部方法论资产索引（地图，不是操作手册）。
   当你要做「剧本改编 / 故事开发 / 画风与视觉设计 / 分镜设计 / 图像或视频提示词 / 分集量产 / 色彩与光线」这类创作决策，想借一套成熟方法而不是凭感觉时，先读这一篇找对应文档，再用 read_reference 读具体那篇。
-  这些文档描述的是 Toonflow 自己的画布工作流，本软件没有同名画布工具，所以别照抄里面的工具调用；只借它的方法论、判据、枚举和提示词结构。
+  这些文档描述的是 外部同类软件自己的画布工作流，本软件没有同名画布工具，所以别照抄里面的工具调用；只借它的方法论、判据、枚举和提示词结构。
 allowed-tools: list_references, read_reference
 triggers:
   - 改编
@@ -14,13 +14,13 @@ triggers:
   - 分镜
   - 提示词
   - 方法论
-  - Toonflow
+  - 外部同类软件
 metadata:
   license: MIT
-  source: https://github.com/HBAI-Ltd/Toonflow-app (packages/skills)
+  source: https://github.com/HBAI-Ltd/外部同类软件-app (packages/skills)
 ---
 
-# Toonflow 方法论地图
+# 外部同类软件 方法论地图
 
 ## 怎么用
 
@@ -28,7 +28,7 @@ metadata:
 2. 按下面的「按任务查表」挑一篇，`read_reference({"path":"..."})` 读正文（截到 16000 字）。
 3. `workflow/SKILL.md` 是 92757 字的大部头总纲，一次读不完；除非要通读全流程，否则优先读它 `references/` 下的单篇方法。
 
-**重要**：这些文档里出现的 `getCanvas`、`nodeTools`、`appOperation` 之类是 **Toonflow 自己**的画布工具，本软件工具表里**没有**。借的是方法、判据、枚举、提示词结构，不是照抄工具调用。真要在外部 Toonflow 里动手，走 `mcp_servers` → `mcp_tools` → `mcp_call`（`mcp_call` 会在动手前问人）。
+**重要**：这些文档里出现的 `getCanvas`、`nodeTools`、`appOperation` 之类是 **外部同类软件 自己**的画布工具，本软件工具表里**没有**。借的是方法、判据、枚举、提示词结构，不是照抄工具调用。真要在外部 外部同类软件 里动手，走 `mcp_servers` → `mcp_tools` → `mcp_call`（`mcp_call` 会在动手前问人）。
 
 ## 按任务查表
 
@@ -61,6 +61,6 @@ metadata:
 
 ## 归档来源
 
-- 仓库：https://github.com/HBAI-Ltd/Toonflow-app （默认分支 `master`），MIT，Copyright (c) 2026 HBAI-Ltd。
-- 归档位置：`vendor/toonflow/skills/`，整仓归档见 `vendor/toonflow/LICENSE.txt`。
+- 仓库：https://github.com/HBAI-Ltd/外部同类软件-app （默认分支 `master`），MIT，Copyright (c) 2026 HBAI-Ltd。
+- 归档位置：`vendor/methods/skills/`，整仓归档见 `vendor/methods/LICENSE.txt`。
 - 只搬方法论文档，没搬 Bun/TypeScript 运行时代码；外部连接能力由 `core/mcp/servers.js` 用通用 MCP 客户端实现。

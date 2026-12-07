@@ -15,6 +15,7 @@
 
 import { app, BrowserWindow, ipcMain, dialog, protocol, shell, net, nativeTheme, screen } from 'electron'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import os from 'node:os'
 import fs from 'node:fs/promises'
 import { existsSync as fsSyncExists, readdirSync as fsReaddirSync,
@@ -512,7 +513,7 @@ function createWindow() {
 /**
  * 在软件内部开一个本地工作区窗口。
  *
- * Toonflow / Concat 都不再要求用户去外面装东西：窗口本身就是工作区，
+ * 参考实现/ Concat 都不再要求用户去外面装东西：窗口本身就是工作区，
  * 里面只调已有的本地 IPC。这里不 spawn 外部程序、不联网、不调模型。
  */
 async function openWorkspaceWindow(kind, projectId, opts = {}) {
@@ -2379,7 +2380,12 @@ handle('import:preview', async (text) => {
   }
 })
 handle('import:create', async (payload) => {
-  const r = await importBook.createBookFromText(payload || {})
+  // 导入进度（用户 m34871）：建书 + 补章纲/角色都要有可见进度，不然看着像卡死。
+  const emit = (o) => {
+    try { win?.webContents.send('progress', { ...o, phase: 'import' }) } catch { /* 窗口没了 */ }
+    workspaceBroadcast('progress', { ...o, phase: 'import' })
+  }
+  const r = await importBook.createBookFromText({ ...(payload || {}), onProgress: emit })
   // 目录与人设照新书一样铺好，不然点开文件夹只有 project.json。
   novelFs.ensureLayout(r.projectId)
   novelFs.writeDetail(r.projectId, { title: r.title })
@@ -2393,20 +2399,26 @@ handle('import:create', async (payload) => {
  * 一个坏不该把另一个也说成坏的 —— 界面上人要看的是「哪一半成了」。
  */
 handle('import:enrich', async (id, opts) => {
-  const out = { outlines: { added: 0, skipped: 0 }, characters: { added: 0, error: '' } }
-  try {
-    out.outlines = importEnrich.makeChapterOutlines(id)
-  } catch (e) {
-    out.outlines.error = String(e?.message || e)
+  const emit = (o) => {
+    try { win?.webContents.send('progress', { ...o, phase: 'import' }) } catch { /* 窗口没了 */ }
+    workspaceBroadcast('progress', { ...o, phase: 'import' })
   }
-  if (opts?.characters !== false) {
+  return runAbortable(async (signal) => {
+    const out = { outlines: { added: 0, skipped: 0 }, characters: { added: 0, error: '' } }
     try {
-      out.characters = await importEnrich.extractCharacters(id)
+      out.outlines = importEnrich.makeChapterOutlines(id, { onProgress: emit })
     } catch (e) {
-      out.characters.error = String(e?.message || e)
+      out.outlines.error = String(e?.message || e)
     }
-  }
-  return out
+    if (opts?.characters !== false) {
+      try {
+        out.characters = await importEnrich.extractCharacters(id, { onProgress: emit, signal })
+      } catch (e) {
+        out.characters.error = String(e?.message || e)
+      }
+    }
+    return out
+  })
 })
 /** 建一本新书：小说模式项目 + 第一章空稿。 */
 handle('manuscript:newBook', async (opts) => {
@@ -2569,6 +2581,15 @@ handle('project:moveRoot', async (id, targetDir) => {
 
 // ------------------------------------------------------------ 小说导入
 handle('novel:pick', async () => {
+  // 自动化验收用的替身，约定与 project:pickRoot 的 MANJU_TEST_PICK_DIR 相同：
+  // 原生文件框是系统模态框，CDP 点不到、也没法从外部喂返回值（window.manju 被
+  // contextBridge 冻结，渲染层也替不了）。验收脚本用 MANJU_TEST_PICK_FILE 指定
+  // 「用户会选哪个文件」，只替身这一步，切章/建项目/落盘全走真代码。
+  // 平时不设这个环境变量，行为与生产完全一致。
+  // 值为 __CANCEL__ 时替身「用户点了取消」，验收脚本用它走取消分支。
+  const fake = process.env.MANJU_TEST_PICK_FILE
+  if (fake === '__CANCEL__') return { canceled: true }
+  if (fake) return { canceled: false, filePath: String(fake) }
   const r = await dialog.showOpenDialog(win, {
     title: '选一本 TXT 小说',
     properties: ['openFile'],
@@ -2590,7 +2611,8 @@ handle('file:pickImage', async () => {
   if (r.canceled || !r.filePaths.length) return { canceled: true }
   return { canceled: false, filePath: r.filePaths[0] }
 })
-handle('flow:importNovel', async (opts) => flow.importNovelFile(opts ?? {}))
+handle('flow:importNovel', async (opts) =>
+  runAbortable((signal) => flow.importNovelFile({ ...(opts ?? {}), signal })))
 /**
  * 「识别小说」：把一本已有作品的正文接进当前项目并切章建卡（2026-12-01）。
  *
@@ -2643,14 +2665,17 @@ handle('novel:listBooks', async () => {
       updatedAt: p.updatedAt || 0,
     }))
 })
-handle('flow:novelSummary', async (id, extra) => flow.generateNovelSummary(id, { extra }))
+// 2026-12-07：长任务一律走 runAbortable —— 以前这个入口没挂 AbortController，
+// 点取消只置软取消标记，正在发的请求照跑（用户看到「正在取消…」六分钟不动）。
+handle('flow:novelSummary', async (id, extra) =>
+  runAbortable((signal) => flow.generateNovelSummary(id, { extra, signal })))
 handle('flow:deleteShots', async (id, shotIds) => flow.deleteShots(id, shotIds))
 handle('flow:deleteChapters', async (id, chapterIds) => flow.deleteChapters(id, chapterIds))
 /** 批量删角色卡：只摘卡片，磁盘上的立绘/视频/配音不动（可逆）。 */
 handle('flow:deleteCharacters', async (id, characterIds) => flow.deleteCharacters(id, characterIds))
 handle('flow:chapters', async (id) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'chapters' }) } catch { /* 窗口没了 */ } workspaceBroadcast('progress', { ...o, phase: 'chapters' }) }
-  return flow.generateChapters(id, { onProgress: emit })
+  return runAbortable((signal) => flow.generateChapters(id, { signal, onProgress: emit }))
 })
 handle('flow:patchChapter', async (id, chapterId, patch) => flow.patchChapter(id, chapterId, patch))
 /** 读一章正文（卡片没有就回 novel.txt 切回来）——章节卡编辑框用。 */
@@ -2682,7 +2707,7 @@ handle('flow:shots', async (id, opts) => {
     try { win?.webContents.send('progress', { ...o, phase: 'shots' }) } catch { /* 窗口没了 */ }
     workspaceBroadcast('progress', { ...o, phase: 'shots' })
   }
-  return flow.generateShots(id, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateShots(id, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 handle('flow:charImage', async (id, characterId, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'charImage' }) } catch { /* 窗口没了 */ } }
@@ -2696,17 +2721,18 @@ handle('flow:charShowcase', async (id, characterId, opts) => {
 /** 批量出展示图：按选中顺序一个一个来。 */
 handle('flow:charShowcases', async (id, ids, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'charImage' }) } catch { /* 窗口没了 */ } }
-  return flow.generateCharacterShowcases(id, ids, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateCharacterShowcases(id, ids, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 /** 只写角色展示图提示词（不出图）—— 文本 AI 的活，不进图片通道的自动启停。 */
 handle('flow:showcasePrompts', async (id, ids, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'characters' }) } catch { /* 窗口没了 */ } }
-  return flow.generateShowcasePrompts(id, ids, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateShowcasePrompts(id, ids, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 /** 「上传图片」：把本地一张图导成角色卡全身图的新版本。不调模型，不进自动启停。 */
 handle('flow:importCharacterImage', async (id, characterId, filePath) => flow.importCharacterImage(id, characterId, filePath))
 /** 「一键优化」：把一张已落盘的图送本地 ComfyUI 放大+锐化，覆盖成该卡新版本（旧版留着）。 */
-handle('flow:optimizeOne', async (id, target) => flow.optimizeOneImage(id, target))
+handle('flow:optimizeOne', async (id, target) =>
+  runAbortable((signal) => flow.optimizeOneImage(id, target, { signal })))
 /**
  * 图生图 / ControlNet 的独立出图口（2026-11-08）。
  *
@@ -2754,22 +2780,35 @@ handle('image:img2img', async (opts) => {
  * 所以传下去的一直是 undefined。这里补上：每个单条任务进来时挂一个，
  * 点取消就 abort，正在跑的请求当场断开。
  */
-let activeAbort = null
+// 同时可能有好几件活在跑（批量出图 + 批量配音），所以用集合，不用单个槽位：
+// 单个槽位时后跑起来的那件会把前一件的控制器挤掉，取消只掐到最后一个。
+const activeAborts = new Set()
 
-/** 把一段「单条任务」包成可被硬取消的：进出各管一次 activeAbort。 */
+/** 把一段「单条任务」包成可被硬取消的：进出各管一次 activeAborts。 */
 async function runAbortable(fn) {
   const ctrl = new AbortController()
-  activeAbort = ctrl
+  activeAborts.add(ctrl)
   try {
     return await fn(ctrl.signal)
   } finally {
-    if (activeAbort === ctrl) activeAbort = null
+    activeAborts.delete(ctrl)
   }
+}
+
+/** 取消/暂停时把所有在跑的请求一起断开（不只最后一件）。 */
+function abortAllRunning() {
+  for (const c of activeAborts) {
+    try { c.abort() } catch { /* 已经结束了 */ }
+  }
+  activeAborts.clear()
+  // 光断请求还不够：批量循环里每一圈会看这个标记，不置位它会每圈都"起一次又被断"。
+  // 新任务开跑时由 withProgress / guarded 复位，所以这里放心置。
+  try { flow.requestSoftCancel() } catch { /* flow 还没加载 */ }
 }
 
 handle('flow:abortTask', async () => {
   // 先掐正在跑的那一条（立刻断开网络请求），再置软取消标记（让循环别再开下一条）
-  try { activeAbort?.abort() } catch { /* 已经结束了 */ }
+  abortAllRunning()
   return { canceled: flow.requestSoftCancel() }
 })
 /** 新任务开跑前清掉上一次的取消标记，免得刚启动就自己停了。 */
@@ -2778,24 +2817,24 @@ handle('flow:resetCancel', async () => ({ reset: flow.resetSoftCancel() }))
 /** 只画默认形态的全身图（初始图）；选中的其它形态自动跳过。 */
 handle('flow:charDefaultFull', async (id, ids, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'charImage' }) } catch { /* 窗口没了 */ } }
-  return flow.generateDefaultFullImages(id, ids, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateDefaultFullImages(id, ids, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 /** 只画非默认形态的全身图，参考默认形态的 full 保脸；选中的默认形态自动跳过。 */
 handle('flow:formRefGroups', async (id, ids) => flow.formRefGroupsOf(id, ids))
 handle('flow:charFormFull', async (id, ids, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'charImage' }) } catch { /* 窗口没了 */ } }
-  return flow.generateFormFullImages(id, ids, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateFormFullImages(id, ids, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 handle('flow:patchCharacter', async (id, characterId, patch) => flow.patchCharacter(id, characterId, patch ?? {}))
 /** 让 AI 重写一个角色的描述（外形/性格/弧光/欲望），不动已出的图和音色。 */
 handle('flow:regenCharacterProfile', async (id, characterId, note) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'character' }) } catch { /* 窗口没了 */ } }
-  return flow.regenerateCharacterProfile(id, characterId, note ?? '', { onProgress: emit })
+  return runAbortable((signal) => flow.regenerateCharacterProfile(id, characterId, note ?? '', { signal, onProgress: emit }))
 })
 /** 批量重写角色描述（勾选的那些；空数组 = 全部）。 */
 handle('flow:regenCharacterProfiles', async (id, characterIds, note) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'character' }) } catch { /* 窗口没了 */ } }
-  return flow.regenerateCharacterProfiles(id, characterIds ?? [], note ?? '', { onProgress: emit })
+  return runAbortable((signal) => flow.regenerateCharacterProfiles(id, characterIds ?? [], note ?? '', { signal, onProgress: emit }))
 })
 /**
  * 把一个角色卡复制成新形态（如「男装」→「女装」）。
@@ -2830,7 +2869,7 @@ handle('flow:extractCharacters', async (id, opts) => {
   const emit = (o) => {
     try { win?.webContents.send('progress', { ...o, phase: 'extract', phase2: 'characters' }) } catch { /* 窗口没了 */ }
   }
-  return flow.extractCharactersFromNovel(id, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.extractCharactersFromNovel(id, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 
 /**
@@ -2907,17 +2946,17 @@ handle('flow:voiceProfiles', async (id, opts) => {
   const emit = (o) => {
     try { win?.webContents.send('progress', { ...o, phase: 'voice' }) } catch { /* 窗口没了 */ }
   }
-  return flow.generateVoiceProfiles(id, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateVoiceProfiles(id, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 handle('flow:patchVoiceProfile', async (id, name, patch, form) => flow.patchVoiceProfile(id, name, patch ?? {}, form ?? ''))
 handle('flow:genVoiceSample', async (id, name, opts) => {
   const emit = (o) => {
     try { win?.webContents.send('progress', { ...o, phase: 'voiceSample' }) } catch { /* 窗口没了 */ }
   }
-  return flow.generateCharacterVoiceSample(id, name, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateCharacterVoiceSample(id, name, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 handle('flow:designVoice', async (providerId, opts) => {
-  const r = await tts.designVoice({ providerId, ...(opts ?? {}) })
+  const r = await runAbortable((signal) => tts.designVoice({ providerId, ...(opts ?? {}), signal }))
   if (r?.ok && r.voiceId) {
     try {
       const label = 'AI 生成 · ' + String(opts?.prompt || '').slice(0, 14)
@@ -2931,21 +2970,23 @@ handle('flow:mossChapterAudio', async (id, chapterId, opts) => {
   const emit = (o) => {
     try { win?.webContents.send('progress', { ...o, phase: 'audio-moss' }) } catch { /* 窗口没了 */ }
   }
-  return flow.generateChapterAudiosMoss(id, chapterId, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateChapterAudiosMoss(id, chapterId, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 handle('flow:designCharacterVoice', async (id, name, opts) => {
   const emit = (o) => {
     try { win?.webContents.send('progress', { ...o, phase: 'voiceDesign' }) } catch { /* 窗口没了 */ }
   }
-  return flow.designCharacterVoice(id, name, { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.designCharacterVoice(id, name, { ...(opts ?? {}), signal, onProgress: emit }))
 })
 handle('flow:delVoiceSample', async (id, name, form) => flow.deleteCharacterVoiceSample(id, name, form ?? ''))
-handle('flow:regenScript', async (id, shotId, note) => flow.regenerateShotScript(id, shotId, note))
-handle('flow:regenLines', async (id, shotId, note) => flow.regenerateShotLines(id, shotId, note))
+handle('flow:regenScript', async (id, shotId, note) =>
+  runAbortable((signal) => flow.regenerateShotScript(id, shotId, note, { signal })))
+handle('flow:regenLines', async (id, shotId, note) =>
+  runAbortable((signal) => flow.regenerateShotLines(id, shotId, note, { signal })))
 /** 台词页「生成语气」：读本章正文 + 台词 + 角色设定，逐句推断语气填进台词卡。 */
 handle('flow:genLineEmotions', async (id, chapterId, opts) => {
   const emit = (o) => { try { win?.webContents.send('progress', { ...o, phase: 'lineEmotion' }) } catch { /* 窗口没了 */ } }
-  return flow.generateLineEmotions(id, chapterId ?? '', { ...(opts ?? {}), onProgress: emit })
+  return runAbortable((signal) => flow.generateLineEmotions(id, chapterId ?? '', { ...(opts ?? {}), signal, onProgress: emit }))
 })
 handle('flow:patchScript', async (id, shotId, patch, opts) => flow.patchShotScript(id, shotId, patch, opts))
 handle('flow:patchLines', async (id, shotId, lines) => flow.patchShotLines(id, shotId, lines))
@@ -2964,8 +3005,8 @@ handle('flow:preflight', async (id, opts) => {
 })
 
 /**
- * 内置 Toonflow 三能力：读项目画布 / 跑本地节点工作流 / 读方法论资源。
- * 刻意走独立 IPC，不连外部 Toonflow、不要 Token、不碰模型与余额。
+ * 内置参考实现三能力：读项目画布 / 跑本地节点工作流 / 读方法论资源。
+ * 刻意走独立 IPC，不连外部参考实现、不要 Token、不碰模型与余额。
  */
 handle('flow:toonflow', async (id, opts) => {
   const { toonflowLocal } = await import('./core/flow/toonflow-local.js')
@@ -2979,7 +3020,7 @@ handle('flow:agentLimits', async () => {
 })
 
 /**
- * 软件内工作区：Toonflow / Concat 各开一个本地窗口。
+ * 软件内工作区： 参考实现/ Concat 各开一个本地窗口。
  * 只加载本地页面，不连外部 MCP、不填 Token、不下载、不启外部进程。
  */
 handle('workspace:open', async (kind, projectId, opts) => openWorkspaceWindow(kind, projectId, opts ?? {}))
@@ -3369,6 +3410,8 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   const guarded = async (fn) => {
     if (agentBusy) throw new Error('Agent 正在做上一步，等它做完再说话')
     agentBusy = true
+    // 新的一轮从干净的取消标记开始（上一轮点过暂停会把它置位）。
+    try { flow.resetSoftCancel() } catch { /* flow 还没加载 */ }
     agentAbort = new AbortController()
     const sig = agentAbort.signal
     try {
@@ -3429,6 +3472,8 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   handle('flow:agentAbort', async (id) => {
     if (!agentAbort || !agentBusy) return { stopped: false, note: '现在没有在跑的活' }
     agentAbort.abort()
+    // 这一轮里如果有出图/出片/配音的调用，也一起断（用户 2026-12-07：点暂停就要当场停）
+    abortAllRunning()
     try {
       agentEmit(id, { type: 'aborted', text: '已暂停', at: Date.now() })
     } catch {
@@ -3457,6 +3502,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   const guarded = async (fn) => {
     if (busy) throw new Error('Agent 正在做上一步，等它做完再说话')
     busy = true
+    try { flow.resetSoftCancel() } catch { /* flow 还没加载 */ }
     busyAbort = new AbortController()
     const sig = busyAbort.signal
     try {
@@ -3520,6 +3566,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   handle('edit:editorAbort', async (id) => {
     if (!busyAbort || !busy) return { stopped: false, note: '现在没有在跑的活' }
     busyAbort.abort()
+    abortAllRunning()
     try {
       emitEditor(id, { type: 'aborted', text: '已暂停', at: Date.now() })
     } catch {
@@ -3604,7 +3651,7 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
   })
 }
 
-// ------------------------------------------------------------ 外部 MCP（Toonflow 本地画布等）
+// ------------------------------------------------------------ 外部 MCP（ 参考实现本地画布等）
 // 只做转发：配置里的 token 只留在主进程，界面拿到的是脱敏视图。
 // 全部走动态 import —— 没用到 MCP 时不把 client.js 拉进启动链。
 {
@@ -4518,7 +4565,7 @@ handle('card:download', async (id, relPath, suggestedName, targetDir) => {
   return { canceled: false, path: dest }
 })
 
-// ------------------------------------------------------------ 设置页（照 Toonflow 补的那十页）
+// ------------------------------------------------------------ 设置页（照参考实现补的那十页）
 /**
  * 这一组全是「设置界面自己要用」的能力，跟生成链路无关：
  * 开发者选项（DevTools / 更新说明 / 系统提示词 / 插件安装）、
@@ -4551,7 +4598,7 @@ handle('app:changelog', async () => {
         '',
         '1. 中栏资产库 ↔ 画布双模式（一章一块板，连线即绑定）。',
         '2. 出图 / 出视频的角色锁：连了角色卡就按角色参考图锁人。',
-        '3. 设置页照 Toonflow 补齐十类（语言 / 外观 / 通用 / 快捷键 / Skill / 开发者 / MCP / 个性化 / 网络 / 关于）。',
+        '3. 设置页照参考实现补齐十类（语言 / 外观 / 通用 / 快捷键 / Skill / 开发者 / MCP / 个性化 / 网络 / 关于）。',
         '',
         '（仓库根放一份 CHANGELOG.md 就会改成读它。）',
       ].join('\n'),
@@ -4928,7 +4975,37 @@ handle('node:installUrl', async (url, target, opts = {}) => {
  * 一个 302 就能把 https 降成 file:// 或者内网地址），30 秒超时，超过限额立刻中断
  * 下载而不是先收完再判。这几条对应报告 §9.3 的下载器约束。
  */
+/** 把 raw.githubusercontent.com 的地址换到 jsDelivr 镜像（同一个仓库、同一个文件）。 */
+function cdnMirrorOf(url) {
+  try {
+    const u = new URL(url)
+    if (u.hostname !== 'raw.githubusercontent.com') return ''
+    const seg = u.pathname.replace(/^\/+/, '').split('/')
+    if (seg.length < 4) return ''
+    const [owner, repo, branch, ...rest] = seg
+    return `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${rest.join('/')}`
+  } catch {
+    return ''
+  }
+}
+
 async function downloadPlugin(url, maxBytes) {
+  const start = String(url || '').trim()
+  try {
+    return await downloadPluginOnce(start, maxBytes)
+  } catch (e) {
+    // 国内直连 raw.githubusercontent 经常被 reset。同一个文件 jsDelivr 能拿到，镜像一次不算换源。
+    const mirror = cdnMirrorOf(start)
+    if (!mirror) throw e
+    try {
+      return await downloadPluginOnce(mirror, maxBytes)
+    } catch (e2) {
+      throw new Error(`${e?.message || e}（换 jsDelivr 镜像也没成：${e2?.message || e2}）`)
+    }
+  }
+}
+
+async function downloadPluginOnce(url, maxBytes) {
   const start = String(url || '').trim()
   if (!/^https?:\/\//i.test(start)) throw new Error('插件地址必须是 http(s)')
   let current = start
@@ -5120,6 +5197,8 @@ handle('plugin:setEnabled', async (type, name, enabled) =>
 handle('plugin:uninstall', async (type, name) =>
   plugins.uninstall(store.dataRoot(), String(type || ''), String(name || '')))
 /** 单个插件的设置：读它的 configRules + 已存的值（没声明设置项时 hasForm=false）。 */
+handle('plugin:source', async (type, name) =>
+  plugins.readPluginSource(store.dataRoot(), String(type || ''), String(name || '')))
 handle('plugin:config:get', async (type, name) =>
   plugins.readPluginConfig(store.dataRoot(), String(type || ''), String(name || '')))
 /** 存单个插件的设置（按 rules 收敛后再落盘）。 */
@@ -5134,33 +5213,126 @@ handle('plugin:config:save', async (type, name, values) =>
  * plugins.listPlugins 现算的 —— 所以打开市场页永远是准的，也不会有
  * 「网络不好就一片空白」这种状态。
  */
+/**
+ * 多源订阅：索引可以来自好几个地址（官方 / 自建 / 别人的），并列显示、按 id 去重。
+ * 订阅清单存在配置 dev.marketSources 里；每份索引缓存 1 小时，失败不阻塞其它源。
+ */
+const MARKET_CACHE_TTL_MS = 60 * 60 * 1000
+const marketCacheDir = () => path.join(store.dataRoot(), 'plugins', 'cache')
+
+function marketSourceList() {
+  const cfg = store.loadConfig() || {}
+  const raw = cfg?.dev?.marketSources
+  return Array.isArray(raw) ? raw.map((s) => String(s || '').trim()).filter(Boolean) : []
+}
+
+async function fetchMarketIndex(url) {
+  const key = crypto.createHash('sha1').update(String(url)).digest('hex')
+  const file = path.join(marketCacheDir(), `${key}.json`)
+  // 有的静态托管/Windows 编辑器会给文件加 UTF-8 BOM，JSON.parse 不认它
+  const parseJson = (text) => JSON.parse(String(text).replace(/^\uFEFF/, ''))
+  try {
+    const st = await fs.stat(file)
+    if (Date.now() - st.mtimeMs < MARKET_CACHE_TTL_MS) {
+      return { raw: parseJson(await fs.readFile(file, 'utf8')), url, cached: true }
+    }
+  } catch { /* 没缓存或缓存坏了：重新拉 */ }
+  const { buf, finalUrl } = await downloadPlugin(String(url), 16 * 1024 * 1024)
+  const parsed = parseJson(buf.toString('utf8'))
+  await fs.mkdir(marketCacheDir(), { recursive: true })
+  await fs.writeFile(file, JSON.stringify(parsed), 'utf8')
+  return { raw: parsed, url: finalUrl || String(url), cached: false }
+}
+
 handle('market:list', async () => {
   const root = store.dataRoot()
   const { index, source, file, error } = pluginMarket.readIndex(root)
+  const parts = [{ items: index.items, sourceUrl: source === 'local' ? String(file || '') : 'builtin', name: index.name }]
+  const errors = []
+  const sources = marketSourceList()
+  for (const url of sources) {
+    try {
+      const got = await fetchMarketIndex(url)
+      const norm = pluginMarket.normalizeIndex(got.raw)
+      parts.push({ items: norm.items, sourceUrl: url, name: norm.name, updated: norm.updated })
+    } catch (e) {
+      errors.push(`${url}：${String(e?.message || e).slice(0, 120)}`)
+    }
+  }
+  const merged = pluginMarket.mergeIndexes(parts)
   const installed = plugins.listPlugins(root, '')
+  const appVer = app.getVersion()
+  const items = pluginMarket.mergeInstalled(merged, installed).map((it) => {
+    // 外部宿主的产物已经能装了（tool 走兼容层；node/ext 装得进、配得了）。
+    // 所以不再有「仅目录」—— 只剩「装了以后能跑多远」的差别：node/ext 的界面本体
+    // 要对方的运行时（Vue + 节点图 / 编辑器扩展点），用 needsRuntime 标出来。
+    const foreign = false
+    const needsRuntime = Boolean(it.engine && it.engine !== 'manju' && (it.type === 'node' || it.type === 'ext'))
+    // minApp：版本不够就别给装 —— 装上一个依赖新接口的插件，下一次打开那一页就白屏
+    let incompatible = ''
+    if (!foreign && it.minApp) {
+      try {
+        if (plugins.semverOrder(appVer, it.minApp) < 0) incompatible = `要 ${it.minApp} 或更新的版本（现在是 ${appVer}）`
+      } catch { /* 版本号比较不了就当兼容 */ }
+    }
+    return { ...it, foreign, needsRuntime, incompatible }
+  })
   return {
     source,
     file,
-    error,
+    error: [error, ...errors].filter(Boolean).join('；'),
+    appVersion: appVer,
     name: index.name,
     updated: index.updated,
-    items: pluginMarket.mergeInstalled(index.items, installed),
-    types: pluginMarket.typesIn(index.items),
+    sources,
+    items,
+    types: pluginMarket.typesIn(items),
   }
+})
+
+/** 订阅清单的增删（数据源列表，不是索引内容本身）。 */
+handle('market:sources', async () => ({ list: marketSourceList() }))
+handle('market:sourcesAdd', async (url) => {
+  const u = String(url || '').trim()
+  if (!/^https?:\/\//i.test(u)) throw new Error('索引地址要是 http(s) 开头的直链')
+  const list = marketSourceList()
+  if (list.includes(u)) return { list }
+  list.push(u)
+  store.patchConfig({ dev: { marketSources: list } })
+  return { list }
+})
+handle('market:sourcesRemove', async (url) => {
+  const u = String(url || '').trim()
+  const list = marketSourceList().filter((x) => x !== u)
+  store.patchConfig({ dev: { marketSources: list } })
+  // 顺手把它的缓存删掉：下次再加回来时拿的是最新那份
+  try {
+    const key = crypto.createHash('sha1').update(u).digest('hex')
+    await fs.unlink(path.join(marketCacheDir(), `${key}.json`))
+  } catch { /* 没有缓存 */ }
+  return { list }
 })
 /** 换一份索引：传 raw（JSON 对象/字符串）或 url（http(s) 直链去拉）。 */
 handle('market:setIndex', async (opts = {}) => {
   const root = store.dataRoot()
   let raw = opts.raw
   if (!raw && opts.url) {
-    const { buf, finalUrl } = await downloadPlugin(opts.url, plugins.MAX_PROVIDER)
-    raw = buf.toString('utf8')
-    const saved = pluginMarket.saveIndex(root, raw)
+    // GitHub Pages 的 CDN 会在切换边缘节点时把旧索引再喂回来（实测：刚发布完
+    // 拉到的是 58 条的旧版，隔几分钟才 59 条）。加个一次性参数绕过缓存，
+    // 否则用户点「拉取索引」会以为没更新成功。
+    const bust = `cb=${Date.now()}`
+    const fetchUrl = `${opts.url}${String(opts.url).includes('?') ? '&' : '?'}${bust}`
+    const { buf, finalUrl } = await downloadPlugin(fetchUrl, plugins.MAX_PROVIDER)
+    // 必须先 parse 再 save：saveIndex 收的是对象，直接把字符串丢进去会被
+    // normalizeIndex 当成「不是对象」→ 存下一份空索引（踩过：界面显示 0 条）
+    let parsed
+    try { parsed = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')) } catch (e) { throw new Error(`索引不是合法 JSON：${e?.message || e}`) }
+    const saved = pluginMarket.saveIndex(root, parsed)
     return { ...saved, from: finalUrl }
   }
   if (typeof raw === 'string') {
     let parsed
-    try { parsed = JSON.parse(raw) } catch (e) { throw new Error(`索引不是合法 JSON：${e?.message || e}`) }
+    try { parsed = JSON.parse(String(raw).replace(/^\uFEFF/, '')) } catch (e) { throw new Error(`索引不是合法 JSON：${e?.message || e}`) }
     raw = parsed
   }
   if (!raw) throw new Error('没给索引内容')
@@ -5180,9 +5352,29 @@ handle('market:reset', async () => pluginMarket.resetIndex(store.dataRoot()))
  */
 handle('market:install', async (id, opts = {}) => {
   const root = store.dataRoot()
-  const { index } = pluginMarket.readIndex(root)
-  const it = pluginMarket.findItem(index.items, String(id || ''))
-  if (!it) throw new Error(`索引里没有这一条：${id}`)
+  const want = String(id || '')
+  // 先看本地那份索引，再翻订阅源 —— 装的时候不能只认主索引，
+  // 否则「从订阅源看到的插件」点安装会报「索引里没有这一条」。
+  let it = pluginMarket.findItem(pluginMarket.readIndex(root).index.items, want)
+  const tried = []
+  if (!it) {
+    for (const url of marketSourceList()) {
+      try {
+        const got = await fetchMarketIndex(url)
+        const norm = pluginMarket.normalizeIndex(got.raw)
+        it = pluginMarket.findItem(norm.items, want)
+        if (it) break
+      } catch (e) {
+        tried.push(`${url}：${String(e?.message || e).slice(0, 80)}`)
+      }
+    }
+  }
+  if (!it) throw new Error(`索引里没有这一条：${id}${tried.length ? `（订阅源读不动：${tried.join('；')}）` : ''}`)
+  // 工具插件有兼容层（换 import 协议 + createTools 适配），可以真装；节点/扩展仍然是外部格式。
+  const compatInstallable = true // 2026-12-06：三类外部格式都能装（节点/扩展装进来后由宿主侧适配）
+  if (it.engine && it.engine !== 'manju' && !compatInstallable) {
+    throw new Error(`「${it.displayName || it.name}」是外部宿主格式的原生插件，当前宿主装不了 —— 留在市场里是当参考目录`)
+  }
   const force = Boolean(opts.force)
   let buf = null
   let fileName = ''
@@ -5198,12 +5390,24 @@ handle('market:install', async (id, opts = {}) => {
     fileName = decodeURIComponent(path.basename(new URL(got.finalUrl).pathname || ''))
     if (!fileName) throw new Error('地址里看不出文件名，换成直链再试')
   }
+  // 外部格式的工具插件，文件名主干未必等于元数据 name —— 按 name 落盘，否则装好调不动。
+  if (it.type === 'tool') fileName = plugins.fileNameForTool(fileName, Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || ''))
+  // 索引里给了 sha256 就必须对上：下载到半截、CDN 回错源、索引被改，都在这里拦住。
+  // 放在分支之前 —— zip（skill / agent 包）同样要校验，别只保护单文件。
+  let verified = false
+  if (it.sha256) {
+    const got = crypto.createHash('sha256').update(buf).digest('hex')
+    if (got !== it.sha256) {
+      throw new Error(`文件校验失败：索引里的 sha256 是 ${it.sha256.slice(0, 12)}…，下回来的是 ${got.slice(0, 12)}…。多半是地址指向了别的版本，先点「刷新」再试。`)
+    }
+    verified = true
+  }
   if (/\.zip$/i.test(fileName)) {
     const out = plugins.installZip(root, it.type, buf, { force, fallbackName: fileName.replace(/\.zip$/i, '') })
-    return { ...out, from: it.file || it.url, bytes: buf.length }
+    return { ...out, from: it.file || it.url, bytes: buf.length, verified }
   }
   const out = plugins.installFile(root, it.type, fileName, buf.toString('utf8'), { force })
-  return { ...out, from: it.file || it.url, bytes: buf.length }
+  return { ...out, from: it.file || it.url, bytes: buf.length, verified }
 })
 
 // ---- Agent 预设：谁坐在导演旁边干活（设置页 · Agent 预设 + 右上角下拉共用） ----

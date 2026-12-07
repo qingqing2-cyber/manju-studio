@@ -189,11 +189,10 @@
 <div id="titlebar" class="titlebar nm-titlebar">
   <span class="tb-brand-mark" aria-hidden="true" data-logo="20"></span>
   <span class="tb-name">许愿台</span>
-  <span class="tb-sub" id="tb-sub">小说模式</span>
-
-  <span class="tb-spacer"></span>
 
   <select id="proj-pick" class="nm-pick" title="换一本"></select>
+  <span class="tb-spacer"></span>
+
   <span id="save-state" class="nm-save" aria-live="polite"></span>
   <button id="btn-theme" class="btn ghost mini tb-icon" title="切深浅色">◐</button>
 </div>
@@ -295,6 +294,7 @@
         <div class="sub">
           <div class="sub-head">
             <span class="sub-title" id="th-count">线索</span>
+            <div class="bulk-acts" id="th-bulk"></div>
             <button id="btn-add-thread" class="btn ghost mini" title="手动加一条线（也可以从蓝图同步）">＋</button>
           </div>
           <div class="sub-list" id="th-list"></div>
@@ -316,7 +316,7 @@
     <section class="view" data-view="characters">
       <div class="split">
         <div class="sub">
-          <div class="sub-head"><span class="sub-title">角色</span></div>
+          <div class="sub-head"><span class="sub-title">角色</span><div class="bulk-acts" id="char-bulk"></div></div>
           <div class="sub-list" id="char-nav"></div>
           <div class="sub-foot"><button id="btn-add-char" class="btn ghost mini wide">＋ 新角色</button></div>
         </div>
@@ -331,8 +331,7 @@
     <section class="view" data-view="other">
       <div class="split">
         <div class="sub">
-          <div class="sub-head"><span class="sub-title">设定</span></div>
-          <div class="sub-list" id="other-nav"></div>
+          <div class="sub-head"><span class="sub-title">设定</span></div>          <div class="sub-list" id="other-nav"></div>
           <div class="sub-foot"><span class="hint-sm" id="other-count"></span></div>
         </div>
         <div class="vresizer" data-for="other"></div>
@@ -349,6 +348,7 @@
         <div class="sub">
           <div class="sub-head">
             <span class="sub-title" id="lib-count">资料库</span>
+            <div class="bulk-acts" id="lib-bulk"></div>
             <button id="btn-add-doc" class="btn ghost mini" title="粘贴一段文本进来">＋</button>
           </div>
           <div class="sub-list" id="lib-list"></div>
@@ -374,6 +374,8 @@
         <div class="sub" id="chapters-sub">
           <div class="sub-head">
             <span class="sub-title" id="ch-count">0 章</span>
+            <!-- 批量选择/全选/取消/删除（用户 m35089 第 5 张图）：纯图标，挤在章数右边 -->
+            <div class="bulk-acts" id="ch-bulk"></div>
             <button id="btn-add-chapter" class="btn ghost mini" title="在最后加一章">＋</button>
           </div>
           <div class="sub-list" id="ch-list"></div>
@@ -385,6 +387,7 @@
             <input id="ch-vol" class="ch-vol" type="number" min="1" step="1" title="这一章属于第几卷（改完会把文件夹搬到对应的「第N卷」下面）" />
             <input id="ch-name" class="ch-name" placeholder="章名" />
             <span id="ch-stat" class="ch-stat"></span>
+            <button id="btn-ch-save" class="btn ghost mini" title="把这一章立刻存盘（平时也会自动保存，Ctrl+S 也行）">保存</button>
             <button id="btn-ch-del" class="btn ghost mini" title="删掉这一章（正文文件一起删）">删章</button>
           </header>
           <textarea id="ch-text" class="ch-text" placeholder="从这里开始写…&#10;&#10;（自动保存。Ctrl+S 也可以。段落之间空一行。）"></textarea>
@@ -434,8 +437,16 @@
         </button>
         <div id="who-menu" class="who-menu" role="listbox" hidden></div>
       </div>
-      <button id="draft-target" class="btn ghost mini" data-target="commit" title="落库：它写的东西直接进正文/蓝图，立刻生效">落库</button>
-      <button id="agent-mode" class="btn ghost mini" data-mode="step" title="切换：每步问你 / 半自动 / 全自动">每步问我</button>
+      <!-- 落库/候选改成下拉（用户 m35308）：以前是按钮，点一下在两种之间翻，看不出还能选第三种。 -->
+      <select id="draft-target" class="agent-mode-sel nm-mini-sel" title="落库：它写的东西直接进正文/蓝图；候选：只给你看，点「采用」才写进去">
+        <option value="commit">落库</option>
+        <option value="candidate">候选</option>
+      </select>
+      <select id="agent-mode" class="agent-mode-sel nm-mini-sel" title="每步问我 / 半自动 / 全自动">
+        <option value="step">每步问我</option>
+        <option value="auto">半自动</option>
+        <option value="full">全自动</option>
+      </select>
       <button id="btn-agent-reset" class="btn ghost mini" title="清掉这个项目的对话记录">重置</button>
     </header>
 
@@ -455,16 +466,6 @@
       </div>
     </div>
 
-    <!-- 常驻过程条：挂在消息区外面，所以 renderMessages 整块重画也清不掉它。
-         主标签写「此刻在干什么」，右边走秒 —— 模型是非流式调用，两轮之间可能
-         静默一两分钟，一个还在动的秒数是唯一能证明它没死的动静。 -->
-    <div id="nm-tracebar" class="tracebar" hidden>
-      <i class="tracebar-dot"></i>
-      <span class="tracebar-main"></span>
-      <span class="tracebar-time"></span>
-      <span class="tracebar-sum" hidden></span>
-      <span class="tracebar-stall" hidden></span>
-    </div>
 
     <div class="composer">
       <textarea id="input" rows="3" placeholder="跟小说家说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
@@ -481,6 +482,8 @@
         <button id="btn-clear-chat" class="btn ghost accent-fill" title="删掉对话记录，正文与章节一个都不动">删记录</button>
         <!-- 暂停：只在真在跑的时候出现。掐掉正在等的那次模型请求，已经写好的正文一个字不动 -->
         <button id="btn-stop" class="btn danger" type="button" title="停下这一轮。已经写好的正文留着，不会撤回去" hidden>暂停</button>
+        <!-- 暂停：直接掐掉正在跑的这一轮（用户 m35548）。空闲时灰着但不藏，否则人会以为没这个功能。 -->
+        <button id="btn-pause" class="btn ghost" type="button" title="暂停：掐掉正在跑的这一轮，已经写进正文的字一个都不动">暂停</button>
         <button id="btn-send" class="btn primary accent-fill">交给小说家</button>
       </div>
     </div>
@@ -674,7 +677,27 @@
     </div>
     <label style="margin-top:12px">书名<input id="imp-title" type="text" placeholder="默认取文件名" /></label>
     <label>作者名（可留空）<input id="imp-author" type="text" placeholder="笔名，显示在书架上" /></label>
+    <!-- 放在哪儿（2026-12-07 用户 m06388）：导入和「新开一本」是同一件事的两种起点，
+         位置选择也该一样 —— 留空 = userdata/projects/<id>，选了就把整本书落在那个文件夹里。
+         复用 .root-row（与上面 #modal-book 那行同一套样式）。 -->
+    <label>放在哪儿
+      <span class="root-row">
+        <input id="imp-root-input" placeholder="留空 = 默认位置（软件数据目录里）" readonly />
+        <button id="btn-imp-root" class="btn ghost" type="button">选择…</button>
+        <button id="btn-imp-root-clear" class="btn ghost" type="button" title="改回默认位置" hidden>默认</button>
+      </span>
+    </label>
     <div class="modal-actions">
+      <!-- 导入进度（用户 m34871）：建书 / 补章纲 / 抽角色三段。以前这段几十秒没有任何反馈，
+           看起来像卡死；进度条摆在按钮左边，跑完自动收。 -->
+      <div id="imp-progress" class="imp-progress" hidden>
+        <div class="imp-prog-head">
+          <span id="imp-prog-stage">准备中…</span>
+          <span id="imp-prog-time" class="imp-prog-time"></span>
+        </div>
+        <div class="imp-prog-track"><i id="imp-prog-bar"></i></div>
+        <div id="imp-prog-note" class="imp-prog-note"></div>
+      </div>
       <button id="btn-imp-cancel" class="btn ghost" type="button">算了</button>
       <button id="btn-imp-ok" class="btn primary" type="button" disabled>建这本书</button>
     </div>
@@ -1235,9 +1258,9 @@
         </div>
         <p class="hint" style="margin:0 0 10px">
           市场是<b>索引驱动</b>的：一份 JSON 列着有哪些插件、各自的类型和下载地址。
-          索引默认用内置那份（<code>market/</code> 下两个真能装的示例）；
-          换成你自己的索引，就填一个 JSON 地址，或者直接把 JSON 粘进来。
-          <b>已装的不在这里列</b> —— 去左边「插件」那一页看已装清单、改设置、卸载。
+          可以挂多个<b>订阅源</b>（下面那排），也能直接填一份索引地址或把 JSON 粘进来。
+          条目带 <code>sha256</code> 的会在安装前核对；带 <code>minApp</code> 的版本不够会拦下。
+          已装的在「已装」页签里看，改设置/卸载去左边「插件」那一页。
         </p>
         <div class="row plugin-install-row">
           <input id="market-index-url" class="text-input grow" type="text" placeholder="https://example.com/market.json" spellcheck="false" />
@@ -1479,20 +1502,7 @@
           <button id="btn-reset-wizard" class="btn ghost mini" type="button">重置引导标记</button>
         </div>
 
-        <div class="sw-row">
-          <div class="sw-text"><b>更新说明</b><span>看这一版改了什么。</span></div>
-          <button id="btn-show-changelog" class="btn ghost mini" type="button">查看更新说明</button>
-        </div>
-
-        <div class="sw-row">
-          <div class="sw-text"><b>供应商开发工具</b><span>新建一个自定义供应商通道（协议 / 地址 / Key）。</span></div>
-          <button id="btn-dev-provider" class="btn ghost mini" type="button">开发供应商</button>
-        </div>
-
-        <div class="sw-row">
-          <div class="sw-text"><b>Agent 系统提示词</b><span>看并改制作 Agent 的默认系统提示。</span></div>
-          <button id="btn-dev-agent-prompt" class="btn ghost mini" type="button">编辑提示词</button>
-        </div>
+        <!-- 2026-12-06 按用户要求去掉「更新说明」一行。 -->
 
         <h3 style="margin-top:20px">自定义更新源</h3>
         <p class="hint" style="margin:0 0 8px">留空则用内置地址。改完下次启动检查更新时生效。</p>
@@ -1501,27 +1511,10 @@
           <button id="btn-save-update-source" class="btn ghost mini" type="button">保存</button>
         </div>
 
-        <h3 style="margin-top:20px">手动安装插件</h3>
-        <p class="hint" style="margin:0 0 8px">
-          节点是 <code>.umd.js</code> 单文件。装进 <code>userdata/nodes/</code>，重启后在画布节点菜单里出现。
-        </p>
-        <div class="inline-row" style="margin-bottom:8px">
-          <select id="cfg-node-target" class="mini-select" style="flex:none;width:190px">
-            <option value="board">画布节点</option>
-            <option value="provider">供应商通道</option>
-            <option value="skill">Skill</option>
-          </select>
-          <button id="btn-pick-node-file" class="btn ghost mini" type="button">选择本地节点文件</button>
-          <span id="node-install-status" class="hint"></span>
-        </div>
-        <div class="inline-row">
-          <input id="cfg-node-url" placeholder="https://example.com/imageNode.umd.js" />
-          <button id="btn-install-node-url" class="btn ghost mini" type="button">从 URL 安装</button>
-        </div>
-        <label class="row" style="margin-top:10px">
-          <input type="checkbox" id="cfg-force-install" style="width:auto;margin-right:6px" />
-          <span class="hint" style="margin:0">强制安装（允许覆盖同版本或降级）</span>
-        </label>
+        <!-- 2026-12-06 移除「手动安装插件」（与短剧模式同一个理由）：
+             它落到 userdata/nodes/，插件页读的是 userdata/plugins/<type>/，
+             画布也不消费 manjuNodes 导出 —— 装了不会出现在任何菜单里。
+             装插件请用「插件」那一页。 -->
 
         <h3 style="margin-top:20px">浏览器持久缓存</h3>
         <p class="hint" style="margin:0 0 8px">

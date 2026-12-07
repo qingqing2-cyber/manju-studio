@@ -1,7 +1,7 @@
 /**
- * 内置 Toonflow 能力（本地离线版）单测 —— 先红后绿。
+ * 内置参考实现能力（本地离线版）单测 —— 先红后绿。
  *
- * 用户 m04169：「不能直接把 Toonflow 的工具读画布、跑节点工作流、取方法论资源
+ * 用户 m04169：「不能直接把参考实现的工具读画布、跑节点工作流、取方法论资源
  * 都直接融合到我的软件里吗，还要借用」。这里验的就是「不借用、真内置」：
  *
  *   ① describe / readCanvas / runWorkflow / listMethods / readMethod 五项能力
@@ -63,7 +63,7 @@ function fixture() {
   }
 }
 
-test('[1] describe：列五项只读能力，全离线、不依赖外部 Toonflow', () => {
+test('[1] describe：列五项只读能力，全离线、不依赖外部参考实现', () => {
   const r = tfl.describe()
   assertOffline(r, 'describe')
   assert.ok(Array.isArray(r.capabilities) && r.capabilities.length >= 4)

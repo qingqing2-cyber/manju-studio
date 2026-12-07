@@ -1,8 +1,8 @@
 /**
  * 关节人偶：16 个刚性关节 + 椭圆截面体块。
  *
- * 直接搬自 Toonflow 的 director3dNode/mannequin.ts，逻辑零改动——它本身不依赖
- * Toonflow 任何东西，只用到 three 的 BufferGeometry / Float32BufferAttribute /
+ * 直接搬自参考实现的 director3dNode/mannequin.ts，逻辑零改动——它本身不依赖
+ * 参考实现任何东西，只用到 three 的 BufferGeometry / Float32BufferAttribute /
  * Group / Mesh / MeshStandardMaterial，所以可以原样拿过来。
  *
  * 规格：单位为米，脚底在 y=0；面向 +Z，自身左侧为 +X。关节零旋转即自然下垂站姿。

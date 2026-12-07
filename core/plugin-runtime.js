@@ -19,7 +19,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { pluginsRoot, listPlugins, readMeta, META_TAG, readPluginConfig } from './plugins.js'
+import { pluginsRoot, listPlugins, readMetaAny, readPluginConfig } from './plugins.js'
+import { prepareExternalModule, adaptExternalTool } from './compat/external-plugin.js'
 
 /** 单次调用上限。插件里写了死循环不该把整个 Agent 拖住。 */
 const CALL_TIMEOUT_MS = 15000
@@ -106,35 +107,56 @@ export async function loadToolPlugin(dataRoot, name) {
   let entry = CACHE.get(abs)
   if (!entry || entry.stamp !== stamp) {
     const src = fs.readFileSync(abs, 'utf8')
-    const meta = readMeta(src, META_TAG.tool)
+    const { meta, external } = readMetaAny(src, 'tool')
     // ?v= 让 ESM 缓存失效。只用时间戳，不用随机数 —— 否则同一个文件改一次就多一份模块常驻。
-    const url = `${pathToFileURL(abs).href}?v=${encodeURIComponent(stamp)}`
+    const suffix = `?v=${encodeURIComponent(stamp)}`
     let mod
+    let url = `${pathToFileURL(abs).href}${suffix}`
     try {
+      // 外部格式的产物里有 `from "toonflow:tool-zod"` 这种自定义协议，Node 不认。
+      // 改成指向本仓库垫片的缓存副本再 import（原文件不动，卸载后缓存自然失效）。
+      if (external) {
+        const prepared = await prepareExternalModule(abs, path.join(String(dataRoot || ''), 'cache'), suffix)
+        url = prepared.url
+      }
       mod = await import(url)
     } catch (e) {
       throw new Error(`插件「${fileName}」加载失败：${e?.message || e}`)
     }
-    entry = { stamp, url, mod, meta }
+    entry = { stamp, url, mod, meta, external }
     CACHE.set(abs, entry)
   }
 
   const mod = entry.mod
-  const fn =
-    (typeof mod?.default === 'function' && mod.default) ||
-    (typeof mod?.run === 'function' && mod.run) ||
-    (typeof mod?.default?.run === 'function' && mod.default.run) ||
-    null
-  if (!fn) throw new Error(`插件「${fileName}」没有可调用的入口（要 export default { run } 或 export function run）`)
-
   let config = {}
   try {
     config = readPluginConfig(dataRoot, 'tool', fileName).values || {}
   } catch {
     config = {}
   }
+  let fn =
+    (typeof mod?.default === 'function' && mod.default) ||
+    (typeof mod?.run === 'function' && mod.run) ||
+    (typeof mod?.default?.run === 'function' && mod.default.run) ||
+    null
+  let compatTools = null
+  if (!fn && mod?.default?.createTools) {
+    // 外部宿主格式：{ validateConfig, createTools(ctx) } → 包成本宿主的 run(input, config)。
+    // 配置用元数据里的 configRules 默认值打底，再叠加用户填过的 —— 否则
+    // validateConfig 会因为「必填项是 undefined」在装载阶段就抛错，插件永远装不上。
+    const adapter = adaptExternalTool(mod, {
+      workspaceRoot: path.join(String(dataRoot || ''), 'workspace'),
+      config,
+      meta: entry.meta,
+    })
+    if (adapter) {
+      fn = adapter.run
+      compatTools = adapter.list()
+    }
+  }
+  if (!fn) throw new Error(`插件「${fileName}」没有可调用的入口（要 export default { run } 或 export function run）`)
 
-  return { fileName, meta: entry.meta, mod, run: fn, config }
+  return { fileName, meta: entry.meta, mod, run: fn, config, external: Boolean(entry.external), tools: compatTools }
 }
 
 /**
@@ -152,7 +174,8 @@ export async function callToolPlugin(dataRoot, name, args = {}) {
   const p = await loadToolPlugin(dataRoot, name)
   const declared = p.meta?.params && typeof p.meta.params === 'object' ? Object.keys(p.meta.params) : []
   const a = args && typeof args === 'object' ? args : {}
-  const input = declared.length ? a : String(a.input ?? a.text ?? a.value ?? '')
+  // 外部格式一律收对象参数（它们的 execute 第二参数就是那个对象，没有「字符串入参」这回事）
+  const input = p.external ? a : declared.length ? a : String(a.input ?? a.text ?? a.value ?? '')
 
   let timer = null
   const timeout = new Promise((_, reject) => {

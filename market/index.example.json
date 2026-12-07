@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "name": "我的插件仓库",
+  "updated": "2026-12-06",
+  "items": [
+    {
+      "id": "my-hello-tool",
+      "type": "tool",
+      "name": "hello",
+      "displayName": "Hello 工具",
+      "version": "1.0.0",
+      "description": "一句话说明这个插件干什么。",
+      "author": "你的名字",
+      "homepage": "https://github.com/you/repo",
+      "tags": ["工具"],
+      "url": "https://raw.githubusercontent.com/you/repo/main/plugins/hello.tool.js"
+    },
+    {
+      "id": "my-node",
+      "type": "node",
+      "name": "imageNode",
+      "displayName": "画布节点示例",
+      "version": "0.1.0",
+      "description": "画布节点（.umd.js）。",
+      "author": "你的名字",
+      "tags": ["画布节点"],
+      "url": "https://raw.githubusercontent.com/you/repo/main/plugins/imageNode.umd.js"
+    },
+    {
+      "id": "my-skill-pack",
+      "type": "skill",
+      "name": "my-skill",
+      "displayName": "Skill 包",
+      "version": "1.0.0",
+      "description": "打成一个 zip 的 Skill（里面是 SKILL.md 或若干 .md）。",
+      "author": "你的名字",
+      "tags": ["Skill"],
+      "url": "https://raw.githubusercontent.com/you/repo/main/plugins/my-skill.zip"
+    }
+  ]
+}

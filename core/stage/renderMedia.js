@@ -1,7 +1,7 @@
 /**
  * 出片：把「场景 + 运镜 + 动画」渲成关键帧或一段 MP4。
  *
- * 搬自 Toonflow 的 director3dNode/renderMedia.ts，但视频那条路整条换掉了：
+ * 搬自参考实现的 director3dNode/renderMedia.ts，但视频那条路整条换掉了：
  * 它用 MediaRecorder 录实时画面（窗口一隐藏就停、耗时等于动画时长、有 100 MB
  * 上限），这里改成 encode.js 的逐帧编码。
  *

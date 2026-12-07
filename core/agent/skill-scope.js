@@ -120,7 +120,7 @@ const ALWAYS_COMMON_PREFIX = [/^cli-anything[-/]/, /^cli-hub-/, /^game-/, /^anya
 /** 短剧专用：分镜、运镜、镜头表、漫剧角色卡 —— 小说侧读到只会把小说写歪。 */
 const ALWAYS_DRAMA = [
   'story-short-generator', 'video-generate', 'h3-prompt-writing', 'comfyflash',
-  'toonflow-methods',
+  'methods-index',
   // 名字带 novel 但产物是短剧资产（大纲→剧本→分镜→美术）这一段
   'novel-outline', 'novel-script', 'novel-storyboard', 'novel-art',
   'novel-characters', 'novel-staging',

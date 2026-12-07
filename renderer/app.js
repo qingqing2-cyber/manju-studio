@@ -16,6 +16,7 @@ import { esc, svgAsImg } from './esc.js'
 import { sortProviders, sortLabels, sortLabelsBy, initialOf, pinyinInitial } from './sort.js'
 import { curFileOf, pickPending, makeCheckpoint, checkpointResume, ownedCheckpoint, RENDER_BATCH_KINDS } from './resume.js'
 import { mountBoard } from './board.js'
+import { createMarketView } from './market-ui.js'
 import { HOTKEY_DEFAULTS, resolveBindings } from './hotkeys.js'
 import { renderRich } from './rich.js'
 import { bindMemoryCat } from './memory-ui.js'
@@ -479,13 +480,18 @@ async function refreshProjects() {
 }
 
 function fillStyleSelects() {
-  const sel = $('#new-style')
-  sel.innerHTML = ''
-  for (const s of state.styles) {
-    const o = el('option')
-    o.value = s.id
-    o.textContent = s.label
-    sel.appendChild(o)
+  // 「新建项目」和「导入 TXT」两个弹层各有一个风格下拉，吃同一份清单 ——
+  // 哪个在页面上就填哪个（index.html 改版时少一个也不报错）。
+  for (const id of ['#new-style', '#in-style']) {
+    const sel = $(id)
+    if (!sel) continue
+    sel.innerHTML = ''
+    for (const s of state.styles) {
+      const o = el('option')
+      o.value = s.id
+      o.textContent = s.label
+      sel.appendChild(o)
+    }
   }
 }
 
@@ -6673,22 +6679,152 @@ async function runLinesForSelectedChapters() {
 
 // ---------------------------------------------------------------- 小说导入
 
+/**
+ * 导入 TXT（2026-12-07 重做，用户 m06500：「短剧模式的导入TXT也没有这个功能，
+ * 甚至什么都选不了」）。
+ *
+ * 以前：点一下 → 系统选文件框 → 选完**立刻**建项目。片名取文件名、画幅写死 9:16、
+ * 风格写死 cel、只能建在默认书库 —— 人一步都选不了，建错了只能删掉重来。
+ *
+ * 现在：选完文件先进弹窗（#modal-import-novel），把片名 / 画幅 / 风格 / 项目文件夹
+ * 摆出来让人过一眼，点「导入」才建。四个入口（书架竖栏、章节页工具栏、
+ * 欢迎卡、右键菜单）都走这一个函数，所以只改这一处。
+ *
+ * 默认值刻意沿用旧行为（竖屏 9:16 + 清单里第一个风格）：什么都不动直接点导入，
+ * 落出来的项目跟改造前一样，老用户不会突然发现画风变了。
+ * 画幅默认给竖屏是短剧的习惯，所以这里不像「新建项目」那样把第一个选项（16:9）当默认。
+ */
 async function importNovel() {
   if (state.busy) return
-  const pick = await api.pickNovel()
-  if (!pick.ok) return toast(pick.error, 'error')
-  if (pick.data?.canceled) return
+  const picked = await pickNovelFileForImport()
+  if (!picked) return
 
-  const r = await withProgress('novel', '导入小说', '正在读文件…', () => api.importNovel({ filePath: pick.data.filePath, aspectRatio: '9:16' }))
+  const opts = await askImportNovelOptions(picked)
+  // 取消 / 直接关掉弹窗：什么都没建，磁盘上不多任何东西
+  if (!opts) return
+
+  const r = await withProgress('novel', '导入小说', '正在读文件…', () => api.importNovel(opts))
   if (!r.ok) return toast(r.error, 'error')
   const info = r.data
   await refreshProjects()
   await openProject(info.projectId)
   switchTab('chapters')
-  toast(`导入完成：${info.chars} 字，切成 ${info.chapters.length} 章`)
+  // 位置要报出来：自选文件夹的人得当场确认书落在了哪，不然只能去资源管理器里翻
+  const where = info.root ? `，放在 ${info.root}` : ''
+  toast(`导入完成：${info.chars} 字，切成 ${info.chapters.length} 章${where}`)
 
   // 读完先给总梗概；章节卡等用户看过、改完再手动点「出章节卡」。
   await runNovelSummary()
+}
+
+/**
+ * 弹系统的「选一本 TXT」框。取消 / 出错返回 null。
+ *
+ * 选文件放在弹窗**之前**而不是弹窗里再点一次：弹窗里的片名要拿文件名当默认值，
+ * 先有文件才填得出来。所以流程是「选文件 → 看一眼选项 → 导入」，而不是
+ * 「开弹窗 → 选文件 → 导入」—— 少一步点击，也不用来回切窗口。
+ */
+async function pickNovelFileForImport() {
+  const pick = await api.pickNovel()
+  if (!pick.ok) {
+    toast(pick.error, 'error')
+    return null
+  }
+  if (pick.data?.canceled || !pick.data?.filePath) return null
+  return pick.data
+}
+
+/**
+ * 导入前的确认弹窗：片名 / 画幅 / 风格 / 项目文件夹。
+ * 返回给 api.importNovel 的参数；取消返回 null。
+ *
+ * 不像小说模式那样先预览切章：短剧这边导入完就能在章节页看到章卡、重新切章也是
+ * 一个按钮的事，所以这里不挡一道预览，建错了重切的代价很小。
+ */
+function askImportNovelOptions(picked) {
+  return new Promise((resolve) => {
+    const modal = $('#modal-import-novel')
+    // 页面上没有这个弹层（旧版 index.html）：退回旧行为，直接按默认值建。
+    // 这是兜底，不是正常路径 —— 正常路径弹层一定在。
+    if (!modal) {
+      resolve({ filePath: picked.filePath, aspectRatio: '9:16' })
+      return
+    }
+    let done = false
+    const fileName = String(picked.filePath || '').split(/[\\/]/).pop() || ''
+    const fileIn = $('#in-file')
+    const titleIn = $('#in-title')
+    const aspectIn = $('#in-aspect')
+    const styleIn = $('#in-style')
+    const rootIn = $('#in-root')
+    const goBtn = $('#btn-in-go')
+
+    const finish = (v) => {
+      if (done) return
+      done = true
+      modal.classList.remove('show')
+      modal.onclick = null
+      $('#btn-in-pick').onclick = null
+      $('#btn-in-root').onclick = null
+      $('#btn-in-root-clear').onclick = null
+      $('#btn-in-cancel').onclick = null
+      goBtn.onclick = null
+      resolve(v)
+    }
+
+    // ---- 默认值：全按旧行为来（见 importNovel 的注释）----
+    fileIn.value = fileName
+    titleIn.value = '' // 留空 = 后端取文件名； placeholder 里写着
+    aspectIn.value = '9:16'
+    // 风格：清单里有 cel 就选 cel（旧行为），没有就用清单的第一个
+    styleIn.value = state.styles.some((s) => s.id === 'cel') ? 'cel' : (state.styles[0]?.id ?? '')
+    if (styleIn.value === '' && styleIn.options.length) styleIn.selectedIndex = 0
+    // 上一次选的文件夹是上一本书的，不该带进这一本（与「新建项目」同一个理由）
+    rootIn.value = ''
+    // 「默认」按钮跟着一起收起来：上一次选过文件夹再取消的话，它会一直亮着
+    $('#btn-in-root-clear').hidden = true
+    goBtn.disabled = false
+
+    $('#btn-in-pick').onclick = async () => {
+      const again = await pickNovelFileForImport()
+      if (!again || done) return
+      picked.filePath = again.filePath
+      fileIn.value = String(again.filePath || '').split(/[\\/]/).pop() || ''
+      // 换了文件，片名框里如果还是空的就继续留空（后端会取新文件名）
+    }
+
+    $('#btn-in-root').onclick = async () => {
+      const r = await api.pickProjectRoot({ title: '选一个文件夹放这个项目的资产' })
+      if (!r.ok) return toast(r.error, 'error')
+      if (r.data.canceled) return
+      rootIn.value = r.data.dir || ''
+      $('#btn-in-root-clear').hidden = !rootIn.value
+    }
+    $('#btn-in-root-clear').onclick = () => {
+      rootIn.value = ''
+      $('#btn-in-root-clear').hidden = true
+    }
+
+    goBtn.onclick = () => {
+      finish({
+        filePath: picked.filePath,
+        // 片名留空就不传：后端按文件名起，不会建出一个叫「未命名」的项目
+        ...(titleIn.value.trim() ? { title: titleIn.value.trim() } : {}),
+        aspectRatio: aspectIn.value,
+        // 风格清单是空的（配置没读到）就不传，后端用它自己的默认值
+        ...(styleIn.value ? { style: styleIn.value } : {}),
+        // 用户自选的文件夹；留空 = 默认位置 userdata/projects/<id>
+        root: rootIn.value.trim(),
+      })
+    }
+
+    $('#btn-in-cancel').onclick = () => finish(null)
+    // 点弹窗外面 = 取消（和 #modal-provider 一样）
+    modal.onclick = (e) => { if (e.target === modal) finish(null) }
+
+    modal.classList.add('show')
+    titleIn.focus()
+  })
 }
 
 /**
@@ -9363,7 +9499,8 @@ async function openStyleManager(opts = {}) {
       }
     }
 
-    const liveBuiltins = builtins.filter((s) => !removed.has(s.id) && !purged.has(s.id))    list.appendChild(el('p', 'form-h', `可用风格（${liveBuiltins.length + Object.keys(added).length}）`))
+    const liveBuiltins = builtins.filter((s) => !removed.has(s.id) && !purged.has(s.id))
+    list.appendChild(el('p', 'form-h', `可用风格（${liveBuiltins.length + Object.keys(added).length}）`))
     for (const b of liveBuiltins) {
       list.appendChild(styleItem(b.id, full(b.id, b), false, { remove: () => { removed.add(b.id); render(); persist({ quiet: true }) } }))
     }
@@ -10877,6 +11014,12 @@ async function withProgress(kind, title, begin, fn, onMsg, resumeOpts) {
     }
     return r
   } catch (e) {
+    // 2026-12-07：中途被硬取消（signal.abort）时 IPC 会直接 reject，走不到上面那段。
+    // 那不是失败 —— 别钉红条，清掉任务栏就行。
+    if (state.task?.canceled || /已取消|AbortError|aborted/i.test(String(e?.message || e))) {
+      toast('已取消', 'info')
+      return { ok: false, canceled: true, error: '已取消' }
+    }
     if (isQuotaException(e)) {
       const rerun = resumeOpts ? () => resumeOpts.fn() : () => withProgress(kind, title, begin, fn, onMsg, resumeOpts)
       pauseTask(quotaNote(e?.message || e), rerun, resumeOpts ? { type: resumeOpts.type, ids: resumeOpts.ids || [], data: resumeOpts.data ?? null } : null)
@@ -11597,7 +11740,7 @@ function renderWizard() {
       body.appendChild(el('p', 'wz-note', `${llmP.label} 不需要 Key（本地模型）。`))
     } else {
       const inp = el('input')
-      inp.id = 'wz-llm-key'
+      inp.id = 'wz-llm-key'; inp.className = 'key-mask'
       inp.type = 'password'
       inp.placeholder = llmP.apiKey ? '已经填过了，留空不改' : '粘贴 API Key，例如 sk-…'
       inp.value = d.llmKey
@@ -11617,7 +11760,7 @@ function renderWizard() {
         + '纯文生图的老模型只能各画各的，三张容易对不上脸。'))
     } else {
       const inp = el('input')
-      inp.id = 'wz-image-key'
+      inp.id = 'wz-image-key'; inp.className = 'key-mask'
       inp.type = 'password'
       inp.placeholder = imgP.apiKey ? '已经填过了，留空不改' : '粘贴 API Key'
       inp.value = d.imageKey
@@ -11641,7 +11784,7 @@ function renderWizard() {
     body.appendChild(el('p', 'wz-note', 'edge-tts 是本地免费的，不用填 Key，先把链路跑通就用它。'))
   } else {
     const inp = el('input')
-    inp.id = 'wz-tts-key'
+    inp.id = 'wz-tts-key'; inp.className = 'key-mask'
     inp.type = 'password'
     inp.placeholder = tp.apiKey ? '已经填过了，留空不改' : '粘贴 API Key'
     inp.value = d.ttsKey
@@ -12381,7 +12524,7 @@ async function sendNow(text) {
 // ==================================================================== 设置
 
 /**
- * 设置页里「照 Toonflow 补的那十类」的事件绑定。
+ * 设置页里「照参考实现补的那十类」的事件绑定。
  *
  * 为什么单独一个函数：bindSettings() 已经两百多行、全是通道输入框；
  * 这些新控件全是「改一下就落盘」，和「保存设置」那条链路无关，混在一起会看不清。
@@ -12747,15 +12890,6 @@ function bindSettingsAdvanced() {
       const v = ($('#cfg-update-source')?.value || '').trim()
       if (v && !/^https?:\/\//i.test(v)) return toast('要填 http(s) 地址，留空表示用内置源', 'warn')
       patchCfg({ dev: { updateSource: v } }, '更新源')
-    }
-  }
-
-  const dshSave = $('#btn-save-dsh-web-url')
-  if (dshSave) {
-    dshSave.onclick = () => {
-      const v = ($('#cfg-dsh-web-url')?.value || '').trim()
-      if (v && !/^https?:\/\//i.test(v)) return toast('要填 http(s) 地址，留空表示用内置默认端口', 'warn')
-      patchCfg({ dev: { dshWebUrl: v } }, 'DSH 地址')
     }
   }
 
@@ -15496,7 +15630,7 @@ async function renderOverview() {
 }
 
 /**
- * 账号型免费渠道：复用 Our Free Model 里已登录的账号。
+ * 账号型免费渠道：复用本机已登录的账号（四家都在本软件里登录）。
  * 「能聊天」和「只能查额度」是两件事，界面上必须分开说，
  * 否则用户会以为 TRAE 也能直接拿来写剧本。
  */
@@ -15554,9 +15688,9 @@ async function renderAccountChannels() {
       let val
       if (!c.accountCount && !c.supported) {
         // Qoder 这种没登录也做不到的，直接说原因
-        val = el('span', 'quota-value bad', c.canQuota ? '还没登录（去 Our Free Model 登录）' : (c.note || '做不到'))
+        val = el('span', 'quota-value bad', c.canQuota ? '还没登录（点「添加账号」登录）' : (c.note || '做不到'))
       } else if (!c.accountCount) {
-        val = el('span', 'quota-value bad', c.error ? '读不到登录态（见上面的原因）' : '还没登录（去 Our Free Model 登录）')
+        val = el('span', 'quota-value bad', c.error ? '读不到登录态（见上面的原因）' : '还没登录（点「添加账号」登录）')
       } else {
         val = el('span', 'quota-value', `${c.accountCount} 个账号 · 查额中…`)
       }
@@ -15690,7 +15824,7 @@ async function renderAccountChannels() {
       }
       list.appendChild(row)
     }
-    if (hint) hint.textContent = `${(r.data || []).length} 家 · 读的是 Our Free Model 的登录态`
+    if (hint) hint.textContent = `${(r.data || []).length} 家 · 读的是本机登录态`
     // 摘要里顺手报「能聊天」的家数 —— 收起时这才是真正关心的那个数
     const chatty = (r.data || []).filter((c) => c.canChat && c.accountCount).length
     const sum = $('#fold-sum-acct')
@@ -15725,15 +15859,11 @@ function explainAddAccount(label = '') {
   const box = el('div', 'modal show')
   const inner = el('div', 'modal-box ask-box')
   inner.appendChild(el('h4', 'form-h', label ? `添加 ${label} 账号` : '添加账号'))
-  inner.appendChild(el('p', 'muted', 'Loomy / Raccoon / TRAE / MiniMax 这四家的登录是在 Our Free Model 里做的，本软件没有它们的登录接口，没法代你登录。'))
-  inner.appendChild(el('p', 'muted', '做法：在 DSH 里打开 Our Free Model 的账号页登录一次，回到这里点「刷新账号额度」，新账号就会自动出现。'))
+  inner.appendChild(el('p', 'muted', 'Loomy / Raccoon / TRAE / MiniMax 这四家都能在本软件里直接登录（在账号列表里点「添加账号」）。'))
+  inner.appendChild(el('p', 'muted', '这家暂时没有登记登录流程；能在这里登录的是 Loomy / Raccoon / TRAE / MiniMax / WorkBuddy。'))
   inner.appendChild(el('p', 'muted', 'WorkBuddy 两版不一样——它们直接在下面这块里点「添加账号」登录，不用进 DSH。'))
   const acts = el('div', 'row')
-  const open = el('button', 'btn primary', '打开 DSH')
-  // 地址走主进程的配置（dev.dshWebUrl），不再写死端口 —— 见 main.js dshWebUrl()
-  open.onclick = () => api.dshOpenWeb().catch((e) => toast(friendly(e), 'error'))
-  acts.appendChild(open)
-  const ok = el('button', 'btn ghost', '知道了')
+    const ok = el('button', 'btn ghost', '知道了')
   ok.onclick = () => box.remove()
   acts.appendChild(ok)
   inner.appendChild(acts)
@@ -17958,43 +18088,199 @@ function usageList(title, rows, emptyText, wide) {
 }
 
 /** 趋势折线：纯 SVG，不引库 —— 一条折线不值得加一个依赖。 */
-function usageChart(hourly) {
-  if (!hourly.length) return `<div class="usage-block"><div class="usage-block-head"><span>趋势</span></div><div class="usage-empty">这个时间范围还没有调用记录</div></div>`
-  // 一个点连不成线，画出来是个三角形，反而像坏了 —— 直接说实话。
-  if (hourly.length < 2) {
-    return `<div class="usage-block"><div class="usage-block-head"><span>趋势</span><span class="usage-block-n">累计 ${fmtNum(hourly[0].total)}</span></div><div class="usage-empty">只有 1 个时间点，再跑几次就有趋势线了</div></div>`
-  }
+function usageChart(hourly, days = 0) {
   const W = 1000
-  const H = 180
-  const pad = 8
-  const max = Math.max(...hourly.map((h) => h.total), 1)
-  const n = hourly.length
-  const x = (i) => pad + (i * (W - pad * 2)) / (n - 1)
-  const y = (v) => H - pad - (v / max) * (H - pad * 2)
-  const pts = hourly.map((h, i) => `${x(i).toFixed(1)},${y(h.total).toFixed(1)}`).join(' ')
-  const area = `${pad},${H - pad} ${pts} ${(W - pad).toFixed(1)},${H - pad}`
-  const fmtT = (t) => {
-    const d = new Date(t)
-    return `${String(d.getHours()).padStart(2, '0')}:00`
+  const H = 200
+  const padY = 14
+  const DAY = 86400000
+  const num = (v) => {
+    const n = Number(v) || 0
+    if (n >= 1e9) return (n / 1e9).toFixed(n % 1e9 ? 1 : 0) + 'B'
+    if (n >= 1e6) return (n / 1e6).toFixed(n % 1e6 ? 1 : 0) + 'M'
+    if (n >= 1e3) return (n / 1e3).toFixed(n % 1e3 ? 1 : 0) + 'K'
+    return String(Math.round(n))
   }
-  // 三条水平参考线（1/3、2/3、满格），照 DSH 那张的观感
-  const grids = [1 / 3, 2 / 3, 1]
-    .map((f) => `<line x1="${pad}" y1="${y(max * f).toFixed(1)}" x2="${W - pad}" y2="${y(max * f).toFixed(1)}" class="usage-grid-line"></line>`)
+  const two = (x) => String(x).padStart(2, '0')
+  const head = (note) =>
+    `<div class="usage-block-head"><span>趋势</span><span class="usage-block-n">${note}</span></div>`
+  if (!hourly.length) {
+    return `<div class="usage-block usage-block-wide">${head('')}<div class="usage-empty">这个时间范围还没有调用记录</div></div>`
+  }
+
+  // 横轴按真实时间铺满整个范围；中间没有记录的那些桶补 0 ——
+  // 线要一直连下去，空闲时段贴着基线走（用户 m36365，照 DSH 的样子）。
+  const now = Date.now()
+  const startRaw = days > 0 ? now - days * DAY : hourly[0].t
+  const end = days > 0 ? now : hourly[hourly.length - 1].t
+  const bucket = days <= 1 ? 600000 : days <= 7 ? 3600000 : DAY
+  const start = Math.floor(startRaw / bucket) * bucket
+  const byT = new Map()
+  for (const h of hourly) {
+    const k = Math.floor(h.t / bucket) * bucket
+    byT.set(k, (byT.get(k) || 0) + h.total)
+  }
+  const series = []
+  for (let t = start; t <= end; t += bucket) series.push({ t, v: byT.get(t) || 0 })
+
+  const peak = Math.max(...series.map((s) => s.v), 1)
+  const pow = Math.pow(10, Math.floor(Math.log10(peak)))
+  const rate = peak / pow
+  const top = (rate <= 1 ? 1 : rate <= 2 ? 2 : rate <= 5 ? 5 : 10) * pow
+  const spanMs = Math.max(end - start, 1)
+  const x = (t) => Math.min(W, Math.max(0, ((t - start) / spanMs) * W))
+  const y = (v) => H - padY - (Math.min(v, top) / top) * (H - padY * 2)
+  const pts = series.map((s) => ({ t: s.t, v: s.v, x: x(s.t), y: y(s.v) }))
+
+  // Catmull-Rom → 三次贝塞尔（DSH 那种圆滑折线）
+  let line = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i]
+    const p1 = pts[i]
+    const p2 = pts[i + 1]
+    const p3 = pts[i + 2] || p2
+    const c1x = p1.x + (p2.x - p0.x) / 6
+    const c1y = p1.y + (p2.y - p0.y) / 6
+    const c2x = p2.x - (p3.x - p1.x) / 6
+    const c2y = p2.y - (p3.y - p1.y) / 6
+    line += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
+  }
+  const area = `${line} L ${pts[pts.length - 1].x.toFixed(1)} ${H} L ${pts[0].x.toFixed(1)} ${H} Z`
+
+  const ticks = [1, 2 / 3, 1 / 3, 0]
+  const grid = ticks
+    .map((f) => {
+      const yy = (H - padY - f * (H - padY * 2)).toFixed(1)
+      return `<line class="usage-grid-line" x1="0" y1="${yy}" x2="${W}" y2="${yy}"></line>`
+    })
     .join('')
-  return `<div class="usage-block">
-    <div class="usage-block-head"><span>趋势</span><span class="usage-block-n">峰值 ${fmtNum(max)}</span></div>
-    <svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-      ${grids}
-      <polygon points="${area}" class="usage-area"></polygon>
-      <polyline points="${pts}" class="usage-line"></polyline>
-    </svg>
-    <div class="usage-axis"><span>${fmtT(hourly[0].t)}</span><span>${fmtT(hourly[n - 1].t)}</span></div>
-  </div>`
+  const yaxis = ticks.map((f) => `<span>${num(top * f)}</span>`).join('')
+
+  const stamp = (t) => {
+    const d = new Date(t)
+    return days > 1 ? `${two(d.getMonth() + 1)}-${two(d.getDate())}` : `${two(d.getHours())}:${two(d.getMinutes())}`
+  }
+  const total = hourly.reduce((s, h) => s + h.total, 0)
+  const data = JSON.stringify(series.map((s) => ({ t: s.t, v: s.v })))
+
+  return `<div class="usage-block usage-block-wide">
+  <div class="usage-block-head"><span>趋势</span><span class="usage-block-n">峰值 ${num(peak)} · 累计 ${num(total)}</span></div>
+  <div class="usage-chart-body">
+    <div class="usage-yaxis">${yaxis}</div>
+    <div class="usage-plot" data-points='${data}' data-start="${start}" data-end="${end}">
+      <svg class="usage-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${grid}
+        <path class="usage-area" d="${area}"></path>
+        <path class="usage-line" d="${line}"></path>
+        <line class="usage-guide" x1="0" y1="0" x2="0" y2="${H}" style="display:none"></line>
+        <circle class="usage-hover-dot" r="5" style="display:none"></circle>
+      </svg>
+      <div class="usage-tip" hidden></div>
+    </div>
+  </div>
+  <div class="usage-xaxis"><span>${stamp(start)}</span><span>${stamp(start + spanMs / 2)}</span><span>${stamp(end)}</span></div>
+</div>`
 }
+
+/** 趋势图的悬停读数（用户 m36337）：跟着鼠标找最近的一个点，显示时间与 token。 */
+function attachUsageHover(root) {
+  if (!root) return
+  const plot = root.querySelector('.usage-plot')
+  if (!plot || plot.dataset.bound) return
+  plot.dataset.bound = '1'
+  const svg = plot.querySelector('svg')
+  const tip = plot.querySelector('.usage-tip')
+  const guide = plot.querySelector('.usage-guide')
+  const dot = plot.querySelector('.usage-hover-dot')
+  let pts = []
+  try {
+    pts = JSON.parse(plot.dataset.points || '[]')
+  } catch {
+    pts = []
+  }
+  if (!pts.length || !svg) return
+  const start = Number(plot.dataset.start) || 0
+  const end = Number(plot.dataset.end) || start + 1
+  const W = 1000
+  const H = 200
+  const padY = 14
+  const peak = Math.max(...pts.map((p) => p.v), 1)
+  const pow = Math.pow(10, Math.floor(Math.log10(peak)))
+  const rate = peak / pow
+  const top = (rate <= 1 ? 1 : rate <= 2 ? 2 : rate <= 5 ? 5 : 10) * pow
+  const yOf = (v) => H - padY - (Math.min(v, top) / top) * (H - padY * 2)
+  const fmt = (v) => {
+    const n = Number(v) || 0
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M'
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'
+    return String(Math.round(n))
+  }
+  const label = (t) => {
+    const d = new Date(t)
+    const two = (x) => String(x).padStart(2, '0')
+    return `${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
+  }
+
+  const move = (ev) => {
+    const r = plot.getBoundingClientRect()
+    const frac = Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(r.width, 1)))
+    const tAt = start + frac * (end - start)
+    let best = pts[0]
+    for (const p of pts) if (Math.abs(p.t - tAt) < Math.abs(best.t - tAt)) best = p
+    const xv = ((best.t - start) / Math.max(end - start, 1)) * W
+    const yv = yOf(best.v)
+    if (guide) {
+      guide.setAttribute('x1', xv.toFixed(1))
+      guide.setAttribute('x2', xv.toFixed(1))
+      guide.style.display = ''
+    }
+    if (dot) {
+      dot.setAttribute('cx', xv.toFixed(1))
+      dot.setAttribute('cy', yv.toFixed(1))
+      dot.style.display = ''
+    }
+    if (tip) {
+      tip.hidden = false
+      tip.innerHTML = `<b>${fmt(best.v)}</b><span>${label(best.t)}</span>`
+      const px = (xv / W) * r.width
+      tip.style.left = Math.min(Math.max(px, 60), r.width - 60) + 'px'
+      tip.style.top = '6px'
+    }
+  }
+  const leave = () => {
+    if (tip) tip.hidden = true
+    if (guide) guide.style.display = 'none'
+    if (dot) dot.style.display = 'none'
+  }
+  plot.addEventListener('mousemove', move)
+  plot.addEventListener('mouseleave', leave)
+}
+
+
+
 
 let usageBound = false
 
+
+// 用量页自己刷：Agent 跑完一轮，人不该还要回去点「刷新」。
+// 只在页面可见（宽高不为 0）且窗口在前台时刷，切走就安静。
+let usagePollTimer = null
+function ensureUsagePolling() {
+  if (usagePollTimer) return
+  usagePollTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible') return
+    const host = document.querySelector('#usage-cards')
+    if (!host || !host.isConnected) return
+    if (!host.getBoundingClientRect().width) return
+    renderUsagePage().catch(() => {})
+  }, 4000)
+}
+
+let usageRenderSeq = 0
+
 async function renderUsagePage() {
+  // 只让最后一次渲染写 DOM：轮询与「切范围」会同时进来，晚到的旧结果不能覆盖新结果。
+  const seq = ++usageRenderSeq
+  ensureUsagePolling()
   const cards = $('#usage-cards')
   if (!cards) return
   const rangeSel = $('#usage-range')
@@ -18031,6 +18317,7 @@ async function renderUsagePage() {
     cards.innerHTML = `<div class="usage-empty">读不到用量数据：${esc(String(e?.message || e))}</div>`
     return
   }
+  if (seq !== usageRenderSeq) return
   if (!sum || !sum.totals) return
 
   const t = sum.totals
@@ -18065,7 +18352,9 @@ async function renderUsagePage() {
     /* 下拉填不上就保持原样 */
   }
 
-  $('#usage-chart').innerHTML = usageChart(sum.hourly || [])
+  if (seq !== usageRenderSeq) return
+  $('#usage-chart').innerHTML = usageChart(sum.hourly || [], days)
+  attachUsageHover($('#usage-chart'))
   // 三块排版（2026-12-05 m28221）：短剧和小说分开算，一个项目（一本书）就一个会话，
   // 「会话」这一维恒等于「项目」，摆出来只是同一份数据看两遍 —— 删掉。
   // 剩 3 块：项目名最长，给整行；模型 / 供应商名字短，并排两列，不会留空格子。
@@ -18287,7 +18576,7 @@ function renderNetworkCat() {
 
 /**
  * ══════════════════════════════════════════════════════════════
- * 设置页 · 照 Toonflow 补的十类（通用 / 外观 / 快捷键 / Skill /
+ * 设置页 · 照参考实现补的十类（通用 / 外观 / 快捷键 / Skill /
  * 开发者 / MCP / 个性化 / 网络 / 关于）
  *
  * 三条设计约定：
@@ -18312,7 +18601,7 @@ const LANG_LIST = [
   { code: 'en', name: 'English', flag: '🇺🇸' },
 ]
 
-/** 主题色那 6 个圆点（第一个是 Toonflow 的默认蓝）。 */
+/** 主题色那 6 个圆点（第一个是参考实现的默认蓝）。 */
 const THEME_SWATCHES = ['#409EFF', '#8B5CF6', '#E879A6', '#F0684A', '#F2A93B', '#2FA37A']
 
 /**
@@ -18799,10 +19088,21 @@ async function renderPluginDetail(type, name) {
   head.appendChild(close)
   box.appendChild(head)
   if (d.description) box.appendChild(el('p', 'hint pd-desc', d.description))
+  // 外部宿主格式的节点/扩展：装得上、配得了，但界面本体要对方的运行时才画得出来。
+  // 不写这句话，用户会以为「装完了却没反应」是坏了。
+  if (d.external && d.type === 'node') {
+    box.appendChild(el('p', 'pd-note', '外部格式的画布节点：参数可以在这里调，但节点界面要对方的画布运行时（Vue + 节点图）才渲染得出来，本机还没装它 —— 所以现在能装、能配、能在清单里看到，画布上暂时不会出现这个节点。'))
+  }
+  if (d.external && d.type === 'ext') {
+    box.appendChild(el('p', 'pd-note', '外部格式的扩展：作用是按文件后缀接管编辑器。本宿主暂时没有这个扩展点，所以它能装、能配、能在清单里看到，但不会真的接管打开的文件。'))
+  }
   if (d.loadError) box.appendChild(el('p', 'pd-err', `元数据读不出来：${d.loadError}`))
 
   if (!d.hasForm) {
-    box.appendChild(el('p', 'hint pd-empty', '这个插件没有声明任何设置项，装上就能用，没有可调的东西。'))
+    // 外部格式的插件没声明参数很常见（字段都是它自己的运行时状态），别再说「装上就能用」。
+    box.appendChild(el('p', 'hint pd-empty', d.external
+      ? '这个插件没有声明可调的参数。'
+      : '这个插件没有声明任何设置项，装上就能用，没有可调的东西。'))
     return
   }
 
@@ -18963,29 +19263,20 @@ function bindPluginCat() {
 const MARKET_TYPE_LABEL = PLUGIN_TYPE_LABEL
 let marketState = { items: [], types: [], type: '', q: '', source: '', error: '', name: '', updated: '' }
 
+/**
+ * 市场界面本体在同构模块 `market-ui.js` 里（小说模式共用同一份），
+ * 这里只负责造一次视图并把本文件的 el / toast / 确认框递进去。
+ */
+let marketView = null
+function ensureMarketView() {
+  if (marketView) return marketView
+  marketView = createMarketView({ api, el, toast, askConfirm, friendly })
+  marketView.bind()
+  return marketView
+}
+
 async function renderMarketCat() {
-  const box = $('#market-list')
-  const st = $('#market-status')
-  if (!box) return
-  if (st) st.textContent = '读取中…'
-  const r = await api.marketList().catch((e) => ({ ok: false, error: friendly(e) }))
-  box.innerHTML = ''
-  if (!r?.ok) {
-    if (st) st.textContent = r?.error || '读不到市场索引'
-    return
-  }
-  const d = r.data || {}
-  marketState = {
-    items: d.items || [],
-    types: d.types || [],
-    type: marketState.type,
-    q: marketState.q,
-    source: d.source || '',
-    error: d.error || '',
-    name: d.name || '',
-    updated: d.updated || '',
-  }
-  paintMarket()
+  await ensureMarketView().render()
 }
 
 /** 只重画列表与筛选 chips（不动输入框，避免打字时丢焦点）。 */
@@ -19027,7 +19318,7 @@ function paintMarket() {
 
   box.innerHTML = ''
   if (!items.length) {
-    box.appendChild(el('div', 'market-empty', '这份索引里没有插件。可以点「恢复内置索引」回到内置那两条，或者拉一份自己的索引。'))
+    box.appendChild(el('div', 'market-empty', '这份索引里没有插件。把插件仓库的索引地址粘到上面点「拉取索引」，或者把索引 JSON 直接粘贴进来（格式见 README 或 market 目录下的示例）。'))
     return
   }
   if (!shown.length) {
@@ -19064,6 +19355,9 @@ function marketCard(it) {
   if (it.version) head.appendChild(el('span', 'mk-ver', it.version))
   if (it.installed && !it.upgradable) head.appendChild(el('span', 'mk-badge', `已装 ${it.installedVersion || ''}`.trim()))
   if (it.upgradable) head.appendChild(el('span', 'mk-badge up', `可升级 ${it.installedVersion} → ${it.version}`))
+  // 索引给了 sha256 = 发布方对内容负责，装上之前一定会核一遍
+  if (it.sha256) head.appendChild(el('span', 'mk-badge', '校验'))
+  if (it.incompatible) head.appendChild(el('span', 'mk-badge warn', it.incompatible))
   body.appendChild(head)
   if (it.description) body.appendChild(el('p', 'mk-desc', it.description))
   const tagBits = []
@@ -19078,6 +19372,11 @@ function marketCard(it) {
 
   const acts = el('div', 'mk-actions')
   const btn = el('button', 'btn mini', it.installed && !it.upgradable ? '重装' : (it.upgradable ? '升级' : '安装'))
+  if (it.incompatible) {
+    btn.disabled = true
+    btn.textContent = '版本不够'
+    btn.title = it.incompatible
+  }
   btn.onclick = async () => {
     btn.disabled = true
     btn.textContent = '装…'
@@ -19105,44 +19404,8 @@ function bindMarketCat() {
       if (!r?.ok) toast(r?.error || '打不开开发者文档', 'error')
     }
   }
-  const refresh = $('#btn-market-refresh')
-  if (refresh) refresh.onclick = () => renderMarketCat().catch(() => {})
-  const reset = $('#btn-market-reset')
-  if (reset) {
-    reset.onclick = async () => {
-      const ok = await askConfirm({
-        title: '恢复内置索引',
-        desc: '会删掉你换过的那份 market.json，回到内置那两条示例。已经装上的插件不受影响。',
-        okText: '恢复',
-      })
-      if (!ok) return
-      const r = await api.marketReset().catch((e) => ({ ok: false, error: friendly(e) }))
-      if (!r?.ok) return toast(r?.error || '恢复失败', 'error')
-      toast('已恢复内置索引')
-      marketState.type = ''
-      marketState.q = ''
-      const s = $('#market-search')
-      if (s) s.value = ''
-      await renderMarketCat()
-    }
-  }
-  const pull = $('#btn-market-pull')
-  if (pull) {
-    pull.onclick = async () => {
-      const inp = $('#market-index-url')
-      const url = String(inp?.value || '').trim()
-      if (!url) return toast('先填一个索引地址', 'error')
-      const st = $('#market-status')
-      if (st) st.textContent = '拉取索引…'
-      const r = await api.marketSetIndex({ url }).catch((e) => ({ ok: false, error: friendly(e) }))
-      if (!r?.ok) {
-        if (st) st.textContent = ''
-        return toast(r?.error || '拉不下来', 'error')
-      }
-      toast(`索引已换：${(r.data?.index?.items || []).length} 个插件`)
-      await renderMarketCat()
-    }
-  }
+  // 刷新 / 恢复内置索引 / 拉取索引 / 搜索 / 页签 / 订阅源 都由同构模块绑
+  ensureMarketView()
   const paste = $('#btn-market-paste')
   if (paste) {
     paste.onclick = async () => {
@@ -19160,10 +19423,7 @@ function bindMarketCat() {
       await renderMarketCat()
     }
   }
-  const search = $('#market-search')
-  if (search) {
-    search.oninput = () => { marketState.q = search.value; paintMarket() }
-  }
+  // 搜索框的 oninput 由 marketplace 模块自己绑（它要维护页签/类型筛选后的重画）
 }
 
 
@@ -19378,8 +19638,6 @@ function renderDevCat() {
   if (plat) plat.value = d.platform || 'actual'
   const src = $('#cfg-update-source')
   if (src) src.value = d.updateSource || ''
-  const dsh = $('#cfg-dsh-web-url')
-  if (dsh) dsh.value = d.dshWebUrl || ''
   const force = $('#cfg-force-install')
   if (force) force.checked = Boolean(d.forceInstall)
   renderLocalStorageList()
@@ -19922,7 +20180,7 @@ const LOCAL_KINDS = [
   'doubao-canvas-image',                      // 豆包工作区画布（纯 HTTP）
   'kling-image', 'kling-video',               // 可灵 Kling（官方 CLI，账号型）
   'dreamina-image',                           // 即梦 Dreamina（多账号，账号型）
-  'account',                                  // 账号登录型（凭据在 Our Free Model）
+  'account',                                  // 账号登录型（凭据存在本机）
   'vision',                                   // 剪辑通道：视觉模型，key 跟同一家的文本通道共用
   'local-tts',                                // CosyVoice2 / IndexTTS2：自己起服务，不填 key
   'moss-voicegen',                            // MOSS：本机 audio.cpp 造音色，不填 key、不联网
@@ -20177,6 +20435,19 @@ function applyKeyRow(rowSel, hidden) {
  * 注意：遮的是**显示**，textarea.value 本身不变，读写配置的地方一行都不用改。
  */
 function bindKeyMasks() {
+  // 2026-12-07：把每处 key 的 textarea 和「显示」按钮包进一个 .key-field，
+  // 按钮才能压在框内右上角（原来它单独占一行，框又空又高，用户 m34587 提的）。
+  for (const box of document.querySelectorAll('textarea.key-mask')) {
+    if (box.dataset.fieldWrapped) continue
+    box.dataset.fieldWrapped = '1'
+    const label = box.closest('label') || box.parentNode
+    const wrap = document.createElement('div')
+    wrap.className = 'key-field'
+    label.insertBefore(wrap, box)
+    wrap.appendChild(box)
+    const btn = label.querySelector('.key-eye[data-key-for="' + box.id + '"]')
+    if (btn) wrap.appendChild(btn)
+  }
   for (const btn of document.querySelectorAll('.key-eye')) {
     if (btn.dataset.bound) continue
     btn.dataset.bound = '1'
@@ -20294,7 +20565,7 @@ function renderImageSection(c) {
     }
   }
 
-  // 账号型通道（Loomy 生图）的凭据在 Our Free Model 的登录态里，**不该让人填 key**
+  // 账号型通道（Loomy 生图）的凭据是本机的登录态，**不该让人填 key**
   const isAccount = p.keyFrom === 'Our Free Model' || p.kind === 'loomy-image'
   const isMagpie = p.kind === 'magpie-image'
   key.disabled = p.kind === 'comfyui' || isAccount || isMagpie
@@ -20382,7 +20653,7 @@ async function renderImageAccountPicker(p) {
   }
   list.textContent = ''
   if (!rows.length) {
-    list.appendChild(el('p', 'muted', '还没登录账号。去「Our Free Model」登录一次就会出现在这里。'))
+    list.appendChild(el('p', 'muted', '还没登录账号。点下面的「添加账号」登录一次就会出现在这里。'))
     return
   }
 

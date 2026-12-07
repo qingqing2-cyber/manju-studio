@@ -230,6 +230,8 @@ async function once(projectId, stage, spec, jsonMode = false) {
     ],
     llm: llmFor(projectId, stage),
     jsonMode,
+    // 用量统计靠它把这次调用归到「小说模式 → 这本书」（用户 m36382）
+    ctx: { projectId },
   })
   return { text: String(r?.text ?? ''), warning: spec.overlayWarning || '' }
 }

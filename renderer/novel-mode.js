@@ -32,6 +32,99 @@ function el(tag, cls, text) {
 }
 
 /**
+ * 可选可输入的下拉框（用户 m35089）。
+ *
+ * 输入框照常能打字；右边一个下箭头，点开是一列常用项，选一个就填进去。
+ * 为什么不用 <select>：这些字段的正确答案经常不在列表里（作者有自己的写法），
+ * select 只能选不能填，等于把人的话堵回去。
+ */
+// 批量选择状态（用户 m35089）：大纲按分组各记一份，正文只有一份。
+// 不进 state：这是纯界面态，切书时清掉即可，不该被当成数据写盘。
+const bulkSel = {
+  outlineKey: '',
+  outlineMode: false,
+  outlineIds: new Set(),
+  // 「其他」（世界观/势力/地点/物品）用同一套按钮，但选中集合要分开，
+  // 否则在大纲里勾的条目会跟着跑到「其他」里被删掉（用户 m35663）。
+  settingsKey: '',
+  settingsMode: false,
+  settingsIds: new Set(),
+  chMode: false,
+  chIds: new Set(),
+}
+const BULK_ICONS = {
+  select:
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 12.5l2.5 2.5L16 9.5"/></svg>',
+  all:
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7l4 4 8-8"/><path d="M3 17l4 4 8-8"/></svg>',
+  none:
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4"/></svg>',
+  del:
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/></svg>',
+}
+function bulkBtn(name, title, onClick, { danger = false, on = false } = {}) {
+  const b = el('button', 'bulk-btn' + (danger ? ' danger' : '') + (on ? ' on' : ''))
+  b.type = 'button'
+  b.title = title
+  b.innerHTML = BULK_ICONS[name]
+  b.onclick = (e) => {
+    e.stopPropagation()
+    onClick()
+  }
+  return b
+}
+
+function comboField({ value = '', placeholder = '', options = [], multiline = false, rows = 2, onInput } = {}) {
+  const wrap = el('div', 'nm-combo')
+  const inp = el(multiline ? 'textarea' : 'input', 'field-input nm-combo-in')
+  if (multiline) inp.rows = rows
+  inp.value = value || ''
+  inp.placeholder = placeholder || ''
+  inp.oninput = () => onInput?.(inp.value)
+  const btn = el('button', 'nm-combo-btn')
+  btn.type = 'button'
+  btn.title = '选一个常用的，也可以直接输入'
+  btn.innerHTML =
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>'
+  let menu = null
+  const onDoc = (e) => {
+    if (menu && !wrap.contains(e.target)) closeMenu()
+  }
+  const closeMenu = () => {
+    if (!menu) return
+    menu.remove()
+    menu = null
+    document.removeEventListener('mousedown', onDoc, true)
+  }
+  const openMenu = () => {
+    if (menu) return closeMenu()
+    menu = el('div', 'nm-combo-menu')
+    const cur = String(inp.value || '').trim()
+    for (const opt of options) {
+      const it = el('button', 'nm-combo-item' + (opt === cur ? ' on' : ''))
+      it.type = 'button'
+      it.textContent = opt
+      it.onclick = () => {
+        inp.value = opt
+        onInput?.(opt)
+        closeMenu()
+      }
+      menu.appendChild(it)
+    }
+    if (!options.length) menu.appendChild(el('div', 'nm-combo-empty', '没有预设，直接填'))
+    wrap.appendChild(menu)
+    document.addEventListener('mousedown', onDoc, true)
+  }
+  btn.onclick = (e) => {
+    e.preventDefault()
+    openMenu()
+  }
+  wrap.appendChild(inp)
+  wrap.appendChild(btn)
+  return { wrap, input: inp, closeMenu }
+}
+
+/**
  * 重画滚动列表前记下位置，下一帧再还原。
  *
  * 这些列表都是 `box.innerHTML=''` 整块重建，重建后 scrollTop 归零 ——
@@ -142,7 +235,7 @@ function paintBookHead() {
   const total = state.chapters.reduce((n, c) => n + (c.chars || 0), 0)
   $('#book-title').textContent = title
   $('#book-meta').textContent = `${state.chapters.length} 章 · ${done} 章有正文 · 共 ${total.toLocaleString()} 字`
-  $('#tb-sub').textContent = p ? `小说模式 · ${title}` : '小说模式'
+  // 顶栏不再重复书名（用户 m35308）：书名只在左边那个下拉里出现一次。
 }
 
 // ------------------------------------------------------------------ 章节列表
@@ -154,15 +247,110 @@ function renderChapters() {
   box.innerHTML = ''
   $('#ch-count').textContent = `${state.chapters.length} 章`
   for (const c of state.chapters) {
-    const row = el('button', `sub-row${c.id === state.chapterId ? ' on' : ''}${(c.chars || 0) > 0 ? '' : ' empty'}`)
+    const picked = bulkSel.chMode && bulkSel.chIds.has(c.id)
+    const row = el(
+      'button',
+      `sub-row${c.id === state.chapterId ? ' on' : ''}${(c.chars || 0) > 0 ? '' : ' empty'}${picked ? ' picked' : ''}`,
+    )
     row.type = 'button'
     row.dataset.id = c.id
+    if (bulkSel.chMode) row.appendChild(el('span', 'bulk-check' + (picked ? ' on' : '')))
     row.appendChild(el('span', 'sub-row-name', c.name || c.id))
     const vol = Number(c.volume) || 1
     row.appendChild(el('span', 'sub-row-meta', `${vol > 1 ? `第${vol}卷 · ` : ''}${(c.chars || 0) > 0 ? String(c.chars) : '—'}`))
     row.title = `${c.name || c.id}　第 ${vol} 卷　${c.chars || 0} 字${(c.chars || 0) > 0 ? '' : '（还没写）'}`
-    row.onclick = () => selectChapter(c.id)
+    row.onclick = () => {
+      if (bulkSel.chMode) {
+        if (bulkSel.chIds.has(c.id)) bulkSel.chIds.delete(c.id)
+        else bulkSel.chIds.add(c.id)
+        renderChapters()
+        return
+      }
+      selectChapter(c.id)
+    }
     box.appendChild(row)
+  }
+  renderChapterBulk()
+}
+
+/** 正文列表标题行那 4 个图标按钮（用户 m35089 第 5 张图）。 */
+function renderChapterBulk() {
+  const bar = $('#ch-bulk')
+  if (!bar) return
+  bar.innerHTML = ''
+  const total = state.chapters.length
+  bar.appendChild(
+    bulkBtn('select', bulkSel.chMode ? '退出选择' : '选择', () => {
+      bulkSel.chMode = !bulkSel.chMode
+      bulkSel.chIds.clear()
+      renderChapters()
+    }, { on: bulkSel.chMode }),
+  )
+  bar.appendChild(
+    bulkBtn('all', '全选', () => {
+      bulkSel.chMode = true
+      bulkSel.chIds = new Set(state.chapters.map((c) => c.id))
+      renderChapters()
+    }, { on: bulkSel.chMode && total > 0 && bulkSel.chIds.size === total }),
+  )
+  bar.appendChild(
+    bulkBtn('none', '取消全选', () => {
+      bulkSel.chIds.clear()
+      renderChapters()
+    }),
+  )
+  bar.appendChild(bulkBtn('del', '删除选中', deleteChaptersPicked, { danger: true }))
+}
+
+async function deleteChaptersPicked() {
+  if (!bulkSel.chMode) return toast('先点「选择」再删', 'error')
+  let ids = [...bulkSel.chIds]
+  if (!ids.length) return toast('还没选章节', 'error')
+  // 后端硬规则「至少得留一章」：全选删除时自动留最后一章，并说明白，
+  // 不然删到最后一章会抛错、前面删掉的也白删（用户 m35089 实测）。
+  let kept = ''
+  if (ids.length >= state.chapters.length) {
+    const last = state.chapters[state.chapters.length - 1]
+    if (last) {
+      kept = last.name || last.id
+      ids = ids.filter((id) => id !== last.id)
+    }
+  }
+  if (!ids.length) return toast('只剩一章了，删不了', 'error')
+  const ok = await askConfirm({
+    title: `删掉选中的 ${ids.length} 章？`,
+    body: '正文、章纲、蓝图会一起删，不能撤销。\n删之前建议先备份整本书。',
+    okText: '删掉',
+  })
+  if (!ok) return
+  try {
+    const fails = []
+    for (const id of ids) {
+      try {
+        unwrap(await api.manuscriptRemoveChapter(state.projectId, id))
+      } catch (e) {
+        fails.push(String(e?.message || e))
+      }
+    }
+    const list = unwrap(await api.manuscriptList(state.projectId))
+    state.chapters = list.chapters || []
+    bulkSel.chIds.clear()
+    bulkSel.chMode = false
+    if (!state.chapters.some((c) => c.id === state.chapterId)) {
+      const first = state.chapters[0]
+      state.chapterId = first ? first.id : ''
+      state.text = first ? unwrap(await api.manuscriptRead(state.projectId, first.id)).text || '' : ''
+      const nameEl = $('#ch-name')
+      if (nameEl) nameEl.value = first?.name || ''
+      const textEl = $('#ch-text')
+      if (textEl) textEl.value = state.text
+      paintStat()
+    }
+    renderChapters()
+    const done = ids.length - fails.length
+    toast(`删了 ${done} 章${kept ? `（至少留一章，保留了「${kept}」）` : ''}${fails.length ? `；${fails.length} 章没删掉：${fails[0]}` : ''}`)
+  } catch (e) {
+    toast(e.message, 'error')
   }
 }
 
@@ -265,6 +453,29 @@ function flushPendingSavesNow() {
 async function flushAll() {
   await flushPendingSaves()
   await flushSave()
+}
+
+/**
+ * 「保存」按钮：把还在防抖里的改动立刻写掉。
+ * 详情页、条目页、线索页、资料库都用它，行为保持一致（用户 m35404 / m35432）。
+ */
+function saveNowButton() {
+  const b = el('button', 'btn ghost mini', '保存')
+  b.type = 'button'
+  b.onclick = async () => {
+    b.disabled = true
+    try {
+      await flushAll()
+      paintSaveState('saved', '已保存')
+      toast('已保存')
+    } catch (e) {
+      paintSaveState('bad', '保存失败')
+      toast(e.message, 'error')
+    } finally {
+      b.disabled = false
+    }
+  }
+  return b
 }
 
 function markDirty() {
@@ -1209,14 +1420,84 @@ function openImportHint() {
   const titleIn = $('#imp-title')
   const authorIn = $('#imp-author')
   const okBtn = $('#btn-imp-ok')
+  // 导入进度（用户 m34871）：建书 / 补章纲 / 抽角色三段，跑完自动收。
+  const prog = $('#imp-progress')
+  const progStage = $('#imp-prog-stage')
+  const progBar = $('#imp-prog-bar')
+  const progTime = $('#imp-prog-time')
+  const progNote = $('#imp-prog-note')
+  let progAt = 0
+  let progTimer = null
+  let offProg = null
+  const PROG_SEG = { create: [0, 30], outline: [30, 60], characters: [60, 95] }
+  const progShow = (text) => {
+    if (!prog) return
+    prog.hidden = false
+    progAt = Date.now()
+    if (progNote) { progNote.textContent = ''; progNote.classList.remove('bad') }
+    if (progStage) progStage.textContent = text
+    if (progBar) { progBar.classList.remove('indet'); progBar.style.width = '2%' }
+    if (!progTimer) {
+      progTimer = setInterval(() => {
+        if (progTime) progTime.textContent = '已用 ' + Math.round((Date.now() - progAt) / 1000) + 's'
+      }, 500)
+    }
+  }
+  const progHide = () => {
+    if (progTimer) { clearInterval(progTimer); progTimer = null }
+    if (prog) prog.hidden = true
+    if (progBar) { progBar.classList.remove('indet'); progBar.style.width = '0%' }
+    if (progTime) progTime.textContent = ''
+  }
+  const progUpdate = (d) => {
+    if (!prog || prog.hidden) return
+    if (d.message && progStage) progStage.textContent = String(d.message)
+    const seg = PROG_SEG[d.stage]
+    if (seg && progBar) {
+      const a = seg[0]
+      const b = seg[1]
+      const total = Number(d.total)
+      const index = Number(d.index)
+      if (total > 0 && Number.isFinite(index)) {
+        progBar.classList.remove('indet')
+        const p = a + (b - a) * Math.min(1, index / total)
+        progBar.style.width = Math.max(2, p).toFixed(1) + '%'
+      } else {
+        progBar.classList.add('indet')
+      }
+    }
+  }
+  const progFail = (msg) => {
+    if (!prog) return
+    prog.hidden = false
+    if (progStage) progStage.textContent = '导入没成功'
+    if (progNote) { progNote.textContent = String(msg || ''); progNote.classList.add('bad') }
+    if (progBar) { progBar.classList.remove('indet'); progBar.style.width = '100%' }
+    if (progTimer) { clearInterval(progTimer); progTimer = null }
+  }
   const pickBtn = $('#btn-imp-pick')
+  // 位置（2026-12-07 用户 m06388）：与 askBookName 里那一行同一套 ——
+  // root 留空走默认书库，选了文件夹就把整本书落在那里。
+  const rootIn = $('#imp-root-input')
+  const btnRoot = $('#btn-imp-root')
+  const btnRootClear = $('#btn-imp-root-clear')
   let picked = null
   let preview = null
+  let root = ''
+  const paintRoot = () => {
+    if (rootIn) rootIn.value = root
+    if (rootIn) rootIn.title = root
+    if (btnRootClear) btnRootClear.hidden = !root
+  }
 
   const close = () => {
+    progHide()
     box.classList.remove('show')
     picked = null
     preview = null
+    // 位置每次重开都清空：上一次选的文件夹是上一本书的。
+    root = ''
+    paintRoot()
     list.innerHTML = ''
     report.textContent = ''
     fileEl.textContent = '还没选'
@@ -1272,12 +1553,16 @@ function openImportHint() {
     if (!picked) return toast('先选文件', 'error')
     okBtn.disabled = true
     okBtn.textContent = '建书里…'
+    progShow('正在建书…')
+    // 主进程每 5 章 / 每 5 条章纲报一次；抽角色是一次请求，用不定态进度条。
+    offProg = api.onProgress?.((d) => { if (d && d.phase === 'import') progUpdate(d) }) || null
     try {
       const r = unwrap(
         await api.importCreate({
           title: titleIn.value.trim() || picked.name,
           author: authorIn.value.trim(),
           text: picked.text,
+          root,
         }),
       )
       // 补料单独一步：章纲本地生成，角色要调一次模型 —— 慢的那件不拴在建书上，
@@ -1290,8 +1575,12 @@ function openImportHint() {
       } catch (e) {
         en = { outlines: { added: 0, error: e.message }, characters: { added: 0, error: '' } }
       }
+      // close() 会把 root 清空，先把「放在哪儿」记下来再关（否则这句永远不显示）
+      const rootShown = root
       close()
       const bits = [`建好了《${r.title}》：${r.chapters.length} 章 ${r.chars} 字`]
+      // 与「新开一本」一致：选了位置就报出来，让人当场确认书落在哪
+      if (rootShown) bits.push(`放在 ${rootShown}`)
       if (en?.outlines?.added) bits.push(`补了 ${en.outlines.added} 条章纲`)
       if (en?.outlines?.error) bits.push(`章纲没补上（${en.outlines.error}）`)
       if (wantChars) {
@@ -1300,22 +1589,42 @@ function openImportHint() {
         else bits.push('没抽到新角色')
       }
       toast(bits.join('；'))
+      // 导入完立刻刷新书架：不然回到书架还是旧列表，得回主页再进来才看见新书（用户 m34885）。
+      await loadBooks()
       await loadBook(r.projectId)
     } catch (e) {
+      progFail(e.message)
       toast(e.message, 'error')
     } finally {
+      if (offProg) { offProg(); offProg = null }
       okBtn.textContent = '建这本书'
       okBtn.disabled = !picked
     }
   }
 
   $('#btn-imp-cancel').onclick = close
+  if (btnRoot) btnRoot.onclick = async () => {
+    try {
+      const r = unwrap(await api.pickProjectRoot({ title: '选一个文件夹放这本小说' }))
+      if (r && !r.canceled && r.dir) {
+        root = r.dir
+        paintRoot()
+      }
+    } catch (e) {
+      toast(`选文件夹失败：${e.message}`, 'error')
+    }
+  }
+  if (btnRootClear) btnRootClear.onclick = () => {
+    root = ''
+    paintRoot()
+  }
   box.onclick = (e) => {
     if (e.target === box) close()
   }
   titleIn.onkeydown = (e) => {
     if (e.key === 'Escape') close()
   }
+  paintRoot()
   box.classList.add('show')
   setTimeout(() => pickBtn.focus(), 30)
 }
@@ -1411,7 +1720,7 @@ function switchView(view) {
 // —— 写到一半关软件不该丢。代价是写盘次数多，但这几份 .md 加起来只有几十 KB，
 // 而 project.json 才是那个「改一个字整份重写」的大文件。
 
-const DOC_SAVE_DELAY = 600
+const DOC_SAVE_DELAY = 220
 let docSchemaCache = null
 
 async function docSchema() {
@@ -1435,9 +1744,15 @@ function queueDocSave() {
     const pid = state.projectId
     const doc = state.doc
     try {
+      paintSaveState('dirty', '保存中…')
       const saved = unwrap(await api.novelDocWrite(pid, doc))
-      // 只有还停在同一本书上才回填：否则会把 B 书的 doc 写成 A 书刚存的那份。
-      if (pid === state.projectId) state.doc = saved
+      // 只同步时间戳，绝不把 state.doc 整个换成服务端返回的那一份。
+      // 换掉之后，编辑器里那个 entry 对象就成了孤儿：后面每敲一个字，
+      // oninput 写进的是已经不在 state.doc 里的旧对象，落盘永远停在
+      // 第一次保存时的那一个字（用户 m36499：「一个字一个字输入进去
+      // 就只会显示第一个字，而且点了保存也没用」）。本地这份才是真相，
+      // 服务端只负责落盘，回给我们的 doc 没有新信息。
+      if (pid === state.projectId && saved) state.doc.updatedAt = saved.updatedAt
       paintSaveState('saved', '已保存')
     } catch (e) {
       paintSaveState('bad', '保存失败')
@@ -1456,11 +1771,27 @@ function entryEditor(where, key, entry) {
   // 下面半屏空白看着像内容没写完。
   const box = el('div', 'entry-box')
   const head = el('div', 'entry-head')
+  // 写回时按 id 现查一遍，别写进闭包里那个可能已经过期的对象。
+  // （曾经 state.doc 会被服务端返回的整份 doc 换掉，闭包里的 entry 就成孤儿了；
+  //   现在不再换，但「按 id 查」这层保险留着，代价只有一次 find。）
+  const liveEntry = () => {
+    const list = where === 'settings' ? state.doc?.settings?.[key] : state.doc?.outline?.[key]
+    return (Array.isArray(list) && list.find((x) => x.id === entry.id)) || entry
+  }
+  // 「上次改」要跟着真的改：以前只在建条目时写一次 updatedAt，之后怎么改
+  // 都还显示创建时间（用户 m36806：修改时间和真实时间对不上）。
+  let metaEl = null
+  const touch = () => {
+    const e = liveEntry()
+    e.updatedAt = Date.now()
+    if (metaEl) metaEl.textContent = `上次改：${new Date(e.updatedAt).toLocaleString('zh-CN')}`
+  }
   const title = el('input', 'entry-title')
   title.value = entry.title || ''
   title.placeholder = '给它起个名字'
   title.oninput = () => {
-    entry.title = title.value
+    liveEntry().title = title.value
+    touch()
     queueDocSave()
     refreshSubList()
   }
@@ -1487,6 +1818,7 @@ function entryEditor(where, key, entry) {
     }
   }
   head.appendChild(title)
+  head.appendChild(saveNowButton())
   head.appendChild(del)
   box.appendChild(head)
 
@@ -1517,15 +1849,16 @@ function entryEditor(where, key, entry) {
   ta.value = entry.body || ''
   ta.placeholder = def?.hint || '写清楚就行，不用讲究格式。'
   ta.oninput = () => {
-    entry.body = ta.value
+    liveEntry().body = ta.value
+    touch()
     queueDocSave()
   }
   box.appendChild(ta)
 
-  const meta = el('div', 'hint-sm')
-  meta.style.marginTop = '10px'
-  meta.textContent = entry.updatedAt ? `上次改：${new Date(entry.updatedAt).toLocaleString('zh-CN')}` : ''
-  box.appendChild(meta)
+  metaEl = el('div', 'hint-sm')
+  metaEl.style.marginTop = '10px'
+  metaEl.textContent = entry.updatedAt ? `上次改：${new Date(entry.updatedAt).toLocaleString('zh-CN')}` : ''
+  box.appendChild(metaEl)
   return box
 }
 
@@ -1536,14 +1869,40 @@ function subList(box, groups, where, currentKey, onPick, onAdd) {
   for (const g of groups) {
     if (!first) box.appendChild(el('div', 'sub-sep'))
     first = false
-    box.appendChild(el('div', 'sub-group', g.name))
     const list = where === 'settings' ? state.doc.settings[g.key] : state.doc.outline[g.key]
+    const head = el('div', 'sub-group sub-group-head')
+    head.appendChild(el('span', 'sub-group-name', g.name))
+    if (where === 'outline') head.appendChild(outlineBulk(g, list))
+    // 「其他」（世界观/势力/地点/物品）也要四个图标按钮（用户 m35663）。
+    if (where === 'settings') head.appendChild(settingsBulk(g, list))
+    box.appendChild(head)
+    const mode =
+      where === 'outline'
+        ? bulkSel.outlineMode && bulkSel.outlineKey === g.key
+        : where === 'settings'
+          ? bulkSel.settingsMode && bulkSel.settingsKey === g.key
+          : false
+    const activeIds = where === 'settings' ? bulkSel.settingsIds : bulkSel.outlineIds
     for (const it of list) {
-      const row = el('button', `sub-row${currentKey === `${g.key}:${it.id}` ? ' on' : ''}${it.done ? ' done' : ''}`)
+      const picked = mode && activeIds.has(it.id)
+      const row = el(
+        'button',
+        `sub-row${currentKey === `${g.key}:${it.id}` ? ' on' : ''}${it.done ? ' done' : ''}${picked ? ' picked' : ''}`,
+      )
       row.type = 'button'
+      if (mode) row.appendChild(el('span', 'bulk-check' + (picked ? ' on' : '')))
       row.appendChild(el('span', 'sub-row-name', it.title || '（未命名）'))
       row.appendChild(el('span', 'sub-row-meta', it.body ? String(countChars(it.body)) : '—'))
-      row.onclick = () => onPick(g.key, it)
+      row.onclick = () => {
+        if (mode) {
+          if (activeIds.has(it.id)) activeIds.delete(it.id)
+          else activeIds.add(it.id)
+          if (where === 'settings') paintOtherNav()
+          else paintOutlineNav()
+          return
+        }
+        onPick(g.key, it)
+      }
       box.appendChild(row)
     }
     const add = el('button', 'sub-row')
@@ -1556,10 +1915,256 @@ function subList(box, groups, where, currentKey, onPick, onAdd) {
 }
 
 /** 左栏重画（改标题时要跟着变，所以单独抽出来）。 */
+/**
+ * 一组大纲条目的 4 个图标按钮（用户 m35089 / m35135：放分组标题行右侧）。
+ * 顺序固定：进入选择模式 / 全选 / 取消全选 / 删除。
+ */
+function outlineBulk(g, list) {
+  const bar = el('div', 'bulk-acts')
+  const active = bulkSel.outlineKey === g.key
+  const mode = active && bulkSel.outlineMode
+  const ids = active ? bulkSel.outlineIds : new Set()
+  bar.appendChild(
+    bulkBtn('select', mode ? '退出选择' : '选择', () => {
+      if (mode) {
+        bulkSel.outlineMode = false
+        bulkSel.outlineIds.clear()
+      } else {
+        bulkSel.outlineKey = g.key
+        bulkSel.outlineMode = true
+        bulkSel.outlineIds.clear()
+      }
+      paintOutlineNav()
+    }, { on: mode }),
+  )
+  bar.appendChild(
+    bulkBtn('all', '全选', () => {
+      bulkSel.outlineKey = g.key
+      bulkSel.outlineMode = true
+      bulkSel.outlineIds = new Set(list.map((x) => x.id))
+      paintOutlineNav()
+    }, { on: mode && ids.size === list.length && list.length > 0 }),
+  )
+  bar.appendChild(
+    bulkBtn('none', '取消全选', () => {
+      bulkSel.outlineKey = g.key
+      bulkSel.outlineIds = new Set()
+      paintOutlineNav()
+    }),
+  )
+  bar.appendChild(
+    bulkBtn('del', '删除选中', () => deleteOutlinePicked(g, list), { danger: true }),
+  )
+  return bar
+}
+
+async function deleteOutlinePicked(g, list) {
+  if (!bulkSel.outlineMode || bulkSel.outlineKey !== g.key) {
+    toast('先点「选择」再删', 'error')
+    return
+  }
+  const ids = [...bulkSel.outlineIds]
+  if (!ids.length) {
+    toast('还没选条目', 'error')
+    return
+  }
+  const ok = await askConfirm({
+    title: `删掉选中的 ${ids.length} 条${g.name}？`,
+    body: '删了就没了，不能撤销。\n删掉的只是左边这份大纲，正文一个字都不动。',
+    okText: '删掉',
+  })
+  if (!ok) return
+  try {
+    for (const id of ids) await api.novelDocRemoveEntry(state.projectId, 'outline', g.key, id)
+    const cur = state.doc.outline[g.key] || []
+    state.doc.outline[g.key] = cur.filter((x) => !ids.includes(x.id))
+    if (String(state.pick.outline || '').startsWith(`${g.key}:`) && ids.includes(String(state.pick.outline).split(':')[1])) {
+      state.pick.outline = ''
+    }
+    bulkSel.outlineIds.clear()
+    bulkSel.outlineMode = false
+    paintOutlineNav()
+    renderDocPane()
+    toast(`删了 ${ids.length} 条`)
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+/** 左栏重画（改标题时要跟着变，所以单独抽出来）。 */
 function refreshSubList() {
   const v = state.view
   if (v === 'outline') paintOutlineNav()
   else if (v === 'other') paintOtherNav()
+}
+
+/** 「其他」一组的四个图标按钮（用户 m35663）。结构照抄 outlineBulk，只是集合分开。 */
+function settingsBulk(g, list) {
+  const bar = el('div', 'bulk-acts')
+  const active = bulkSel.settingsKey === g.key
+  const mode = active && bulkSel.settingsMode
+  const ids = active ? bulkSel.settingsIds : new Set()
+  bar.appendChild(
+    bulkBtn(
+      'select',
+      mode ? '退出选择' : '选择',
+      () => {
+        if (mode) {
+          bulkSel.settingsMode = false
+          bulkSel.settingsIds.clear()
+        } else {
+          bulkSel.settingsKey = g.key
+          bulkSel.settingsMode = true
+          bulkSel.settingsIds.clear()
+        }
+        paintOtherNav()
+      },
+      { on: mode },
+    ),
+  )
+  bar.appendChild(
+    bulkBtn(
+      'all',
+      '全选',
+      () => {
+        bulkSel.settingsKey = g.key
+        bulkSel.settingsMode = true
+        bulkSel.settingsIds = new Set(list.map((x) => x.id))
+        paintOtherNav()
+      },
+      { on: mode && ids.size === list.length && list.length > 0 },
+    ),
+  )
+  bar.appendChild(
+    bulkBtn('none', '取消全选', () => {
+      bulkSel.settingsKey = g.key
+      bulkSel.settingsIds = new Set()
+      paintOtherNav()
+    }),
+  )
+  bar.appendChild(bulkBtn('del', '删除选中', () => deleteSettingsPicked(g, list), { danger: true }))
+  return bar
+}
+
+async function deleteSettingsPicked(g, list) {
+  if (!bulkSel.settingsMode || bulkSel.settingsKey !== g.key) {
+    toast('先点「选择」再删', 'error')
+    return
+  }
+  const ids = [...bulkSel.settingsIds]
+  if (!ids.length) {
+    toast('还没选条目', 'error')
+    return
+  }
+  const ok = await askConfirm({
+    title: `删掉选中的 ${ids.length} 条${g.name}？`,
+    body: '文件会一起删掉，找不回来。',
+    okText: '删掉',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    for (const id of ids) await api.novelDocRemoveEntry(state.projectId, 'settings', g.key, id)
+    const cur = state.doc.settings[g.key] || []
+    state.doc.settings[g.key] = cur.filter((x) => !ids.includes(x.id))
+    if (String(state.pick.setting || '').startsWith(`${g.key}:`) && ids.includes(String(state.pick.setting).split(':')[1])) {
+      state.pick.setting = ''
+    }
+    bulkSel.settingsIds.clear()
+    bulkSel.settingsMode = false
+    paintOtherNav()
+    renderDocPane()
+    toast(`删了 ${ids.length} 条`)
+  } catch (e) {
+    toast(e.message, 'error')
+  }
+}
+
+// ================================================================== 批量选择（线索/角色/资料库）
+//
+// 章纲、卷纲、正文那三处已经有四个图标按钮（选择/全选/取消全选/删除选中），
+// 这里把同一套搬到线索、角色、资料库；「其他」走的是 subList，见 settingsBulk。
+// 用户 m35663：「线索、角色、其他、资料库里面都没有批量选择和删除这些」。
+const bulk2 = {
+  threads: { on: false, sel: new Set() },
+  chars: { on: false, sel: new Set() },
+  lib: { on: false, sel: new Set() },
+}
+
+function repaintBulk2(which) {
+  if (which === 'threads') paintThreadsNav()
+  else if (which === 'chars') renderCharView()
+  else if (which === 'lib') paintLibNav()
+}
+
+/**
+ * 一条批量操作栏。ids 是「当前这一屏所有可删的 id」。
+ * onDelete(ids) 由调用方实现：每个面板的删除接口不一样。
+ */
+function bulk2Bar(which, barSel, ids, onDelete) {
+  const bar = $(barSel)
+  if (!bar) return
+  const st = bulk2[which]
+  // 选中集合里可能有已经被删掉的 id，先对齐一次，否则「全选」判断永远不成立
+  for (const id of [...st.sel]) if (!ids.includes(id)) st.sel.delete(id)
+  bar.innerHTML = ''
+  bar.appendChild(
+    bulkBtn(
+      'select',
+      st.on ? '退出选择' : '选择',
+      () => {
+        st.on = !st.on
+        st.sel.clear()
+        repaintBulk2(which)
+      },
+      { on: st.on },
+    ),
+  )
+  bar.appendChild(
+    bulkBtn(
+      'all',
+      '全选',
+      () => {
+        st.on = true
+        st.sel = new Set(ids)
+        repaintBulk2(which)
+      },
+      { on: st.on && ids.length > 0 && st.sel.size === ids.length },
+    ),
+  )
+  bar.appendChild(
+    bulkBtn('none', '取消全选', () => {
+      st.sel.clear()
+      repaintBulk2(which)
+    }),
+  )
+  bar.appendChild(
+    bulkBtn(
+      'del',
+      '删除选中',
+      async () => {
+        const picked = [...st.sel]
+        if (!picked.length) return toast('先勾几条', 'info')
+        const ok = await askConfirm({
+          title: `删掉选中的 ${picked.length} 条？`,
+          body: '删了就没了，正文一个字不动。',
+          okText: '删掉',
+          danger: true,
+        })
+        if (!ok) return
+        try {
+          await onDelete(picked)
+          st.sel.clear()
+          st.on = false
+          repaintBulk2(which)
+          toast(`删了 ${picked.length} 条`)
+        } catch (e) {
+          toast(e.message, 'error')
+        }
+      },
+      { danger: true },
+    ),
+  )
 }
 
 function paintOutlineNav() {
@@ -1633,6 +2238,14 @@ function paintEntryPane(sel, where, pick) {
   if (!box) return
   box.innerHTML = ''
   if (!pick) {
+    // 没选条目时也给一个保存入口：这一屏的字段是改一格存一格，
+    // 但用户找不到「保存」就会怀疑没存（m35432）。
+    const emptyHead = el('div', 'pane-head-row')
+    emptyHead.appendChild(el('div', 'pane-head-left'))
+    const emptyActs = el('div', 'pane-actions')
+    emptyActs.appendChild(saveNowButton())
+    emptyHead.appendChild(emptyActs)
+    box.appendChild(emptyHead)
     const segs = where === 'settings' ? (docSchemaCache?.settings || []) : (docSchemaCache?.outline || [])
     const hint = el('div', 'empty-hint')
     // 这里原来是整段模板串塞 innerHTML。segs 现在来自 core/novel-doc.js 的静态常量，
@@ -1869,6 +2482,13 @@ function paintThreadsNav() {
   if (!box) return
   const items = state.th?.items || []
   if (cnt) cnt.textContent = `${items.length} 条线索`
+  // 四个图标按钮（用户 m35663）。删除走一条一条的 threads:remove：
+  // 主进程没有批量接口，而线索一般就几十条，串行足够。
+  bulk2Bar('threads', '#th-bulk', items.map((x) => x.id), async (ids) => {
+    for (const id of ids) unwrap(await api.threadsRemove(state.projectId, id))
+    state.th = null
+    await loadThreads(true)
+  })
   box.innerHTML = ''
   if (!items.length) {
     const hint = el('div', 'hint-sm')
@@ -1878,11 +2498,20 @@ function paintThreadsNav() {
     return
   }
   for (const it of items) {
-    const row = el('button', `sub-row thread-row${state.thPick === it.id ? ' on' : ''}${it.state === 'closed' ? ' closed' : ''}`)
+    const bt = bulk2.threads
+    const picked = bt.on && bt.sel.has(it.id)
+    const row = el('button', `sub-row thread-row${state.thPick === it.id ? ' on' : ''}${it.state === 'closed' ? ' closed' : ''}${picked ? ' picked' : ''}`)
     row.type = 'button'
+    if (bt.on) row.appendChild(el('span', 'bulk-check' + (picked ? ' on' : '')))
     row.appendChild(el('span', 'sub-row-name th-name', it.name || '（未命名）'))
     row.appendChild(el('span', `th-state ${it.state}`, it.stateLabel || ''))
     row.onclick = () => {
+      if (bt.on) {
+        if (bt.sel.has(it.id)) bt.sel.delete(it.id)
+        else bt.sel.add(it.id)
+        paintThreadsNav()
+        return
+      }
       state.thPick = it.id
       paintThreadsNav()
       paintThreadPane()
@@ -1907,6 +2536,12 @@ function paintThreadPane() {
     stat.textContent = bits.length ? bits.join(' · ') : `按第 ${state.thCur} 章算`
   }
   if (!it) {
+    const emptyHead = el('div', 'pane-head-row')
+    emptyHead.appendChild(el('div', 'pane-head-left'))
+    const emptyActs = el('div', 'pane-actions')
+    emptyActs.appendChild(saveNowButton())
+    emptyHead.appendChild(emptyActs)
+    box.appendChild(emptyHead)
     const e = el('div', 'empty-hint')
     e.innerHTML =
       '<b>左边选一条线。</b><br><br>板子上每条线记三件事：在哪一章埋的、打算在哪一章收、收没收。<br><br>' +
@@ -1918,6 +2553,7 @@ function paintThreadPane() {
   const head = el('div', 'th-head')
   head.appendChild(el('h2', '', it.name || '（未命名）'))
   head.appendChild(el('span', 'th-where', `第 ${it.planted} 章埋${it.due ? ` · 打算第 ${it.due} 章收` : ''}`))
+  head.appendChild(saveNowButton())
   box.appendChild(head)
 
   const grid = el('div', 'field-grid')
@@ -2057,6 +2693,12 @@ function paintLibNav() {
   const docs = state.lib?.docs || []
   const cnt = $('#lib-count')
   if (cnt) cnt.textContent = `${docs.length} 份资料`
+  // 四个图标按钮（用户 m35663）。
+  bulk2Bar('lib', '#lib-bulk', docs.map((d) => d.id), async (ids) => {
+    for (const id of ids) unwrap(await api.libraryRemove(state.projectId, id))
+    state.lib = null
+    await loadLibrary(true)
+  })
   box.innerHTML = ''
   if (!docs.length) {
     const hint = el('div', 'hint-sm')
@@ -2066,11 +2708,20 @@ function paintLibNav() {
     return
   }
   for (const d of docs) {
-    const row = el('button', `sub-row doc-row${state.libPick === d.id ? ' on' : ''}`)
+    const bl = bulk2.lib
+    const picked = bl.on && bl.sel.has(d.id)
+    const row = el('button', `sub-row doc-row${state.libPick === d.id ? ' on' : ''}${picked ? ' picked' : ''}`)
     row.type = 'button'
+    if (bl.on) row.appendChild(el('span', 'bulk-check' + (picked ? ' on' : '')))
     row.appendChild(el('span', 'sub-row-name', d.title || '（未命名）'))
     row.appendChild(el('span', 'sub-row-meta', d.chars ? `${d.chars} 字` : '—'))
     row.onclick = () => {
+      if (bl.on) {
+        if (bl.sel.has(d.id)) bl.sel.delete(d.id)
+        else bl.sel.add(d.id)
+        paintLibNav()
+        return
+      }
       state.libPick = d.id
       paintLibNav()
       paintLibPane()
@@ -2112,6 +2763,7 @@ async function paintLibPane() {
   bar.appendChild(mode)
   bar.appendChild(go)
   bar.appendChild(judge)
+  bar.appendChild(saveNowButton())
   box.appendChild(bar)
   const hits = el('div', 'lib-hits')
   box.appendChild(hits)
@@ -2313,9 +2965,60 @@ function paintDetailPane() {
   box.innerHTML = ''
   const d = state.doc.detail
 
-  const title = el('div', 'pane-title', d.title || state.project?.title || '这本书')
-  box.appendChild(title)
-  box.appendChild(el('div', 'pane-sub', '这些是写给自己的备忘，Agent 会读到。改完自动保存。'))
+  const headRow = el('div', 'pane-head-row')
+  const headLeft = el('div', 'pane-head-left')
+  headLeft.appendChild(el('div', 'pane-title', d.title || state.project?.title || '这本书'))
+  headLeft.appendChild(
+    el('div', 'pane-sub', '这些是写给自己的备忘，Agent 会读到。改哪一格就存哪一格，不用点保存。'),
+  )
+  const acts = el('div', 'pane-actions')
+
+  // 保存：把还在防抖里的改动立刻写掉（详情 / 文风 / 蓝图一起）。
+  const saveBtn = el('button', 'btn ghost mini', '保存')
+  saveBtn.type = 'button'
+  saveBtn.onclick = async () => {
+    saveBtn.disabled = true
+    try {
+      await flushAll()
+      paintSaveState('saved', '已保存')
+      toast('已保存')
+    } catch (e) {
+      paintSaveState('bad', '保存失败')
+      toast(e.message, 'error')
+    } finally {
+      saveBtn.disabled = false
+    }
+  }
+
+  // 恢复默认：清空手填的详情（书名保留，文风档案不动）。不可撤销，先问一句。
+  const resetBtn = el('button', 'btn ghost mini', '恢复默认')
+  resetBtn.type = 'button'
+  resetBtn.onclick = async () => {
+    const ok = await askConfirm({
+      title: '把「本书详细」恢复成默认？',
+      body: '题材、风格、目标读者、人称、叙事视角、基调、副题、简介、卖点、备注这些手填的内容会清空。\n书名保留，文风档案不动。清空后没法撤销。',
+      okText: '清空',
+      danger: true,
+    })
+    if (!ok) return
+    try {
+      const keepTitle = state.doc?.detail?.title || ''
+      state.doc.detail = keepTitle ? { title: keepTitle } : {}
+      const saved = unwrap(await api.novelDocWrite(state.projectId, state.doc))
+      state.doc = saved
+      paintDetailPane()
+      paintSaveState('saved', '已恢复默认')
+      toast('已恢复默认')
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+  }
+
+  acts.appendChild(resetBtn)
+  acts.appendChild(saveBtn)
+  headRow.appendChild(headLeft)
+  headRow.appendChild(acts)
+  box.appendChild(headRow)
 
   const grid = el('div', 'field-grid')
   for (const f of docSchemaCache?.detail || []) {
@@ -2344,6 +3047,18 @@ function paintDetailPane() {
         seg.appendChild(b)
       }
       wrap.appendChild(seg)
+    } else if (Array.isArray(f.opts) && f.opts.length) {
+      // 题材/风格/目标读者/叙事视角/基调/人称：给常用项，也允许自己写（用户 m35089）。
+      const c = comboField({
+        value: d[f.key] || '',
+        placeholder: f.ph || '',
+        options: f.opts,
+        onInput: (v) => {
+          d[f.key] = v
+          queueDocSave()
+        },
+      })
+      wrap.appendChild(c.wrap)
     } else {
       const inp = el('input', 'field-input')
       inp.value = d[f.key] || ''
@@ -2393,7 +3108,6 @@ function paintDetailPane() {
   box.insertBefore(nameWrap, grid)
 
   for (const [key, label, ph, tall] of [
-    ['logline', '一句话简介', '一句话说清这本书讲什么。写不出来说明故事还没想清。', false],
     ['synopsis', '简介', '给读者看的简介：交代局面、抛出问题、留个悬念。三五百字够了。', true],
     ['sellpoint', '卖点', '这本书凭什么让人点开：设定新在哪、爽点在哪、情绪给什么。', false],
     ['note', '备注', '写作时提醒自己的事：不能忘的设定、想试的写法、要避开的老套。', false],
@@ -2477,14 +3191,19 @@ function styleSection() {
     for (const f of fields || []) {
       const row = el('div', 'bp-field')
       row.appendChild(el('label', 'bp-label', f.label))
-      const ta = el('textarea', 'bp-input')
-      ta.value = prof?.[f.key] || ''
-      ta.placeholder = f.ph || ''
-      ta.rows = 2
-      ta.oninput = () => queueStyleSave(f.key, ta.value)
-      row.appendChild(ta)
+      const c = comboField({
+        value: prof?.[f.key] || '',
+        placeholder: f.ph || '',
+        options: f.opts || [],
+        multiline: true,
+        // 默认就和「节奏结构」那个框一样大（用户 m35391）：两行太扁，写长句子看不全。
+        rows: 4,
+        onInput: (v) => queueStyleSave(f.key, v),
+      })
+      c.input.classList.add('bp-input')
+      row.appendChild(c.wrap)
       body.appendChild(row)
-      inputs.set(f.key, ta)
+      inputs.set(f.key, c.input)
     }
   }
 
@@ -2609,6 +3328,14 @@ function renderCharView() {
   nav.innerHTML = ''
   body.innerHTML = ''
   const chars = state.project?.characters || []
+  // 四个图标按钮（用户 m35663）：角色跟短剧模式共用一份，删掉两边都没。
+  // 放在空态判断之前：一个角色都没有时按钮也要在，否则人会以为这屏没有批量功能。
+  bulk2Bar('chars', '#char-bulk', chars.map((c) => c.id), async (ids) => {
+    unwrap(await api.deleteCharacters(state.projectId, ids))
+    state.project = unwrap(await api.readProject(state.projectId))
+    if (ids.includes(state.pick.char)) state.pick.char = ''
+    renderCharView()
+  })
   if (!chars.length) {
     nav.appendChild(el('div', 'sub-group', '还没有角色'))
     body.appendChild(
@@ -2620,17 +3347,33 @@ function renderCharView() {
     )
     return
   }
+  // 四个图标按钮（用户 m35663）：角色跟短剧模式共用一份，删掉两边都没。
+  bulk2Bar('chars', '#char-bulk', chars.map((c) => c.id), async (ids) => {
+    unwrap(await api.deleteCharacters(state.projectId, ids))
+    state.project = unwrap(await api.readProject(state.projectId))
+    if (ids.includes(state.pick.char)) state.pick.char = ''
+    renderCharView()
+  })
   for (const tag of ROLE_TAGS) {
     const list = chars.filter((c) => roleOf(c) === tag.key)
     if (!list.length) continue
     nav.appendChild(el('div', 'sub-group', tag.name))
     for (const c of list) {
-      const row = el('button', `sub-row${state.pick.char === c.id ? ' on' : ''}`)
+      const bc = bulk2.chars
+      const picked = bc.on && bc.sel.has(c.id)
+      const row = el('button', `sub-row${state.pick.char === c.id ? ' on' : ''}${picked ? ' picked' : ''}`)
       row.type = 'button'
       row.dataset.id = c.id
+      if (bc.on) row.appendChild(el('span', 'bulk-check' + (picked ? ' on' : '')))
       row.appendChild(el('span', 'sub-row-name', c.name || c.id))
       row.appendChild(el('span', 'sub-row-meta', c.formLabel || ''))
       row.onclick = () => {
+        if (bc.on) {
+          if (bc.sel.has(c.id)) bc.sel.delete(c.id)
+          else bc.sel.add(c.id)
+          renderCharView()
+          return
+        }
         state.pick.char = c.id
         renderCharView()
       }
@@ -2643,20 +3386,264 @@ function renderCharView() {
 }
 
 function charEditor(c) {
-  const box = el('div')
-  const head = el('div', 'entry-head')
-  const name = el('input', 'entry-title')
+  const box = el('div', 'cf')
+  const save = () => scheduleCharSave()
+
+  /** 一块：标题 + 控件 + 右下角字数（参考用户给的那张表单，m36617）。 */
+  const field = (label, node, { counter = 0, hint = '' } = {}) => {
+    const wrap = el('div', 'cf-field')
+    wrap.appendChild(el('div', 'cf-label', label))
+    wrap.appendChild(node)
+    if (hint) wrap.appendChild(el('div', 'cf-hint', hint))
+    if (counter) {
+      const cnt = el('div', 'cf-count', `0 / ${counter}`)
+      const sync = () => {
+        cnt.textContent = `${String(node.value || '').length} / ${counter}`
+      }
+      node.addEventListener('input', sync)
+      sync()
+      wrap.appendChild(cnt)
+    }
+    return wrap
+  }
+
+  /**
+   * 多个小标签（别名、标签）：输入框回车/逗号加一个，点 × 删一个。
+   * 值存在数组里，保存时整条写回角色。
+   */
+  const chips = (values, { placeholder = '', presets = [], max = 20, onChange = null } = {}) => {
+    const list = (Array.isArray(values) ? values : []).map((s) => String(s || '').trim()).filter(Boolean)
+    // 改完必须把数组回写给角色：只改本地 list 不落库，保存后读回来还是空的
+    // （第一版就漏了这一步，界面上胶囊在、project.json 里是 []）。
+    const commit = () => {
+      if (typeof onChange === 'function') onChange(list.slice())
+    }
+    const wrap = el('div', 'cf-chips')
+    const input = el('input', 'cf-chip-in')
+    input.placeholder = placeholder
+    const paint = () => {
+      wrap.innerHTML = ''
+      for (const v of list) {
+        const tag = el('span', 'cf-chip')
+        tag.appendChild(el('span', 'cf-chip-t', v))
+        const x = el('button', 'cf-chip-x', '×')
+        x.type = 'button'
+        x.onclick = () => {
+          const at = list.indexOf(v)
+          if (at >= 0) list.splice(at, 1)
+          paint()
+          commit()
+          save()
+        }
+        tag.appendChild(x)
+        wrap.appendChild(tag)
+      }
+      wrap.appendChild(input)
+      input.placeholder = list.length ? '' : placeholder
+    }
+    const push = (raw) => {
+      for (const piece of String(raw).split(/[、,，\n]/)) {
+        const v = piece.trim()
+        if (!v || list.includes(v) || list.length >= max) continue
+        list.push(v)
+      }
+      paint()
+      commit()
+      save()
+    }
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
+        e.preventDefault()
+        push(input.value)
+        input.value = ''
+      } else if (e.key === 'Backspace' && !input.value && list.length) {
+        list.pop()
+        paint()
+        commit()
+        save()
+      }
+    }
+    input.onblur = () => {
+      if (input.value.trim()) {
+        push(input.value)
+        input.value = ''
+      }
+    }
+    paint()
+    const out = { node: wrap, list }
+    if (presets.length) {
+      const quick = el('div', 'cf-presets')
+      for (const p of presets) {
+        const b = el('button', 'cf-preset', p)
+        b.type = 'button'
+        b.onclick = () => push(p)
+        quick.appendChild(b)
+      }
+      out.extra = quick
+    }
+    return out
+  }
+
+  // ---- 角色名称
+  const name = el('input', 'cf-input entry-title')
   name.value = c.name || ''
   name.placeholder = '角色名'
+  name.maxLength = 10
   name.oninput = () => {
     c.name = name.value
     // 左栏那一行要跟着变，否则改完名字左边还写着「新角色」，
     // 看上去像没改成。只改这一行的文字，不整栏重建 —— 重建会把焦点抢走。
     const row = document.querySelector(`#char-nav .sub-row[data-id="${c.id}"] .sub-row-name`)
     if (row) row.textContent = c.name || c.id
-    scheduleCharSave()
+    save()
   }
-  const del = el('button', 'btn ghost mini', '删掉')
+  const nameField = field('角色名称', name, { counter: 10 })
+  nameField.classList.add('cf-narrow')
+  box.appendChild(nameField)
+
+  // ---- 别名
+  const alias = chips(c.aliases, {
+    placeholder: '输入别名后按回车，可加多个',
+    onChange: (v) => {
+      c.aliases = v
+    },
+  })
+  const aliasField = field('别名', alias.node)
+  aliasField.classList.add('cf-narrow')
+  box.appendChild(aliasField)
+  if (alias.extra) aliasField.appendChild(alias.extra)
+
+  // ---- 主要 / 次要
+  const seg = el('div', 'entry-fields')
+  const roleChips = []
+  for (const tag of ROLE_TAGS) {
+    const b = el('button', 'entry-chip', tag.name)
+    b.type = 'button'
+    b.dataset.role = tag.key
+    b.onclick = () => {
+      c.role = tag.key === 'main' ? '主角' : '配角'
+      paintRoleChips(roleChips, roleOf(c))
+      save()
+    }
+    roleChips.push(b)
+    seg.appendChild(b)
+  }
+  paintRoleChips(roleChips, roleOf(c))
+  box.appendChild(field('角色定位', seg))
+
+  // ---- 性别
+  const gender = el('div', 'cf-radios')
+  const gopts = [
+    ['男', '男'],
+    ['女', '女'],
+    ['未知', '未知'],
+  ]
+  const paintGender = () => {
+    for (const b of gender.children) {
+      const on = (b.dataset.v || '未知') === (c.gender || '未知')
+      b.classList.toggle('on', on)
+      b.setAttribute('aria-pressed', on ? 'true' : 'false')
+    }
+  }
+  for (const [v, label] of gopts) {
+    const b = el('button', 'cf-radio', label)
+    b.type = 'button'
+    b.dataset.v = v
+    b.onclick = () => {
+      c.gender = v
+      paintGender()
+      save()
+    }
+    gender.appendChild(b)
+  }
+  paintGender()
+  box.appendChild(field('性别', gender))
+
+  // ---- 性格
+  const personality = el('textarea', 'cf-area')
+  personality.value = c.personality || ''
+  personality.maxLength = 500
+  personality.rows = 3
+  personality.placeholder = '别写形容词堆砌，写他在压力下会怎么做'
+  personality.oninput = () => {
+    c.personality = personality.value
+    save()
+  }
+  box.appendChild(field('性格', personality, { counter: 500 }))
+
+  // ---- 标签
+  const TAG_PRESETS = ['主角', '反派', '导师', '恋人', '亲友', '对手', '工具人']
+  const tags = chips(c.tags, {
+    placeholder: '选一个，或者自己打一个后回车',
+    presets: TAG_PRESETS,
+    onChange: (v) => {
+      c.tags = v
+    },
+  })
+  const tagField = field('标签', tags.node)
+  if (tags.extra) tagField.appendChild(tags.extra)
+  box.appendChild(tagField)
+
+  // ---- 背景
+  const background = el('textarea', 'cf-area')
+  background.value = c.background || ''
+  background.maxLength = 500
+  background.rows = 4
+  background.placeholder = '年龄、外貌、身高、身材、职业、与主角关系、在故事里起什么作用、缺陷'
+  background.oninput = () => {
+    c.background = background.value
+    save()
+  }
+  box.appendChild(field('背景', background, { counter: 500 }))
+
+  // ---- 人物小传
+  const bio = el('textarea', 'cf-area')
+  bio.value = c.bio || ''
+  bio.maxLength = 6000
+  bio.rows = 6
+  bio.placeholder = '他从哪来、经历了什么、为什么变成现在这样'
+  bio.oninput = () => {
+    c.bio = bio.value
+    save()
+  }
+  box.appendChild(field('人物小传', bio, { counter: 6000 }))
+
+  // ---- 台词
+  const quotes = el('textarea', 'cf-area')
+  quotes.value = c.quotes || ''
+  quotes.maxLength = 6000
+  quotes.rows = 3
+  quotes.placeholder = '最能代表他的一句话，可以直接抄进正文'
+  quotes.oninput = () => {
+    c.quotes = quotes.value
+    save()
+  }
+  box.appendChild(field('台词', quotes, { counter: 6000 }))
+
+  // ---- 原有的几块，保留（用户 m36619：说话方式、身份、关系要留着；
+  //      想要什么 / 怕什么 / 弧光 用户 m36691 说不要了，已去掉）
+  for (const [key, label, ph] of [
+    ['identity', '身份', '她是谁、干什么的、在这个故事里站在哪一边'],
+    ['speakingStyle', '说话方式', '口头禅、句子长短、爱不爱绕弯子'],
+    ['relations', '关系', '跟谁什么关系，一行一条'],
+  ]) {
+    const ta = el('textarea', 'cf-area')
+    ta.rows = key === 'relations' ? 4 : 3
+    const cur = key === 'relations'
+      ? (Array.isArray(c.relations) ? c.relations.map((r) => (typeof r === 'string' ? r : r?.name || '')).join('\n') : '')
+      : c[key] || ''
+    ta.value = cur
+    ta.placeholder = ph
+    ta.oninput = () => {
+      if (key === 'relations') c.relations = ta.value.split('\n').map((s) => s.trim()).filter(Boolean)
+      else c[key] = ta.value
+      save()
+    }
+    box.appendChild(field(label, ta))
+  }
+
+  // ---- 删掉（放在最后，不跟名字抢位置）
+  const del = el('button', 'btn ghost mini cf-del', '删掉这个角色')
   del.onclick = async () => {
     const ok = await askConfirm({
       title: `删掉「${c.name || '这个角色'}」？`,
@@ -2676,63 +3663,9 @@ function charEditor(c) {
       toast(e.message, 'error')
     }
   }
-  head.appendChild(name)
-  head.appendChild(del)
-  box.appendChild(head)
-
-  // 主 / 次
-  //
-  // 点一下只改这两个 chip 自己的样式，不重建整栏 —— 以前这里调 renderCharView()，
-  // 整栏重建会把正在写的 textarea 和光标一起冲掉，而且 chip 的选中态只靠
-  // 内联 borderColor，重建前后几乎看不出差别，人就会以为「点了没反应、选不了」。
-  const seg = el('div', 'entry-fields')
-  const chips = []
-  for (const tag of ROLE_TAGS) {
-    const b = el('button', 'entry-chip', tag.name)
-    b.type = 'button'
-    b.dataset.role = tag.key
-    b.onclick = () => {
-      c.role = tag.key === 'main' ? '主角' : '配角'
-      paintRoleChips(chips, roleOf(c))
-      scheduleCharSave()
-      // 角色卡标题下的小字（如果有）也跟着走
-      const badge = box.querySelector('.char-role')
-      if (badge) badge.textContent = tag.name
-    }
-    chips.push(b)
-    seg.appendChild(b)
-  }
-  paintRoleChips(chips, roleOf(c))
-  box.appendChild(seg)
-
-  for (const [key, label, ph] of [
-    ['identity', '身份', '她是谁、干什么的、在这个故事里站在哪一边'],
-    ['personality', '性格', '别写形容词堆砌，写他在压力下会怎么做'],
-    ['speakingStyle', '说话方式', '口头禅、句子长短、爱不爱绕弯子'],
-    ['goal', '想要什么', '他主动追求的东西（推动情节）'],
-    ['fear', '怕什么', '他最不想失去的东西（制造张力）'],
-    ['arc', '弧光', '从什么样变成什么样'],
-    ['relations', '关系', '跟谁什么关系，一行一条'],
-  ]) {
-    const wrap = el('div', 'field')
-    wrap.appendChild(el('label', 'field-label', label))
-    const ta = el('textarea', 'field-area')
-    const cur = key === 'relations'
-      ? (Array.isArray(c.relations) ? c.relations.map((r) => (typeof r === 'string' ? r : r?.name || '')).join('\n') : '')
-      : c[key] || ''
-    ta.value = cur
-    ta.placeholder = ph
-    ta.oninput = () => {
-      if (key === 'relations') c.relations = ta.value.split('\n').map((s) => s.trim()).filter(Boolean)
-      else c[key] = ta.value
-      scheduleCharSave()
-    }
-    wrap.appendChild(ta)
-    box.appendChild(wrap)
-  }
+  box.appendChild(del)
   return box
 }
-
 let charSaveTimer = 0
 function scheduleCharSave() {
   clearTimeout(charSaveTimer)
@@ -2772,6 +3705,12 @@ async function newCharacter() {
     id: `CH${String(maxN + 1).padStart(2, '0')}`,
     name: '新角色',
     role: '主角',
+    gender: '未知',
+    aliases: [],
+    tags: [],
+    background: '',
+    bio: '',
+    quotes: '',
     look: '',
     lookEn: '',
     personality: '',
@@ -3436,6 +4375,7 @@ async function agentAct(kind) {
   TRACE_DONE.length = 0
   state.agentBusy = true
   setStatus(kind === 'approve' ? '正在做…' : '跳过这一步…', true)
+  renderQueue()
   try {
     const r = kind === 'approve' ? await api.agentApprove(id) : await api.agentSkip(id)
     if (r && r.ok === false) toast(r.error || '没成功', 'error')
@@ -3556,6 +4496,14 @@ function renderQueue() {
     stop.disabled = !state.agentBusy
     stop.textContent = '暂停'
   }
+  // 输入框下面那个：一直看得见，忙的时候才点得动。
+  const pause = $('#btn-pause')
+  if (pause) {
+    // 一直可点：主进程忙不忙，渲染层的 state.agentBusy 不一定知道。
+    pause.disabled = false
+    pause.textContent = '暂停'
+    pause.classList.toggle('danger', Boolean(state.agentBusy))
+  }
   const boxEl = $('#queue-box')
   const list = $('#queue-list')
   const count = $('#queue-count')
@@ -3595,6 +4543,7 @@ async function sendNow(text) {
   TRACE.length = 0
   state.agentBusy = true
   setStatus('正在想…', true)
+  renderQueue()
   try {
     const r = await api.agentSend(state.projectId, text)
     if (r && r.ok === false) throw new Error(r.error || '发送失败')
@@ -3731,8 +4680,7 @@ function syncAgentMode() {
   const b = $('#agent-mode')
   if (!b) return
   const m = AGENT_MODES.find((x) => x[0] === agentMode) || AGENT_MODES[0]
-  b.dataset.mode = m[0]
-  b.textContent = m[1]
+  b.value = m[0]
   b.title = m[2]
 }
 
@@ -3745,8 +4693,7 @@ function syncDraftTarget() {
   const b = $('#draft-target')
   if (!b) return
   const t = DRAFT_TARGETS.find((x) => x[0] === draftTarget) || DRAFT_TARGETS[0]
-  b.dataset.target = t[0]
-  b.textContent = t[1]
+  b.value = t[0]
   b.title = t[2]
 }
 
@@ -4426,7 +5373,23 @@ function bind() {
     }
   }
 
-  $('#btn-ch-del').onclick = async () => {
+  // 正文右上角「保存」（用户 m35495）：平时 900ms 自动存一次，这个按钮是「我就要现在存」。
+$('#btn-ch-save').onclick = async () => {
+  const btn = $('#btn-ch-save')
+  btn.disabled = true
+  try {
+    await flushAll()
+    paintSaveState('saved', '已保存')
+    toast('已保存')
+  } catch (e) {
+    paintSaveState('bad', '保存失败')
+    toast(e.message, 'error')
+  } finally {
+    btn.disabled = false
+  }
+}
+
+$('#btn-ch-del').onclick = async () => {
     if (!state.chapterId) return
     const ch = state.chapters.find((c) => c.id === state.chapterId)
     const ok = await askConfirm({
@@ -4537,12 +5500,14 @@ function bind() {
   $('#btn-send').onclick = submit
   // 暂停：掐掉正在等的那次模型请求，并阻止下一步动手。
   // 只在忙的时候有反应（按钮本身也是忙了才显示，见 renderQueue）。
-  const stopBtn = $('#btn-stop')
-  if (stopBtn) {
-    stopBtn.onclick = async () => {
-      if (!state.agentBusy) return
-      stopBtn.disabled = true
-      stopBtn.textContent = '正在停…'
+  // 两个入口共用这一段：Agent 面板标题栏那个（#btn-stop，忙了才出现）
+  // 和输入框下面那个（#btn-pause，一直可见、空闲时灰着）—— 用户 m35548。
+  const pauseAgent = async (btn) => {
+    {
+      // 不能因为 state.agentBusy 是 false 就提前返回：主进程那边的忙碌标记
+      // 可能还立着（上一轮没收尾、另一个窗口在跑），那正是最需要掐的时候。
+      if (btn) btn.disabled = true
+      if (btn) btn.textContent = '正在停…'
       setStatus('正在停…', true)
       // 看门狗：主进程如果连「我停了」都回不来（IPC 本身出错、窗口正在关），
       // 按钮不能永远停在「正在停…」。20 秒后强制归位并如实说一句。
@@ -4557,6 +5522,7 @@ function bind() {
         const r = await api.agentAbort(state.projectId)
         if (r && r.ok === false) toast(r.error || '没停下来', 'error')
         else if (r?.data && r.data.stopped === false) {
+          toast('现在没有在跑的东西，不用停', 'info')
           // 主进程那边没在跑：本地状态归位，否则按钮永远卡在「正在停…」且点不动
           state.agentBusy = false
           setStatus('待命', false)
@@ -4570,10 +5536,15 @@ function bind() {
         renderQueue()
       } finally {
         clearTimeout(watchdog)
+        if (btn) btn.textContent = '暂停'
         renderQueue()
       }
     }
   }
+  const stopBtn = $('#btn-stop')
+  if (stopBtn) stopBtn.onclick = () => pauseAgent(stopBtn)
+  const pauseBtn = $('#btn-pause')
+  if (pauseBtn) pauseBtn.onclick = () => pauseAgent(pauseBtn)
   $('#queue-head').onclick = () => $('#queue-box').classList.toggle('open')
   $('#btn-clear-chat').onclick = async () => {
     if (!state.projectId) return
@@ -4596,9 +5567,8 @@ function bind() {
   }
   $('#btn-agent-reset').onclick = () => $('#btn-clear-chat').onclick()
 
-  $('#agent-mode').onclick = async () => {
-    const order = ['step', 'auto', 'full']
-    const next = order[(order.indexOf(agentMode) + 1) % order.length]
+  $('#agent-mode').onchange = async (e) => {
+    const next = String(e.target.value || 'step')
     agentMode = next
     syncAgentMode()
     try {
@@ -4608,8 +5578,8 @@ function bind() {
     }
   }
 
-  $('#draft-target').onclick = async () => {
-    const next = draftTarget === 'commit' ? 'candidate' : 'commit'
+  $('#draft-target').onchange = async (e) => {
+    const next = String(e.target.value || 'commit')
     draftTarget = next
     syncDraftTarget()
     try {
