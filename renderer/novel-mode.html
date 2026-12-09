@@ -480,9 +480,8 @@
       <div class="composer-actions">
         <span id="status" class="status"></span>
         <button id="btn-clear-chat" class="btn ghost accent-fill" title="删掉对话记录，正文与章节一个都不动">删记录</button>
-        <!-- 暂停：只在真在跑的时候出现。掐掉正在等的那次模型请求，已经写好的正文一个字不动 -->
-        <button id="btn-stop" class="btn danger" type="button" title="停下这一轮。已经写好的正文留着，不会撤回去" hidden>暂停</button>
-        <!-- 暂停：直接掐掉正在跑的这一轮（用户 m35548）。空闲时灰着但不藏，否则人会以为没这个功能。 -->
+        <!-- 暂停只有一个（用户 m37590：这里原来并排两个「暂停」）。
+             空闲时灰着但不藏，否则人会以为没这个功能（用户 m35548）。 -->
         <button id="btn-pause" class="btn ghost" type="button" title="暂停：掐掉正在跑的这一轮，已经写进正文的字一个都不动">暂停</button>
         <button id="btn-send" class="btn primary accent-fill">交给小说家</button>
       </div>
@@ -851,6 +850,14 @@
           <div class="sw-text"><b>Agent 通知</b><span>窗口未激活时，Agent 完成回答或等待确认会发送通知。</span></div>
           <label class="tg"><input type="checkbox" id="cfg-agent-notify" /><span></span></label>
         </div>
+        <div class="sw-row">
+          <div class="sw-text">
+            <b>单轮最大工具调用数</b>
+            <span>Agent 一口气最多执行多少个动作（读文件、写字、出图都算）。0 = 不限，这是默认；填正数才限制，写多少就是多少。</span>
+          </div>
+          <input id="cfg-agent-max-tool-calls" type="number" min="0" step="1" placeholder="0 = 不限"
+                 style="width:110px;flex:none;margin-top:0" title="0 表示不限；正数表示这一轮最多执行多少个工具动作。" />
+        </div>
       </section>
 
       <!-- 写作：小说模式自己的那一组。短剧模式没有这一块。 -->
@@ -1075,7 +1082,7 @@
             <div id="llm-provider-note" class="provider-note"></div>
             <label id="set-llm-key-row">API Key（可填多个，一行一个）<textarea id="set-llm-key" rows="2" placeholder="sk-...&#10;sk-...（一行一个，额度用完自动换下一个）"></textarea></label>
             <label>Base URL<input id="set-llm-base" type="text" placeholder="https://..." /></label>
-            <label>模型<select id="set-llm-model-select"></select></label>
+            <label>模型<select id="set-llm-model-select" data-mp data-mp-kind="llm"></select></label>
             <div class="row" style="margin-top:2px">
               <span class="hint" style="margin:0">思考强度</span>
               <button id="btn-probe-llm-effort" class="btn ghost mini" type="button" style="margin-left:auto" title="实测这个模型到底认哪几档（每档一次请求，只花几个 token）">实测</button>

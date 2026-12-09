@@ -243,3 +243,10 @@ desktop.ini
 
 # 音频工具（anyaudio）产生的临时工程，不进仓库
 .anyaudio/
+
+# 2026-12-09：开发期截图（根目录），不进公开库
+/bulk2-novel.png
+/ch-save.png
+/detail-btns.png
+/sa-detail.png
+/sa-list.png

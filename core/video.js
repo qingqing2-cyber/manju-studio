@@ -733,7 +733,7 @@ export async function generateVideo(providerId, opts) {
   const { prompt, imageFile, outPath, srtText, srtPath, signal, onProgress } = opts
   const p = resolveVideoProvider(providerId)
   // 本地通道不需要 API Key：豆包桌面版走本机已登录的豆包，comfyui-video 走本机服务
-  if (!['doubao-desktop', 'kling-video', 'comfyui-video', 'comfyui-video-cloud', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video'].includes(p.kind) && !p.apiKey) {
+  if (!['doubao-desktop', 'kling-video', 'comfyui-video', 'comfyui-video-cloud', 'comyflash-video', 'comyflash-video-ltx', 'framepack', 'magpie-video', 'h3-ncnn'].includes(p.kind) && !p.apiKey) {
     throw new Error(`${p.label} 还没填 API Key，去「设置 → 视频通道」填一下`)
   }  if (!prompt || !String(prompt).trim()) throw new Error('这一镜没有可用的提示词')
   // 豆包画布支持纯文生视频（不需要首帧）；H3 的 ref2va 能纯文字出片（参考图可选），其余通道必须有首帧

@@ -146,12 +146,41 @@ registerBundle({
       },
     },
   ],
+  // 界面传参的声明（2026-12-08 审计：cap:call 要有参数校验）。
+  paramSchema: { detail: { type: 'string' } },
   api: {
     read: readTodo,
     /** 界面用：给设置页详情面板画清单。 */
     detail(projectId) {
       const list = readTodo(projectId)
       return list === null ? { ok: false, why: '项目不存在' } : { ok: true, todo: list, text: render(list) }
+    },
+    /**
+     * 界面用：点一下清单行就翻状态（2026-12-09 用户 m41470「能创建任务」）。
+     * 只允许 todo ↔ done；doing 是模型自己标的「正在做」，不该由界面手点。
+     */
+    toggle(projectId, id) {
+      const list = readTodo(projectId)
+      if (list === null) return bad('项目不存在')
+      const i = list.findIndex((x) => x.id === String(id || ''))
+      if (i < 0) return bad(`没有 ${id}`)
+      const next = list.map((x) => ({ ...x }))
+      next[i].state = next[i].state === 'done' ? 'todo' : 'done'
+      next[i].at = new Date().toISOString()
+      writeTodo(projectId, next)
+      return ok(`${id} → ${next[i].state === 'done' ? '做完了' : '待做'}`, { todo: next, text: render(next) })
+    },
+    /** 界面用：加一条。 */
+    add(projectId, text) {
+      const list = readTodo(projectId)
+      if (list === null) return bad('项目不存在')
+      const t = clip(String(text ?? ''), 200)
+      if (!t) return bad('要写这一条做什么')
+      if (list.length >= MAX_ITEMS) return bad(`清单已经 ${MAX_ITEMS} 条了`)
+      const item = { id: nextId(list), text: t, state: 'todo', at: new Date().toISOString() }
+      const next = [...list, item]
+      writeTodo(projectId, next)
+      return ok(`加了 ${item.id}：${t}`, { todo: next, text: render(next) })
     },
   },
 })

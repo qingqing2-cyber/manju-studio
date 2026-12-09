@@ -502,7 +502,8 @@ export function bindMemoryCat(ctx) {
         if (!r?.ok) return toast(r?.error || '体检失败', 'error')
         const d = r.data || {}
         const bits = []
-        if (d.dup?.length) bits.push(`${d.dup.length} 组疑似重复`)
+        if (d.dup?.length) bits.push(`${d.dup.length} 组完全重复`)
+        if (d.nearDup?.length) bits.push(`${d.nearDup.length} 组疑似重复`)
         if (d.oversize?.length) bits.push(`${d.oversize.length} 条太长`)
         if (d.thin?.length) bits.push(`${d.thin.length} 条太短`)
         if (d.stale?.length) bits.push(`${d.stale.length} 条失效`)

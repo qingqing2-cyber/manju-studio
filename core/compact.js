@@ -35,8 +35,18 @@ export const DEFAULT_BUDGET = 40000
 /** 压缩后至少留这么多条原文（正在做的事要看全）。 */
 const KEEP_RECENT = 12
 
-/** 一次最多存多少个压缩块（防止 compact 文件无限长）。 */
+/** 一次最多存多少个压缩块（**带原文**的那些）。超出上限的旧块降级成「只留摘要」。 */
 const MAX_BLOCKS = 40
+
+/**
+ * 降级后最多留多少条「只留摘要」的旧块。
+ *
+ * 为什么要有这一档：原来超限是整块丢 —— 连原文一起没了，那些早被折叠的内容
+ * 就再也展不回来（context_expand / context_search 都查不到）。那等于「它忘了」。
+ * 现在超限的旧块**降级而不是丢弃**：摘要留着（模型至少知道那时候干过什么），
+ * 原文丢掉（省空间）。降级块的上限也是有限的，否则摘要会无限堆积。
+ */
+const MAX_ARCHIVED = 60
 
 const FILE = '.agent-compact.json'
 
@@ -55,20 +65,69 @@ export function blocks(projectId) {
   }
 }
 
+/**
+ * 写盘。
+ *
+ * 两件事在这里一起做：
+ *
+ * 1. **超限的旧块降级而不是丢弃**（2026-12-09 修正）。原来 `slice(-MAX_BLOCKS)`
+ *    是整块丢 —— 连 `original`（原文）一起没了，那些早被折叠的内容就再也展不回来，
+ *    context_expand / context_search 都查不到。现在只保留最近 MAX_BLOCKS 个**带原文**的块，
+ *    更早的块降级成「只留摘要」（`originalDropped: true`），最多再留 MAX_ARCHIVED 个。
+ *    代价是 compact 文件变大一点，收益是「展不回原文」变成「原文已超出保留上限」
+ *    这种**明说的**状态，而不是悄无声息地消失。
+ *
+ * 2. **临时文件名带 pid + 时间戳**（2026-12-09 修正）。原来用的是固定的 `${dest}.tmp`：
+ *    两个写入者同时写同一个项目时，A 写完 tmp 还没 rename，B 把同一个 tmp 覆盖成
+ *    自己的内容，A 的 rename 搬上去的就是 B 的内容 —— A 的改动凭空消失且不报错。
+ *    core/store.js 早就踩过这个坑并改成 pid+时间戳，这里（和 memory.js）当时漏了。
+ */
 function writeBlocks(projectId, list) {
-  const keep = list.slice(-MAX_BLOCKS)
+  const all = Array.isArray(list) ? list : []
+  // 带原文的块按原序在前，取最近 MAX_BLOCKS 个；其余的降级。
+  const fullIdx = []
+  for (let i = 0; i < all.length; i++) {
+    if (Array.isArray(all[i]?.original) && all[i].original.length) fullIdx.push(i)
+  }
+  const keepFull = new Set(fullIdx.slice(-MAX_BLOCKS))
+  const keep = []
+  let archived = 0
+  for (let i = 0; i < all.length; i++) {
+    const b = all[i]
+    if (keepFull.has(i)) {
+      keep.push(b)
+      continue
+    }
+    // 降级：留摘要，原文清掉（并标出来，展开时能说清为什么展不出）
+    archived += 1
+    if (archived > MAX_ARCHIVED) continue // 降级块也有上限，再早就真的不要了
+    keep.push({ ...b, original: [], originalDropped: true })
+  }
   const dest = fileOf(projectId)
   // 项目目录可能还没建（新项目第一次压缩就是这种情况）。不建目录的话
   // 写盘会 ENOENT，而调用方只打一行日志 —— 结果是「压了但展不开」，
   // 事后想调回原文才发现根本没有。所以这里自己建。
   fs.mkdirSync(path.dirname(dest), { recursive: true })
-  const tmp = `${dest}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify({ version: 1, blocks: keep }, null, 1), 'utf8')
-  fs.renameSync(tmp, dest)
+  const tmp = `${dest}.tmp-${process.pid}-${Date.now().toString(36)}`
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, blocks: keep }, null, 1), 'utf8')
+    fs.renameSync(tmp, dest)
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    throw e
+  }
   return keep
 }
 
-const plain = (s) => String(s ?? '').replace(/\s+/g, ' ').trim()
+const plain = (s) =>
+  String(s ?? '')
+    // 上游退化响应会把工具标记写进正文（billion-context #8438）：摘要里不能带着它。
+    .replace(/<｜[^>]*>/g, ' ')
+    .replace(/<\/?｜[^>]*>/g, ' ')
+    .replace(/<\|[^>]*\|>/g, ' ')
+    .replace(/placeholder_ignore/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
 const cut = (s, n) => {
   const t = plain(s)
   return t.length > n ? `${t.slice(0, n)}…` : t
@@ -112,19 +171,50 @@ export function decisionsOf(items) {
 }
 
 /**
- * 「还没做完的」：最后一次失败、以及还没被后续步骤覆盖的待办。
+ * 「还没做完的」。
  *
- * 判据刻意简单：最后 20 条里失败的工具调用 + 最后一条 compact 之前没成功的那个工具。
- * 复杂判据在这个场景里没必要 —— 摘要是给人看的一眼，不是账本。
+ * 2026-12-09 修正判据。原来只看**最后 20 条**里的失败工具调用（还只取最后 3 个），
+ * 后果是：早期失败的事（比如第 10 步失败、之后 20 步都没再碰它）会落在摘要之外，
+ * 模型压完就「忘了还有件事没做」。而【已经定下的】那边 `decisionsOf()` 一直保留 6 条
+ * —— 决定留下了、待办没留下，这个不对称是错的。
+ *
+ * 现在的判据：**一次失败，只有在「后来没有一次同 key 的成功」时才算未完成**。
+ *   · key 用工具名 + 参数算（与循环守卫同一套 argsKey）。**只有带 key 的条目才能互相覆盖** ——
+ *     老历史里没有 key，只按工具名覆盖的话，「一次 write_chapter 失败」会被后面
+ *     另一次 write_chapter 成功盖掉，而那两次根本不是同一件事（参数不同）。
+ *     没有 key 的失败一律保留：宁可多提醒一句，别让它凭空消失。
+ *   · 覆盖只看**之后**的成功：隔 50 步之后又把它做成了，就不算未完成。
+ *   · 超过上限时**两头留**（最老的 2 条 + 最新的若干条）：最老的那两条正是
+ *     「被时间冲走、最容易被忘」的那些，只留最新的等于没改。
  */
+const MAX_UNFINISHED = 5
+const MAX_OLDEST_KEPT = 2
+
 export function unfinishedOf(items) {
   const list = Array.isArray(items) ? items : []
-  const tail = list.slice(-20)
-  const fails = tail
-    .filter((m) => m?.role === 'tool' && m.ok === false)
-    .slice(-3)
-    .map((m) => `- 失败：${m.tool || '工具'} —— ${cut(m.feed || m.text, 120)}`)
-  return fails
+  // 从后往前扫，维护「已经在我之后成功过的 key」
+  const succeededAfter = new Set()
+  const fails = []
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i]
+    if (!m || m.role !== 'tool') continue
+    const k = m.key ? String(m.key) : ''
+    if (m.ok === false) {
+      // 没有 key 的老条目不做覆盖判断 —— 宁可留着提醒，别当成已完成
+      if (k && succeededAfter.has(k)) continue
+      fails.push(m)
+    } else if (k) {
+      succeededAfter.add(k)
+    }
+  }
+  fails.reverse() // 回到时间顺序
+  let picked = fails
+  if (fails.length > MAX_UNFINISHED) {
+    const oldest = fails.slice(0, MAX_OLDEST_KEPT)
+    const newest = fails.slice(-(MAX_UNFINISHED - MAX_OLDEST_KEPT))
+    picked = [...oldest, ...newest]
+  }
+  return picked.map((m) => `- 失败：${m.tool || '工具'} —— ${cut(m.feed || m.text, 120)}`)
 }
 
 /** 确定性摘要：不调模型，永远可用。 */
@@ -149,6 +239,40 @@ function digestOf(items) {
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+/**
+ * 从旧摘要里挑出「还有效的事实」。
+ *
+ * 剥掉的元信息：
+ *   · 「已压缩成摘要」「原文可用 context_expand(...)」这类指针 —— 它们描述的是
+ *     「这是一份摘要」，带进新摘要就成了摘要的摘要。
+ *   · 空的「（前面 N 条略）」这类占位。
+ *
+ * 留下的：具体说了什么、定了什么、失败了什么。
+ */
+const CARRY_MAX_LINES = 8
+const CARRY_MAX_CHARS = 120
+function carryFacts(list) {
+  const heads = (Array.isArray(list) ? list : []).filter((m) => m && m.role === 'compact')
+  const out = []
+  const seen = new Set()
+  for (const h of heads) {
+    for (const raw of String(h.text ?? '').split(/\r?\n/)) {
+      const line = raw.replace(/^\s*[-*·]\s*/, '').trim()
+      if (!line) continue
+      // 元信息行：它描述的是「这是一份摘要」，不是事实本身
+      if (/已压缩成摘要|context_expand|前面\s*\d+\s*条略/.test(line)) continue
+      const cut = line.length > CARRY_MAX_CHARS ? line.slice(0, CARRY_MAX_CHARS) : line
+      const key = cut.slice(0, 40)
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(cut)
+      if (out.length >= CARRY_MAX_LINES) break
+    }
+    if (out.length >= CARRY_MAX_LINES) break
+  }
+  return out.length ? out.join('\n') : ''
 }
 
 function toolLines(s) {
@@ -198,9 +322,71 @@ export async function modelDigest(items, { llm, signal, chat }) {
  *   - `history` 是替换后的数组（压过的话第一项是 `role:'compact'` 的摘要）；
  *   - `block` 是这次的压缩记录（没压就是 null）。
  */
+/**
+ * 摘要是不是「上游退化响应」的垃圾。
+ *
+ * 2026-12-08 用户 m39773：重启后 Agent 说「什么都忘了」。查出来最后一条摘要正文是
+ * `<｜DSML｜ calls> <｜DSML｜ invoke name="acp_status">` —— 模型把工具调用标记泄漏进了
+ * 摘要正文（billion-context #8438 同族）。这种摘要比没有更糟：它把真实历史挤掉，
+ * 又什么都没说。
+ */
+function looksDegenerate(text) {
+  const s = String(text || '')
+  if (!s.trim()) return true
+  if (/<｜|DSML|placeholder_ignore|invoke name=/i.test(s)) return true
+  // 正常摘要一定有中文；整段没有汉字（全符号/全英文标记）也当坏的。
+  if (!/[\u4e00-\u9fa5]/.test(s)) return true
+  return false
+}
+
+/**
+ * 把历史里已经坏掉的摘要就地换成规则摘要（原文还在 block.original 里）。
+ *
+ * 只修 role==='compact' 且正文退化的那些；block 找不到就跳过（宁可留着也不编）。
+ */
+function repairDigests(projectId, list) {
+  let changed = 0
+  const all = blocks(projectId)
+  const byId = new Map(all.map((b) => [b.id, b]))
+  for (const m of list) {
+    if (!m || m.role !== 'compact') continue
+    if (!looksDegenerate(m.text)) continue
+    const b = byId.get(m.blockId) || all[all.length - 1]
+    if (!b || !Array.isArray(b.original) || !b.original.length) continue
+    const fixed = digestOf(b.original)
+    m.text = `（前面 ${b.items || b.original.length} 条历史已压缩成摘要，原文可用 context_expand({id:"${b.id}"}) 调回来）\n${fixed}`
+    if (b.summary !== fixed) {
+      b.summary = fixed
+      b.by = 'rule'
+    }
+    changed += 1
+  }
+  if (changed) {
+    try {
+      writeBlocks(projectId, all)
+    } catch (e) {
+      console.error('[compact] 回写修好的摘要失败：', e?.message || e)
+    }
+  }
+  return changed
+}
+
 export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET, growth = 0, llm, signal, chat } = {}) {
   const list = Array.isArray(history) ? history : []
+  // 先修历史里已经坏掉的摘要 —— 不依赖这次要不要新压。
+  try {
+    repairDigests(projectId, list)
+  } catch (e) {
+    console.error('[compact] 修摘要失败（继续）：', e?.message || e)
+  }
   const total = list.reduce((n, m) => n + String(m?.feed || m?.text || '').length, 0)
+  // 只把「真实对话」当压缩素材：上一次的摘要（role==='compact'）和被标了 wireSkip 的原文
+  // 都不能再喂进去，否则摘要会变成「摘要的摘要」。2026-12-08 用户那本小说就是这么坏的：
+  // 40 个块压下来，正文只剩一句「做完了：系统 ——（前面 125 条历史已压缩成摘要…）」，
+  // 重启后说「继续」，模型当然像全忘了（m39954）。
+  const real = list.filter((m) => m && m.role !== 'compact' && !m.wireSkip)
+  const realChars = real.reduce((n, m) => n + String(m?.feed || m?.text || '').length, 0)
+  if (real.length < 8) return { history: list, block: null }
 
   // 两层触发（对齐 billion-context）：
   //   压力层 total > budget —— 快到窗口了，立刻压；
@@ -208,17 +394,47 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
   // growth 为 0 时退回老行为（只看 budget），测试和不传 llm 的路径都走这条。
   const prev = blocks(projectId)
   const last = prev[prev.length - 1]
-  const grew = growth > 0 && last ? total - (last.afterChars || 0) : 0
-  if (total <= budget && grew < growth) return { history: list, block: null }
+  // 增量必须按**真实可压内容**算，不能按 total。
+  //
+  // total 里含着一大批 wireSkip 的旧原文（它们本来就留在 history 里给界面展开）。
+  // 用它做差，等于「压过一次之后 total 永远比 afterChars 大几万」，于是每一轮
+  // 都被判成「涨了」——实测 realChars 只有 1640 也照压，白调一次模型，
+  // 还多产一份只概括了 4 条的摘要。
+  const grew = growth > 0 && last ? realChars - (last.afterChars || 0) : 0
+  // growth 为 0 时只看 budget（老行为）。原来的 `grew < growth` 在 growth=0 时
+  // 恒为 false，导致「只给 budget」的调用也照压 —— 修摘要那次就误压了一次。
+  if (realChars <= budget && (growth <= 0 || grew < growth)) return { history: list, block: null }
 
   // 压掉前面这部分，留下的条数不超过 KEEP_RECENT。
-  const keep = Math.min(KEEP_RECENT, Math.max(4, Math.floor(list.length / 3)))
-  const oldItems = list.slice(0, list.length - keep)
-  const recent = list.slice(list.length - keep)
+  const keep = Math.min(KEEP_RECENT, Math.max(4, Math.floor(real.length / 3)))
+  const oldItems = real.slice(0, real.length - keep)
+  const recent = real.slice(real.length - keep)
   if (oldItems.length < 2) return { history: list, block: null }
 
-  const byModel = await modelDigest(oldItems, { llm, signal, chat })
-  const summary = byModel || digestOf(oldItems)
+  // 上一份摘要必须**带过去**。
+  //
+  // 2026-12-09 实测复现：第二次压缩时 oldItems 只包含压缩之后新写的几条，
+  // 而老的 role:'compact' 摘要在下面拼历史时被整条丢掉了 —— 结果是
+  // 「第一次摘要里的画风约定」永远不会进第二次摘要，模型第二次压完就真的忘了。
+  // 用户报的「重启后说继续，它像全忘了」有一半来自这里。
+  //
+  // 正确做法：老摘要不当作可压素材（避免「摘要的摘要」），但要把它作为
+  // 一段已知上下文带进新摘要里，并且上限截断，防止越滚越长。
+  // 上一份摘要不能原样塞进来 —— 那会变成「摘要的摘要」（P2-6 钉的就是这条）。
+  // 但它里面那些**有实质内容**的行必须带走：
+  // 2026-12-09 实测复现 —— 第二次压缩时老摘要被整条丢掉，
+  // 「第一次摘要里的画风约定」从此再也不会进任何一次摘要，模型压完就真的忘了。
+  //
+  // 做法：只取老摘要里的实质行（剥掉「已压缩成摘要」「可用 context_expand」这类元信息），
+  // 最多 8 行、每行 120 字，装进【之前定下的】一节。
+  const carry = carryFacts(list)
+
+  const byModelRaw = await modelDigest(oldItems, { llm, signal, chat })
+  // 退化响应（工具标记泄漏、空正文）不能当摘要用：退回确定性摘要。
+  const byModel = byModelRaw && !looksDegenerate(byModelRaw) ? byModelRaw : ''
+  if (byModelRaw && !byModel) console.error('[compact] 模型摘要像退化响应，改用规则摘要')
+  const fresh = byModel || digestOf(oldItems)
+  const summary = [carry ? `【之前定下的】${carry}` : '', fresh].filter(Boolean).join('\n')
   const block = {
     id: `c${Date.now().toString(36)}`,
     at: Date.now(),
@@ -229,12 +445,20 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
     original: oldItems,
   }
 
+  // 折叠区间（对齐 DSH 的 m00150–m00220）：模型能看见「哪一段被折了」，界面也能显示。
+  const foldFrom = oldItems.find((m) => m && m.ref)?.ref || ''
+  const foldTo = [...oldItems].reverse().find((m) => m && m.ref)?.ref || ''
   const head = {
     role: 'compact',
     blockId: block.id,
+    foldFrom,
+    foldTo,
+    folded: `${oldItems.length} 条`,
     text: `（前面 ${oldItems.length} 条历史已压缩成摘要，原文可用 context_expand({id:"${block.id}"}) 调回来）\n${summary}`,
     at: Date.now(),
   }
+  block.foldFrom = foldFrom
+  block.foldTo = foldTo
   // 压完之后的实际大小：增长层下次从这里算增量，不是从压缩前的 total。
   block.afterChars = [head, ...recent].reduce((n, m) => n + String(m?.text || m?.feed || '').length, 0)
 
@@ -250,14 +474,31 @@ export async function maybeCompact(projectId, history, { budget = DEFAULT_BUDGET
     console.error('[compact] 存压缩块失败（继续，只是不能展开）：', e?.message || e)
   }
 
-  return { history: [head, ...recent], block }
+  // 原文不再从 history 里摘掉：留在原地但标 wireSkip（发给模型时跳过），
+  // 对话框据此能在摘要下面展开「被压掉的 N 条」——用户 m39552 明确要看得到。
+  // block.original 仍然保留一份：context_expand / context_search 走的是那块。
+  const kept = oldItems.map((m) => (m && typeof m === 'object' ? { ...m, wireSkip: true } : m))
+  // 老摘要整条丢掉：它记的就是更早的摘要，留着只会再被喂进下一轮（越压越空）。
+  const oldSkipped = list.filter((m) => m && m.wireSkip && m.role !== 'compact')
+  return { history: [head, ...oldSkipped, ...kept, ...recent], block }
 }
 
-/** 展开一个压缩块（给工具用）。 */
+/**
+ * 展开一个压缩块（给工具用）。
+ *
+ * 2026-12-09：块被降级（原文已超出保留上限）时，返回里带 `originalDropped: true`，
+ * 让调用方能**明说**「原文已经不在了」而不是回一个空数组让人以为「这段本来就没内容」。
+ */
 export function expand(projectId, id) {
+  const want = String(id ?? '').trim()
+  // 空 id 不能去做前缀匹配：''.startsWith 恒真，会把「最近的那块」当成你说的那块。
+  if (!want) return null
   const list = blocks(projectId)
-  const b = list.find((x) => x.id === id) || list.find((x) => x.id.startsWith(String(id || '')))
+  const b = list.find((x) => x.id === want) || list.find((x) => x.id.startsWith(want)) || null
   if (!b) return null
+  if (b.originalDropped || !Array.isArray(b.original) || !b.original.length) {
+    return { ...b, original: b.original || [], originalDropped: true }
+  }
   return b
 }
 
@@ -265,10 +506,13 @@ export function expand(projectId, id) {
 export function status(projectId) {
   const list = blocks(projectId)
   const saved = list.reduce((n, b) => n + Math.max(0, (b.chars || 0) - (b.summary || '').length), 0)
+  // 降级块（原文已超出保留上限）的数量 —— 要让人知道「有东西展不回来了」
+  const dropped = list.filter((b) => b.originalDropped).length
   return {
     count: list.length,
     savedChars: saved,
     lastAt: list.length ? list[list.length - 1].at : 0,
+    droppedOriginals: dropped,
     items: list.map((b) => ({
       id: b.id,
       at: b.at,
@@ -276,6 +520,7 @@ export function status(projectId) {
       by: b.by,
       chars: b.chars,
       summary: cut(b.summary, 120),
+      originalDropped: Boolean(b.originalDropped),
     })),
   }
 }

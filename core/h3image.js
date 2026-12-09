@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import os from 'node:os'
 
-import { resolve as resolveLocal } from './local-paths.js'
+import { hasNcnnFiles, resolve as resolveLocal } from './local-paths.js'
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
@@ -33,12 +33,14 @@ function conf(p = {}) {
   return {
     exe,
     modelsDir: String(p.modelsDir || resolveLocal('h3image', 'models')),
-    vramBudget: Number(p.vramBudget || 0),
-    ramBudget: Number(p.ramBudget || 0),
+    // 4060 Ti 8GB 实测最优档；provider 里填 0 才走自动
+    vramBudget: Number(p.vramBudget != null && p.vramBudget !== '' ? p.vramBudget : 4500),
+    ramBudget: Number(p.ramBudget != null && p.ramBudget !== '' ? p.ramBudget : 8000),
     width: Number(p.width || 1024),
     height: Number(p.height || 1024),
     seed: Number(p.seed || 0),
     steps: Number(p.steps || 6),
+    roughMode: p.roughMode != null ? Number(p.roughMode) : 1,
   }
 }
 
@@ -76,6 +78,8 @@ export async function generateH3Image(p, opts) {
     '-l', String(c.steps),
     '--vram-budget', String(c.vramBudget),
     '--ram-budget', String(c.ramBudget),
+    // 4060 Ti 8GB 实测最优档（b107）：--vram-budget 4500 --ram-budget 8000 --rough-mode 1
+    '--rough-mode', String(c.roughMode != null ? c.roughMode : 1),
   ]
   if (Number(seed) > 0) args.push('-r', String(seed))
   // 参考图（编辑模式）：initImage 优先，其次 refImages
@@ -120,7 +124,7 @@ export async function testH3Image(p) {
     let hasWeight = false
     try {
       const fs = await import('node:fs')
-      hasWeight = fs.readdirSync(c.modelsDir).some((n) => /\.ncnn\.(param|bin)$/i.test(n))
+      hasWeight = hasNcnnFiles(c.modelsDir)
     } catch { /* */ }
     if (!hasWeight) problems.push(`模型目录里没有 .ncnn 权重：${c.modelsDir}`)
   } else {

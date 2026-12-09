@@ -42,6 +42,9 @@ import * as manuscript from '../manuscript.js'
 import * as blueprint from '../blueprint.js'
 import * as threads from '../threads.js'
 import * as library from '../library.js'
+import * as novelDoc from '../novel-doc.js'
+import { removeDraftWithRecord } from '../jianying/index.js'
+import { deleteFilm as deleteFilmRecord } from '../film.js'
 import * as audio from '../audio.js'
 import * as compact from '../compact.js'
 import * as toolOutput from '../tool-output.js'
@@ -54,14 +57,15 @@ import { auditShots } from '../shot-qa.js'
 import { GEN_TOOLS } from './tools-gen.js'
 import { PLUGIN_TOOLS } from './tools-plugin.js'
 import { MAINTAIN_TOOLS } from './tools-maintain.js'
+import { NET_TOOLS } from './tools-net.js'
 import { OPS_TOOLS } from './tools-ops.js'
-import { FS_TOOLS } from './tools-fs.js'
+import { FS_TOOLS, SEARCH_TOOLS } from './tools-fs.js'
 import { listSkills, readSkill } from './skills.js'
 import { listMgStyles, getMgStyle } from '../mg-styles.js'
 import { listEnabledServers, serverTools, serverCall, serverResources, serverRead } from '../mcp/servers.js'
 import { flowCall as flowBridgeCall, FLOW_ACTIONS } from '../flow/bridge.js'
 import { CAP_TOOLS } from '../dsh-lite/tools.js'
-import { disabledToolNames } from '../dsh-lite/registry.js'
+import { disabledToolNames, bundleOfTool } from '../dsh-lite/registry.js'
 import { readState } from '../dsh-lite/state.js'
 import { isWriteTool } from './policy.js'
 
@@ -850,6 +854,87 @@ const WRITE_TOOLS = [
       return ok(`${a.shotId} 的 ${a.type} 已切到第 ${a.version} 版`, { result: r })
     },
   },
+  /* ------------------------------------------------------------------
+   * 删章 / 剪映草稿 / 成片 —— 「项目里的东西都要能改」缺的三块（用户 m37418）。
+   * 都是**掉了就回不来**的动作，所以：先给看清单的工具，删之前跟人确认。
+   * ------------------------------------------------------------------ */
+  {
+    name: 'delete_chapter',
+    kind: 'text',
+    label: '删章',
+    desc: '删掉一章（连带这一章的文件夹：正文、分镜、图、配音都一起删）。**至少留一章**。删之前先跟用户确认章名 —— 删了拿不回来。',
+    params: { chapter: '章节 id 或章名' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const list = p.chapters || []
+      if (list.length <= 1) return bad('只剩一章了，不能再删')
+      const ch = pickChapter(p, a.chapter)
+      if (!ch) return bad(`找不到这一章：${a.chapter}`)
+      try {
+        const r = manuscript.removeChapter(ctx.projectId, ch.id)
+        return ok(`删掉了「${ch.name}」`, r)
+      } catch (e) {
+        return bad(`删不了：${e?.message || e}`)
+      }
+    },
+  },
+  {
+    name: 'list_drafts',
+    kind: 'read',
+    label: '看剪映草稿',
+    desc: '列出这个项目导出过哪些剪映草稿（名字、章节、时长、镜数、文件夹）。要删哪份，先在这里拿 dir。',
+    params: {},
+    run: async (ctx) => {
+      const p = await readProject(ctx.projectId)
+      const list = p.jianyingDrafts || []
+      if (!list.length) return ok('还没导出过剪映草稿')
+      return ok(
+        `剪映草稿 ${list.length} 份：\n` +
+          list
+            .map((d) => `${d.name || '（没名字）'} · ${d.chapterId || ''} · ${Number(d.seconds || 0).toFixed(1)}s · ${d.shots || 0} 镜\n  ${d.dir || ''}`)
+            .join('\n'),
+        { drafts: list },
+      )
+    },
+  },
+  {
+    name: 'delete_draft',
+    kind: 'text',
+    label: '删剪映草稿',
+    desc: '删掉一份剪映草稿（草稿文件夹整个删掉，磁盘上就没了）。**删之前先跟用户确认是哪一份**。原视频、分镜、配音都不动。',
+    params: { dir: '草稿文件夹完整路径（list_drafts 给的 dir）' },
+    run: async (ctx, a) => {
+      const dir = String(a.dir || '').trim()
+      if (!dir) return bad('要给 dir（先 list_drafts 拿）')
+      try {
+        const r = await removeDraftWithRecord(ctx.projectId, dir)
+        return ok(`草稿删了（还剩 ${r?.left ?? '?'} 份）`, r)
+      } catch (e) {
+        return bad(`删不了：${e?.message || e}`)
+      }
+    },
+  },
+  {
+    name: 'delete_film',
+    kind: 'text',
+    label: '删成片记录',
+    desc: '删掉一条成片记录（连带磁盘上的 mp4）。可以按 file 精确删，也可以按 index（0 开始，见 project_info）。删之前跟人确认。',
+    params: { file: '成片的 file 字段（优先用这个）', index: '或者给第几条（0 开始）' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const list = p.films || []
+      let idx = Number.isInteger(Number(a.index)) && a.index !== undefined ? Number(a.index) : -1
+      const file = String(a.file || '').trim()
+      if (file) idx = list.findIndex((f) => String(f.file || '') === file)
+      if (idx < 0) return bad(file ? `没有这条成片：${file}` : '要给 file 或 index')
+      try {
+        const r = await deleteFilmRecord(ctx.projectId, idx)
+        return ok(`成片删了（还剩 ${r.left} 条）`, r)
+      } catch (e) {
+        return bad(`删不了：${e?.message || e}`)
+      }
+    },
+  },
 ]
 
 // =================================================================== 小说模式（只有 novel 模式看得见）
@@ -1315,6 +1400,196 @@ const NOVEL_TOOLS = [
       )
     },
   },
+  /* ------------------------------------------------------------------
+   * 设定 / 大纲 / 资料库的读写 —— 「项目里的一切都要能改」
+   *
+   * 起因（用户 m37339）：Agent 自己说「地点/物品/资料库暂无写入工具，只能记进蓝图备注」，
+   * 于是那些东西永远是死的。这几个工具把本书详细、设定分组、大纲三段、资料库都打开给它。
+   *
+   * 分组键是固定的（背下来就不用查）：设定 settings 有 world/faction/place/item，
+   * 大纲 outline 有 master/volume/chapter。给错键会报出可用清单。
+   * ------------------------------------------------------------------ */
+  {
+    name: 'list_doc_entries',
+    kind: 'read',
+    label: '看设定/大纲里有哪些条目',
+    desc:
+      '列出「大纲」（总纲/卷纲/章纲）或「设定」（世界观/势力/地点/物品）里现有的条目：id、标题、字数。' +
+      '改之前先看一遍拿到 id —— 写入时给了 id 就是改那一条，不给 id 才是新建。',
+    params: {
+      section: "outline 或 settings；不传 = 两个都给",
+      group: '只列某一组（如 place / item / master / volume / chapter）',
+    },
+    run: async (ctx, a) => {
+      const doc = novelDoc.readDoc(ctx.projectId)
+      const which = String(a.section || '').trim()
+      const only = String(a.group || '').trim()
+      const boxes = []
+      const push = (section, defs, box) => {
+        for (const d of defs) {
+          if (only && d.key !== only) continue
+          const list = Array.isArray(box?.[d.key]) ? box[d.key] : []
+          boxes.push({
+            section,
+            group: d.key,
+            name: d.name,
+            count: list.length,
+            entries: list.map((x) => ({ id: x.id, title: x.title || '（没标题）', chars: String(x.body || '').length })),
+          })
+        }
+      }
+      if (!which || which === 'outline') push('outline', novelDoc.OUTLINE_SEGS, doc.outline)
+      if (!which || which === 'settings') push('settings', novelDoc.SETTING_GROUPS, doc.settings)
+      if (!boxes.length) return bad(`没有这一段：${which || a.group}（可用：outline/settings，组 ${[...novelDoc.OUTLINE_SEGS, ...novelDoc.SETTING_GROUPS].map((d) => d.key).join('、')}）`)
+      const lines = boxes.map(
+        (b) => `${b.name}（${b.section}/${b.group}）${b.count} 条：${b.entries.map((e) => `${e.id}「${e.title}」${e.chars}字`).join('；') || '（空）'}`,
+      )
+      return ok(lines.join('\n'), { groups: boxes })
+    },
+  },
+  {
+    name: 'write_doc_entry',
+    kind: 'text',
+    label: '写设定/大纲条目',
+    desc:
+      '新建或改写一条设定/大纲。给了 id 就改那一条（只传你要改的字段），不给 id 就新建一条。' +
+      '地点、物品、势力、世界观都走这里 —— 不要把它们塞进蓝图备注里。',
+    params: {
+      section: 'outline 或 settings（默认 settings）',
+      group: '分组键：world/faction/place/item 或 master/volume/chapter',
+      id: '要改的那条 id（不传 = 新建）',
+      title: '标题',
+      body: '正文（可以多行）',
+    },
+    run: async (ctx, a) => {
+      const section = String(a.section || 'settings').trim()
+      const group = String(a.group || '').trim()
+      const defs = section === 'outline' ? novelDoc.OUTLINE_SEGS : novelDoc.SETTING_GROUPS
+      const def = defs.find((d) => d.key === group)
+      if (!def) return bad(`没有这一组：${group}。可用：${defs.map((d) => `${d.key}（${d.name}）`).join('、')}`)
+      const title = a.title === undefined ? undefined : String(a.title)
+      const body = a.body === undefined ? undefined : String(a.body)
+      if (!a.id && !String(title ?? '').trim()) return bad('新建一条至少要给 title')
+      try {
+        if (a.id) {
+          const patch = {}
+          if (title !== undefined) patch.title = title
+          if (body !== undefined) patch.body = body
+          const item = novelDoc.updateEntry(ctx.projectId, section, group, String(a.id), patch)
+          return ok(`改好了：${def.name}「${item.title || '（没标题）'}」（${item.id}）`, { entry: item })
+        }
+        const item = novelDoc.addEntry(ctx.projectId, section, group, { title: title || '', body: body || '' })
+        return ok(`新建了：${def.name}「${item.title}」（${item.id}）`, { entry: item })
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'delete_doc_entry',
+    kind: 'text',
+    label: '删设定/大纲条目',
+    desc: '删掉一条设定或大纲条目。删之前先用 list_doc_entries 确认 id —— 删错了没有回收站。',
+    params: { section: 'outline 或 settings', group: '分组键', id: '要删的 id' },
+    run: async (ctx, a) => {
+      const section = String(a.section || 'settings').trim()
+      const group = String(a.group || '').trim()
+      const id = String(a.id || '').trim()
+      if (!id) return bad('要给 id')
+      try {
+        const r = novelDoc.removeEntry(ctx.projectId, section, group, id)
+        return r.removed ? ok(`删掉了 ${id}`) : bad(`没找到 ${id}（可能已经删过）`)
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'write_book_detail',
+    kind: 'text',
+    label: '改本书详细',
+    desc:
+      '改「本书详细」里的字段（题材、主题、目标读者、人称、叙事视角、基调、文风、节奏结构…）。' +
+      '只传要改的键；传空字符串表示清空这一项。',
+    params: {
+      patch: '要改的键值对象，键名见 read_book_doc 里的「本书详细」；也接受把这些键直接平铺在参数里',
+    },
+    run: async (ctx, a) => {
+      const allowed = new Set(novelDoc.DETAIL_FIELDS.map((f) => f.key))
+      const raw = a.patch && typeof a.patch === 'object' ? a.patch : a
+      const patch = {}
+      const ignored = []
+      for (const [k, v] of Object.entries(raw)) {
+        if (!allowed.has(k)) {
+          if (k !== 'patch') ignored.push(k)
+          continue
+        }
+        patch[k] = String(v ?? '')
+      }
+      if (!Object.keys(patch).length) {
+        return bad(`一个能改的键都没给。可用：${[...allowed].join('、')}`)
+      }
+      const doc = novelDoc.patchDoc(ctx.projectId, { detail: { ...(novelDoc.readDoc(ctx.projectId).detail || {}), ...patch } })
+      const hint = ignored.length ? `（这几个键不认识，已忽略：${ignored.join('、')}）` : ''
+      return ok(`本书详细改了 ${Object.keys(patch).length} 项${hint}`, { detail: doc.detail, ignored })
+    },
+  },
+  {
+    name: 'list_library',
+    kind: 'read',
+    label: '看资料库',
+    desc: '列出资料库里有哪些资料（id、标题、字数、来源）。',
+    params: {},
+    run: async (ctx) => {
+      const r = library.listDocs(ctx.projectId)
+      if (!r.docs.length) return ok('资料库还是空的')
+      return ok(
+        `资料库 ${r.docs.length} 份，共 ${r.chars} 字：\n` +
+          r.docs.map((d) => `${d.id}「${d.title}」${d.chars}字${d.source ? ` · ${d.source}` : ''}`).join('\n'),
+        { docs: r.docs },
+      )
+    },
+  },
+  {
+    name: 'write_library_doc',
+    kind: 'text',
+    label: '写资料库',
+    desc:
+      '往资料库加一份资料，或改写已有的一份（给 id 就是改写，正文会整篇替换；不给就是新建）。' +
+      '设定读起来太散、需要放长材料（考据、地名表、时间线）时用它。',
+    params: { id: '要改写的资料 id（不传 = 新建）', title: '标题', text: '正文（整篇替换）', source: '来源（可选）' },
+    run: async (ctx, a) => {
+      try {
+        if (a.id) {
+          const d = library.updateText(ctx.projectId, String(a.id), { title: a.title, text: a.text })
+          return ok(`改好了：资料「${d.title}」${d.chars}字（${d.id}）`, { doc: d })
+        }
+        const d = library.addText(ctx.projectId, { title: a.title, text: a.text, source: a.source })
+        return ok(`存好了：资料「${d.title}」${d.chars}字（${d.id}）`, { doc: d })
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
+  {
+    name: 'delete_library_doc',
+    kind: 'text',
+    label: '删资料',
+    desc: '删掉资料库里的一份资料。删之前先用 list_library 确认 id。',
+    params: { id: '资料 id' },
+    run: async (ctx, a) => {
+      const id = String(a.id || '').trim()
+      if (!id) return bad('要给 id')
+      try {
+        const had = library.listDocs(ctx.projectId).docs.some((d) => d.id === id)
+        if (!had) return bad(`没找到资料 ${id}`)
+        library.removeDoc(ctx.projectId, id)
+        return ok(`删掉了资料 ${id}`)
+      } catch (e) {
+        return bad(String(e?.message || e))
+      }
+    },
+  },
 ]
 
 /**
@@ -1400,7 +1675,7 @@ const MEMORY_TOOLS = [
         })),
         spread: spread.length ? spread : undefined,
         hint:
-          '要看某条的全文与完整 id：memory_list 或直接照 id 取。改/删用 memory_update / memory_forget。' +
+          '要看某条的全文与完整 id：memory_get（按 id 取完整正文）或 memory_list（看全部）。改/删用 memory_update / memory_forget。' +
           (spread.length ? ' spread 里那几条是沿关联找到的、不在本地库的字面结果里 —— 它们来自别的项目，当参考，别当结论。' : ''),
       })
     },
@@ -1427,6 +1702,31 @@ const MEMORY_TOOLS = [
           summary: memory.deriveSummary(x.content, 60),
           updatedAt: x.updatedAt,
         })),
+      })
+    },
+  },
+  {
+    name: 'memory_get',
+    kind: 'read',
+    label: '取一条记忆的全文',
+    desc:
+      '按 id 取一条记忆的**完整正文**（不截断）。注入进系统提示的只有每条的第一行摘要（80 字），' +
+      '正文要靠这个工具才能完整拿到 —— 想照着原文的措辞改设定、或者要把某条规则原文抄进别处时用它。' +
+      'id 可以给 8 位前缀。',
+    params: { id: '记忆 id（memory_search / memory_list 给的那个 8 位前缀够用）' },
+    run: async (ctx, a) => {
+      const id = resolveMemoryId(ctx.mode, a?.id)
+      if (!id) return bad(`找不到这条记忆：${a?.id ?? '(空)'}。先用 memory_list 看一眼。`)
+      const rec = memory.get(ctx.mode, id)
+      if (!rec) return bad(`这条记忆读不出来了：${a?.id}。可能刚被删了。`)
+      return ok(`记忆 ${rec.id.slice(0, 8)}（${rec.level}${rec.topic ? ' / ' + rec.topic : ''}）`, {
+        id: rec.id.slice(0, 8),
+        level: rec.level,
+        topic: rec.topic,
+        keywords: rec.keywords,
+        injected: rec.injected,
+        updatedAt: rec.updatedAt,
+        content: rec.content,
       })
     },
   },
@@ -1533,12 +1833,20 @@ const MEMORY_TOOLS = [
     label: '记忆体检（只诊断）',
     desc:
       '查记忆库的毛病：重复、超重、没给关键词（将来搜不到）、既没常驻也没被命中过（没人读）、' +
-      '常驻占了多少预算。**只诊断不改** —— 要不要合并、删掉、补关键词由你判断，' +
+      '常驻占了多少预算。重复分两档：`dup` 是整段正文完全相同（真重复），' +
+      '`nearDup` 是开头 120 字相同、正文不同（疑似，可能是同一条的两次写法）。' +
+      '**只诊断不改** —— 要不要合并、删掉、补关键词由你判断，' +
       '因为两条看起来像重复的记忆，常常差在「当时为什么这么定」。',
     params: {},
     run: async (ctx) => {
       const s = memory.sweep(ctx.mode)
-      return ok(`共 ${s.total} 条，其中常驻 ${s.injected} 条，占预算 ${s.budget.used}/${s.budget.limit} 字符`, s)
+      const bits = [`共 ${s.total} 条，常驻 ${s.injected} 条，占预算 ${s.budget.used}/${s.budget.limit} 字符`]
+      if (s.dup?.length) bits.push(`${s.dup.length} 组完全重复`)
+      if (s.nearDup?.length) bits.push(`${s.nearDup.length} 组疑似重复（开头相同、正文不同）`)
+      if (s.oversize?.length) bits.push(`${s.oversize.length} 条太长`)
+      if (s.thin?.length) bits.push(`${s.thin.length} 条没关键词`)
+      if (s.orphan?.length) bits.push(`${s.orphan.length} 条没人用过`)
+      return ok(bits.join('，'), s)
     },
   },
 ]
@@ -1616,10 +1924,12 @@ const CONTEXT_TOOLS = [
     run: async (ctx) => {
       const st = compact.status(ctx.projectId)
       if (!st.count) return ok('还没压过（历史还在预算内）', { count: 0 })
-      return ok(`压过 ${st.count} 次，省了 ${st.savedChars} 字`, {
+      const dropped = st.droppedOriginals ? `，其中 ${st.droppedOriginals} 块原文已超出保留上限（只剩摘要）` : ''
+      return ok(`压过 ${st.count} 次，省了 ${st.savedChars} 字${dropped}`, {
         count: st.count,
         savedChars: st.savedChars,
         lastAt: st.lastAt,
+        droppedOriginals: st.droppedOriginals,
         blocks: st.items,
       })
     },
@@ -1645,6 +1955,13 @@ const CONTEXT_TOOLS = [
     run: async (ctx, a) => {
       const b = compact.expand(ctx.projectId, a?.id)
       if (!b) return bad(`没有这个压缩块：${a?.id ?? '(空)'}。先 context_status 看有哪些。`)
+      if (b.originalDropped) {
+        return ok(
+          `压缩块 ${b.id}：原文已超出保留上限，只剩摘要（${b.items} 条当时的内容）。` +
+          '这段摘要你看不到逐字原文了 —— 想知道当时具体做了什么，就问导演，或者查更近的压缩块。',
+          { id: b.id, at: b.at, summary: b.summary, original: [], originalDropped: true },
+        )
+      }
       return ok(`压缩块 ${b.id}：${b.items} 条原文`, {
         id: b.id,
         at: b.at,
@@ -2330,10 +2647,30 @@ const BOARD_TOOLS = [
 ]
 
 // =================================================================== 汇总
+/**
+ * DSH 习惯的 read / shell 两个名字。
+ *
+ * 2026-12-08：小说 Agent 按记忆里的 DSH 工具名调 read / shell，软件回「没有这个工具」，
+ * 它接着猜 mcp_read / open_project，越猜越偏。这两个能力本来就有（read_file / run_command），
+ * 只是被划进「维护者专用」，小说/短剧模式看不见。给两个别名，**不复制实现**。
+ */
+const readFileTool = FS_TOOLS.find((t) => t.name === 'read_file')
+const runCommandTool = FS_TOOLS.find((t) => t.name === 'run_command')
+const listDirTool = FS_TOOLS.find((t) => t.name === 'list_dir')
+const ALIAS_TOOLS = [
+  readFileTool && { ...readFileTool, name: 'read', label: '读文件', desc: '和 read_file 同一个工具：读一个文本文件，参数是 path / offset / limit。' },
+  runCommandTool && { ...runCommandTool, name: 'shell', label: '执行命令', desc: '和 run_command 同一个工具：在指定目录跑命令，参数是 command / cwd / timeoutMs。' },
+  // 2026-12-09：报错文案里让它「用 list_dir」，可 list_dir 是维护者专用 —— 它照着做又撞一次墙。
+  // 干脆给个别名，三个模式都能列目录。
+  listDirTool && { ...listDirTool, name: 'ls', label: '列目录', desc: '和 list_dir 同一个工具：列一个目录下有什么，参数是 path / depth。' },
+].filter(Boolean)
+export const ALIASES = ALIAS_TOOLS.map((t) => t.name)
+
 export const TOOLS = [
   ...READ_TOOLS,
   ...WRITE_TOOLS,
   ...NOVEL_TOOLS,
+  ...NET_TOOLS,
   ...MEMORY_TOOLS,
   ...AUDIO_TOOLS,
   ...CONTEXT_TOOLS,
@@ -2346,6 +2683,9 @@ export const TOOLS = [
   ...MAINTAIN_TOOLS,
   ...OPS_TOOLS,
   ...FS_TOOLS,
+  ...ALIAS_TOOLS,
+  // 只读的搜索（grep / glob）：三个模式都能用，所以不进 MAINTAIN_ONLY。
+  ...SEARCH_TOOLS,
   // 能力包（core/dsh-lite）的工具。静态拼进来，因为 BY_NAME 在模块加载时就定型了。
   ...CAP_TOOLS,
 ]
@@ -2407,8 +2747,41 @@ const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]))
  */
 const MAINTAIN_ONLY = new Set([...MAINTAIN_TOOLS, ...FS_TOOLS].map((t) => t.name))
 
-/** 维护者那一张表的全部工具：联网装东西的 + 文件系统/插件正文/预设。 */
-const MAINTAIN_ALL = [...MAINTAIN_TOOLS, ...FS_TOOLS, ...OPS_TOOLS, ...CAP_TOOLS]
+/**
+ * 通用 Agent（现在叫「维护者」）那张表的全部工具。
+ *
+ * 用户 m37514 说「要什么都可以干……可以修改软件的一切，还可以读取和修改电脑上的文件」，
+ * 用户 m37571 立刻收窄了边界：「不用短剧那套（拆镜、写分镜台词、出图出片、配音、画布、
+ * 章板）和小说那套（写正文、蓝图、设定/大纲/资料库、角色、删章）、项目增删、
+ * 子任务/目标/todo。这不是维护者该干的事」。
+ *
+ * 于是它的职责划成两类：
+ *   ① 能改软件本身 —— 装/卸插件、MCP、skill、改预设、改设置、管服务、看云实例、读写任意文件、跑命令；
+ *   ② 能排查 —— 读项目（只读）、读别的项目、联网搜、调已装的 MCP、看上下文占了多少。
+ * 明确不给：创作类（分镜/正文/设定/出图出片/章板/流程桥）、项目增删、子任务与目标。
+ * 那几样是制作/写作 Agent 的活，给了维护者它就真会去干。
+ */
+const KEEP_OPS = new Set(['read_settings', 'write_settings', 'list_services', 'service_control', 'list_projects', 'read_other_project'])
+// 能力包工具（cap_list / session_search / skill_catalog / token_meter / approval / ralph …）
+// 必须在这里补回来：2026-12-08 收窄维护者职责时把 `...TOOLS` 换成显式清单，漏掉了 CAP_TOOLS，
+// 于是维护者表里连 `dsh_cap_list` 都没有 —— 设置页「能力诊断」点进去模型调不到任何能力工具。
+// 只放行「管能力、查上下文、联网、审批」这一类；子任务 / 目标 / todo 按 m37571 明确不给维护者。
+const CAP_BUNDLES_DENIED = new Set(['subagent', 'goal', 'tool-todo'])
+const CAP_TOOLS_KEPT = CAP_TOOLS.filter((t) => !CAP_BUNDLES_DENIED.has(bundleOfTool(t.name)?.id || ''))
+const MAINTAIN_ALL = [
+  ...MAINTAIN_TOOLS,
+  ...FS_TOOLS,
+  ...SEARCH_TOOLS,
+  ...NET_TOOLS,
+  ...READ_TOOLS,
+  ...PLUGIN_TOOLS,
+  ...MCP_TOOLS,
+  ...CLOUD_TOOLS,
+  ...CONTEXT_TOOLS,
+  ...MEMORY_TOOLS,
+  ...CAP_TOOLS_KEPT,
+  ...OPS_TOOLS.filter((t) => KEEP_OPS.has(t.name)),
+]
 
 /**
  * 某个模式下能用的工具表。

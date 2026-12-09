@@ -1252,7 +1252,7 @@ body.nm-dragging * { cursor: col-resize !important; }
 .bp-field.single { grid-column: 1 / -1; }
 .bp-label { font-size: 11.5px; color: var(--fg-3); }
 .bp-input {
-  width: 100%; min-height: 46px; padding: 7px 10px; resize: vertical;
+  width: 100%; min-height: 120px; padding: 7px 10px; resize: vertical;
   border: 1px solid var(--line-2); border-radius: 8px; background: var(--bg-3); color: var(--fg);
   font: inherit; font-size: 12.5px; line-height: 1.7; outline: none;
 }
@@ -1685,3 +1685,104 @@ body.nm-body { font-family: var(--novel-ui-font, var(--font-ui)); }
   height: 38px; padding: 0 11px; font-size: 13.5px; font-weight: 400;
   border: 1px solid var(--line); border-radius: 8px; background: var(--mat);
 }
+
+/* 压缩摘要卡（用户 m39552）：默认收起，点开看被压掉的原文 */
+.compact-card {
+  margin: 10px 0;
+  border: 1px dashed var(--line, #d9d2c4);
+  border-radius: 10px;
+  background: var(--mat, #f7f4ec);
+  padding: 8px 12px;
+}
+.compact-card > .compact-sum {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--muted, #8a8175);
+  user-select: none;
+}
+.compact-card[open] > .compact-sum { margin-bottom: 8px; }
+.compact-body { max-height: 420px; overflow: auto; }
+.compact-sum-text {
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text, #2f2b26);
+  white-space: pre-wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line, #e6e0d4);
+  margin-bottom: 8px;
+}
+.compact-row { display: flex; gap: 8px; padding: 3px 0; font-size: 12px; line-height: 1.6; }
+.compact-who { flex: none; width: 40px; color: var(--muted, #8a8175); }
+.compact-text { white-space: pre-wrap; word-break: break-word; color: var(--text, #2f2b26); opacity: .86; }
+/* 压缩卡底部的「读存档」按钮（m41136）：更早那几轮原文不在 history 里，要去 .agent-compact.json 取。 */
+.compact-more {
+  margin: 8px 0 2px;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  background: none;
+  border: 1px dashed var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.compact-more:hover { color: var(--fg); border-color: var(--accent-line); }
+.compact-more:disabled { opacity: .6; cursor: default; }
+/* 展开后先列当时的对话与动作（m41136），摘要单独收尾。 */
+.compact-rows { display: flex; flex-direction: column; gap: 3px; }
+.compact-sum-sep {
+  margin: 10px 0 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  font-size: 10.5px;
+  letter-spacing: .06em;
+  color: var(--fg-3);
+}
+.compact-more {
+  margin: 8px 0 2px;
+  align-self: flex-start;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  background: none;
+  border: 1px dashed var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.compact-more:hover { color: var(--fg); border-color: var(--accent-line); }
+.compact-more:disabled { opacity: .6; cursor: default; }
+/* 往上翻还有更早的历史时，顶部那个「看更早的」按钮（m41417）。 */
+.load-older {
+  align-self: center;
+  margin: 4px auto 10px;
+  padding: 5px 14px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.load-older:hover { color: var(--fg); border-color: var(--accent-line); }
+/* 能力卡右上角那排小动作（目标：改/暂停/完成；清单：加一条）—— 用户 m41470 要「界面上能建」。 */
+.cap-side-head { display: flex; align-items: center; gap: 8px; }
+.cap-side-head .cap-side-k { margin-right: auto; }
+.cap-side-acts { display: flex; gap: 4px; flex: 0 0 auto; }
+.cap-side-act {
+  padding: 1px 7px;
+  font: inherit;
+  font-size: 10.5px;
+  color: var(--fg-3);
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.6;
+}
+.cap-side-act:hover { color: var(--fg); border-color: var(--accent-line); }
+.cap-side-act.ok:hover { color: var(--accent); border-color: var(--accent); }
+.cap-side-todorow { cursor: pointer; border: none; background: none; text-align: left; width: 100%; padding: 0; font: inherit; }
+.cap-side-todorow:hover .cap-side-v { color: var(--fg); }
+.cap-side-todorow.done .cap-side-v { color: var(--fg-3); text-decoration: line-through; }

@@ -13,7 +13,8 @@
  */
 import { renderRich } from './rich.js'
 import { mountCapSide } from './cap-side.js'
-import { bindSettings, openSettings, attachToast, attachProject, applyNovelType, applyAppearance, applyNovelFonts, applyZoom } from './novel-settings.js'
+import { installSubagents } from './subagent-ui.js'
+import { bindSettings, openSettings, attachToast, attachProject, applyNovelType, applyAppearance, applyNovelFonts, applyZoom, mountNovelModelPicker } from './novel-settings.js'
 import { bindWritingTools } from './novel-writing.js'
 import { bindTextLine } from './novel-line.js'
 
@@ -633,6 +634,8 @@ async function loadBook(projectId) {
   renderMessages()
   // 换书了：能力卡里的清单（按项目存）和下一步建议（按项目算）都得跟着换
   capSide().refresh()
+  // 子智能体按项目筛：换书后立刻重数，否则按钮上还挂着上一本的数字
+  subAgentRef?.refresh?.()
 }
 
 /** 顶栏下拉：所有小说模式的作品。 */
@@ -2357,6 +2360,20 @@ function askAgentWith(text) {
  * 八格标签与占位从后端拿（core/blueprint.js 的 BLUEPRINT_FIELDS），
  * 界面里不另抄一份 —— 两份迟早不一致。
  */
+/**
+ * 章纲条目 → 章节 id（C23 这种）。
+ *
+ * 章纲文档的 id 是 CH963776，蓝图与章节却按 C23 存 —— 两套 id 不能混用。
+ * 用标题认：章节的 name 就是「第二十三章」，章纲条目的 title 同名。
+ */
+function chapterIdOfEntry(entry) {
+  const title = String(entry?.title || '').replace(/\s+/g, '')
+  if (!title) return ''
+  const chs = state.project?.chapters || []
+  const hit = chs.find((c) => String(c.name || '').replace(/\s+/g, '') === title)
+  return hit?.id || ''
+}
+
 function blueprintBlock(entry) {
   const box = el('div', 'bp-box')
   const head = el('div', 'bp-head')
@@ -2396,11 +2413,15 @@ function blueprintBlock(entry) {
   foot.appendChild(state1)
   box.appendChild(foot)
 
+  // 八格按「章节 id」存（C23…），而章纲条目自己的 id 是 CH 开头的文档 id。
+  // 早先直接拿 entry.id 去查，永远查不到 —— 界面全空、Agent 却说有蓝图（用户 m39622）。
+  const bpKey = chapterIdOfEntry(entry) || String(entry.id)
   // 字段异步铺：先出骨架再填内容，免得章纲这一条点开后空白几百毫秒。
   ;(async () => {
     const fields = await blueprintFields()
-    const all = await ensureBlueprints()
-    const bp = all[String(entry.id)] || {}
+    // 每次都重读：Agent 刚写完蓝图时本地缓存还是旧的，界面会显示空白（用户 m39622）。
+    const all = await ensureBlueprints(true)
+    const bp = all[bpKey] || all[String(entry.id)] || {}
     body.innerHTML = ''
     for (const f of fields) {
       const row = el('div', `bp-field${f.single ? ' single' : ''}`)
@@ -2408,8 +2429,8 @@ function blueprintBlock(entry) {
       const ta = el('textarea', 'bp-input')
       ta.value = bp[f.key] || ''
       ta.placeholder = f.ph || ''
-      ta.rows = f.single ? 1 : 2
-      ta.oninput = () => queueBpSave(String(entry.id), f.key, ta.value)
+      ta.rows = f.single ? 1 : 5
+      ta.oninput = () => queueBpSave(bpKey, f.key, ta.value)
       row.appendChild(ta)
       body.appendChild(row)
     }
@@ -3981,17 +4002,37 @@ function lastReply(box) {
   return all.length ? all[all.length - 1] : null
 }
 
+// 「模型在等回话」一共等了多久。
+//
+// 为什么需要：模型是**非流式**的，一次请求最长能给到 5 分钟超时，这期间界面上除了
+// 「正在思考（第 N 步）」没有任何变化 —— 用户看到的是「卡住了 / 没有反馈」（m37655）。
+// 这个秒表让它原地一秒一秒地涨，至少知道它是活着在等。
+let waitSince = 0
+let waitTick = null
+
 function setStatus(text, busy) {
   const n = $('#agent-status')
   if (!n) return
   const on = Boolean(busy)
-  const t = String(text ?? '')
-  const lab = n.querySelector('.agent-status-text')
-  if (lab) {
-    if (lab.textContent !== t) lab.textContent = t
-  } else {
-    n.textContent = t
+  const base = String(text ?? '')
+  // 只在「从空闲变忙」时重置秒表，忙中更新文案不重置。
+  if (on && !waitSince) waitSince = Date.now()
+  if (!on) waitSince = 0
+
+  const paint = () => {
+    const t = on && waitSince ? `${base} · 等模型回话 ${Math.round((Date.now() - waitSince) / 1000)}s` : base
+    const lab = n.querySelector('.agent-status-text')
+    if (lab) {
+      if (lab.textContent !== t) lab.textContent = t
+    } else {
+      n.textContent = t
+    }
   }
+  paint()
+  clearInterval(waitTick)
+  waitTick = null
+  if (on) waitTick = setInterval(paint, 1000)
+
   n.classList.toggle('busy', on)
   if (on) n.dataset.live = '1'
   else delete n.dataset.live
@@ -4356,10 +4397,12 @@ function askCard(p) {
   body.appendChild(kvRow('参数', fmtArgs(p.args)))
 
   const act = el('div', 'astep-act')
+  // pendingId：这张卡对应哪一步。另一个窗口先处理过就会被主进程拒掉，
+  // 不会把现在挂着的那一步（可能是你没看过的）直接执行。
   const ok = el('button', 'btn primary accent-fill mini', p.guard ? '还是做吧' : '做吧')
-  ok.onclick = () => agentAct('approve')
+  ok.onclick = () => agentAct('approve', p.pendingId)
   const no = el('button', 'btn ghost mini', '跳过')
-  no.onclick = () => agentAct('skip')
+  no.onclick = () => agentAct('skip', p.pendingId)
   act.appendChild(ok)
   act.appendChild(no)
   body.appendChild(act)
@@ -4368,7 +4411,7 @@ function askCard(p) {
 }
 
 /** 确认 / 跳过。跑起来的时候不让连点，避免同一步被做两遍。 */
-async function agentAct(kind) {
+async function agentAct(kind, pendingId = '') {
   const id = state.projectId
   if (!id) return
   TRACE.length = 0
@@ -4377,8 +4420,9 @@ async function agentAct(kind) {
   setStatus(kind === 'approve' ? '正在做…' : '跳过这一步…', true)
   renderQueue()
   try {
-    const r = kind === 'approve' ? await api.agentApprove(id) : await api.agentSkip(id)
+    const r = kind === 'approve' ? await api.agentApprove(id, pendingId) : await api.agentSkip(id, pendingId)
     if (r && r.ok === false) toast(r.error || '没成功', 'error')
+    else if (r?.data?.action === 'stale') toast(r.data.text || '这一步已经变了，刷新一下再点', 'warn')
   } catch (e) {
     toast(String(e?.message || e), 'error')
   } finally {
@@ -4416,12 +4460,81 @@ async function agentAct(kind) {
 }
 
 /** 把 agent.history 画成对话（打开书时先铺一遍）。 */
+/** 压缩摘要卡：默认收起，点开看被压掉的原文（用户 m39552）。 */
+function appendCompactRow(box, m) {
+  const row = el('div', 'compact-row ' + (m.role || ''))
+  const who = m.role === 'user' ? '你' : m.role === 'assistant' ? '它' : m.tool || '工具'
+  row.appendChild(el('span', 'compact-who', who))
+  row.appendChild(el('span', 'compact-text', String(m.text || m.feed || '').slice(0, 1200)))
+  box.appendChild(row)
+}
+
+/** 存档按钮：更早那几轮的原文不在 history 里，去 .agent-compact.json 取回来。 */
+function compactMoreButton(body, rows, it, projectId) {
+  if (!it.blockId || it.originalsInline) return
+  const more = el('button', 'compact-more', '看更早的原文（存档）')
+  more.onclick = async () => {
+    more.disabled = true
+    more.textContent = '读存档…'
+    try {
+      const r = await window.manju.compactBlock(projectId, it.blockId)
+      let b = (r && r.data) || r || {}
+      if (b && b.data) b = b.data
+      if (b.originalDropped) {
+        more.textContent = '更早的原文超出保留上限了，只剩摘要'
+        return
+      }
+      const orig = Array.isArray(b.original) ? b.original : []
+      if (!orig.length) {
+        more.textContent = '存档里没有原文（这一块当时只留了摘要）'
+        return
+      }
+      for (const m of orig) appendCompactRow(rows, m)
+      more.remove()
+    } catch (e) {
+      more.disabled = false
+      more.textContent = '读存档失败：' + ((e && e.message) || e)
+    }
+  }
+  body.appendChild(more)
+}
+
+function compactCard(it) {
+  const d = el('details', 'compact-card')
+  const s = el('summary', 'compact-sum')
+  const n = it.compressed?.length || 0
+  // 老记录只有 text，没有 items 字段 —— 从文案里把条数抠出来，别显示「0 条」。
+  const mm = /前面\s*(\d+)\s*条/.exec(String(it.text || ''))
+  // 摘要文本里的「前面 N 条」是**上一次**压缩时的数字；这次吞进卡里的可能是更多（n）。
+  // 取三者最大，别让标题说 27 条、点开却有一百多条（2026-12-09 m41136 顺手修）。
+  const total = Math.max(Number(it.items) || 0, mm ? Number(mm[1]) : 0, n) || 0
+  // 有折叠区间就按区间说话（对齐 DSH 的 m00150–m00220）
+  s.textContent = it.foldFrom && it.foldTo
+    ? `【折叠】${it.foldFrom}–${it.foldTo}（${total} 条）${n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : ''}`
+    : `前面 ${total} 条历史已压缩成摘要${n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : ''}`
+  d.appendChild(s)
+  // 展开后先看到的是**当时的对话与动作**，摘要放最后（用户 m41136：点开只想看之前聊了什么）。
+  const body = el('div', 'compact-body')
+  const rows = el('div', 'compact-rows')
+  for (const m of it.compressed || []) appendCompactRow(rows, m)
+  body.appendChild(rows)
+  compactMoreButton(body, rows, it, state.projectId)
+  body.appendChild(el('div', 'compact-sum-sep', '这一段摘要'))
+  body.appendChild(el('div', 'compact-sum-text', it.text || ''))
+  d.appendChild(body)
+  return d
+}
 function renderMessages() {
   const box = $('#nm-messages')
   if (!box) return
   holdScroll(box)
   box.innerHTML = ''
-  const hist = state.project?.agent?.history ?? []
+  const allHist = state.project?.agent?.history ?? []
+  // 2026-12-09（m41417）：像 DSH 一样往上滚看历史。默认铺最近 400 条，
+  // 再往上还有的话，顶部给一个「看更早的」按钮，点一次多铺 400 条。
+  const HIST_CAP = Math.max(200, Number(state.histShown) || 400)
+  const histCut = Math.max(0, allHist.length - HIST_CAP)
+  const hist = histCut ? allHist.slice(histCut) : allHist
   if (!hist.length) {
     const w = el('div', 'welcome')
     w.innerHTML =
@@ -4437,8 +4550,23 @@ function renderMessages() {
   // 连续的工具步归成一组：读一章 → 改一章 → 再读一章，本来就是同一件事的过程。
   // 早先这里是「role==='tool' 一律不铺」，结果中间步骤全靠本轮 TRACE 表达，
   // 而 TRACE 在重画时会被清掉 —— 关掉再打开就只剩一问一答。
+  if (histCut > 0) {
+    const older = el('button', 'load-older', `看更早的（还有 ${histCut} 条）`)
+    older.onclick = () => { state.histShown = HIST_CAP + 400; renderMessages() }
+    box.appendChild(older)
+  }
   const seq = []
-  for (const m of hist) {
+  for (let hi = 0; hi < hist.length; hi++) {
+    const m = hist[hi]
+    // 压缩摘要 + 紧随其后的原文（wireSkip）：合成一张可展开的卡（用户 m39552）
+    if (m && m.role === 'compact') {
+      // 2026-12-09（用户 m41417「上划就能看到历史会话」）：不再把后面几十条原文一口吞进卡片，
+      // 它们照常当消息画出来；摘要卡只当一条分隔条。只有那一段原文已经不在 history 里
+      // （更早的压缩删过）时，才给「看更早的原文（存档）」按钮去 .agent-compact.json 取。
+      const hasInline = Boolean(m.foldFrom) && hist.some((x) => x && x.ref === m.foldFrom)
+      seq.push({ ...m, compressed: [], originalsInline: hasInline })
+      continue
+    }
     // 候选卡自己占一格：它得留着按钮给作者点「采用」，塞进步骤组里就点不到了。
     if (m.candidate) {
       seq.push({ cand: m })
@@ -4453,6 +4581,7 @@ function renderMessages() {
   for (let i = 0; i < seq.length; i++) {
     const it = seq[i]
     if (it.cand) appendCandidateCard(it.cand.candidate)
+    else if (it.role === 'compact') box.appendChild(compactCard(it))
     else if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
     else if (it.group) box.appendChild(stepCard(it.items[0]))
     else if (it.role === 'user') appendMessage('user', it.text || '')
@@ -4488,15 +4617,9 @@ function renderMessages() {
 }
 
 function renderQueue() {
-  // 暂停按钮跟着忙碌状态走：忙了才出现。挂在这里是因为 renderQueue 是
-  // 小说侧「忙/闲切换」必经的地方（sendNow、agentAct 的 finally 都调它）。
-  const stop = $('#btn-stop')
-  if (stop) {
-    stop.hidden = !state.agentBusy
-    stop.disabled = !state.agentBusy
-    stop.textContent = '暂停'
-  }
-  // 输入框下面那个：一直看得见，忙的时候才点得动。
+  // 暂停按钮只有一个（#btn-pause，输入框右边）。用户 m37590 指出这里原来并排两个「暂停」：
+  // #btn-stop 是 Agent 面板标题栏那个的老入口，搬下来时没删，两个都在 composer-actions 里。
+  // 现在统一成 #btn-pause：一直看得见，忙的时候变红（变红才表示"这一轮真在跑"）。
   const pause = $('#btn-pause')
   if (pause) {
     // 一直可点：主进程忙不忙，渲染层的 state.agentBusy 不一定知道。
@@ -4895,6 +5018,22 @@ function bindAgentEvents() {
       if (msg) {
         setStatus(msg, true)
         traceSummary(msg)
+        repaintTrace(box)
+      }
+      return
+    }
+
+    if (e.type === 'context') {
+      // 折叠 / 裁掉 / 压缩失败都要说出来（同短剧主窗口）。
+      const txt = String(e.text || '').trim()
+      if (txt) {
+        pushTrace({
+          key: `ctx:${e.action || 'change'}`,
+          state: e.action === 'failed' ? 'bad' : 'wait',
+          kind: 'ctx',
+          text: txt,
+        })
+        setStatus(txt, false)
         repaintTrace(box)
       }
       return
@@ -5541,8 +5680,6 @@ $('#btn-ch-del').onclick = async () => {
       }
     }
   }
-  const stopBtn = $('#btn-stop')
-  if (stopBtn) stopBtn.onclick = () => pauseAgent(stopBtn)
   const pauseBtn = $('#btn-pause')
   if (pauseBtn) pauseBtn.onclick = () => pauseAgent(pauseBtn)
   $('#queue-head').onclick = () => $('#queue-box').classList.toggle('open')
@@ -5632,18 +5769,32 @@ function capSide() {
       root: '#nm-cap-side',
       project: () => state.project,
       projectId: () => state.projectId,
+      // 小说模式只有一个多行弹层：用它代替单行输入，提示按 Ctrl+Enter 确定
+      askText: (o) => askLongText({ title: o?.title || '输入', hint: o?.desc || 'Ctrl+Enter 确定', value: o?.value || '' }),
     })
   }
   return capSideRef
 }
+
+/** 子智能体面板（用户 m36840）。boot 里挂一次；换书时调它的 refresh。 */
+let subAgentRef = null
 
 async function boot() {
   bind()
   bindSettings()
   attachToast(toast)
   attachProject(() => state.projectId)
+  // 模型下拉换成带搜索的（和短剧模式同一套控件；用户 m39062 要求小说模式也要能搜）
+  mountNovelModelPicker()
   bindAgentEvents()
   capSide()
+  // 子智能体入口（用户 m36840）：标题行「子智能体 N」→ 名单 → 点名字进它的界面
+  subAgentRef = installSubagents({
+    aside: document.querySelector('#nm-agent'),
+    header: document.querySelector('#nm-agent .nm-agent-head'),
+    getProjectId: () => state.projectId,
+    api,
+  })
 
   // 写作工具条：档位、急救、标记、事件卡、进度页。装配一次，之后按书/按章取当前值。
   writingTools = bindWritingTools({

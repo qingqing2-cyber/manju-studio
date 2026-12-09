@@ -19,7 +19,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { dataRoot, projectFile } from '../store.js'
+import { dataRoot, projectFile, getProjectRoot } from '../store.js'
 import { pluginsRoot } from '../plugins.js'
 import { skillDirs, installDirFor } from './skills.js'
 import { readSkillFiles, safeName } from '../skills-pack.js'
@@ -45,9 +45,19 @@ const clip = (s, n = 400) => {
 
 /** 项目目录：相对路径的落脚点。 */
 function projectDir(ctx) {
+  const id = String(ctx?.projectId ?? '')
+  if (!id) return dataRoot()
+  // 2026-12-09（用户 m41212 截图：agent 去读 E:\AI短剧\userdata\C46 报 ENOENT）：
+  // 原来这里硬拼 dataRoot()/projects/<id>，可这本书是用「自定义文件夹」打开的
+  // （project-roots.json 把《神烦》指到 E:\AI小说文件\神烦），真实的正文/章纲根本不在
+  // userdata 下 —— 于是相对路径全落到一个不存在的目录上。改成问 store 要真实根。
   try {
-    const id = String(ctx?.projectId ?? '')
-    if (!id) return dataRoot()
+    const root = getProjectRoot(id)
+    if (root && fs.existsSync(root)) return path.resolve(root)
+  } catch {
+    /* 问不到就退回老算法 */
+  }
+  try {
     return path.dirname(path.join(dataRoot(), 'projects', id, 'project.json'))
   } catch {
     return dataRoot()
@@ -266,6 +276,18 @@ export const FS_TOOLS = [
           truncated: off + lim < text.length,
         })
       } catch (e) {
+        // 2026-12-09（m41212）：模型报「读不了」时不知道自己在读哪 —— 把两处落脚目录都写清楚，
+        // 它才不会接着去猜 E:\AI短剧\userdata\C46 这种路径。
+        if (e?.code === 'ENOENT') {
+          const raw = String(a?.path ?? '')
+          if (!path.isAbsolute(raw)) {
+            return bad(
+              `没找到「${raw}」：先按项目目录 ${projectDir(ctx)} 找，没有再按 ${dataRoot()} 找，两边都没有。` +
+                '用 ls 看目录，或者用 glob / grep 找。',
+            )
+          }
+          return bad(`${file} 不存在。用 ls 看它上一级，或者 glob / grep 找。`)
+        }
         return bad(`读不了：${e?.message || e}`)
       }
     },
@@ -648,6 +670,160 @@ export const FS_TOOLS = [
       } catch (e) {
         return bad(`删不了：${e?.message || e}`)
       }
+    },
+  },
+]
+
+/**
+ * 搜索类工具：grep / glob。
+ *
+ * 2026-12-09 用户 m41212：小说 Agent 想找「第46章在哪」，软件里没有 grep/glob，
+ * 它只能一章一章 read —— 一次会话读几十个文件、慢且烧上下文，还读错目录。
+ * 这两个是只读的，所以不走维护者那道门（MAINTAIN_ONLY），三个模式都能用。
+ */
+const SKIP_DIRS = new Set(['node_modules', '.git', '.svn', 'dist', 'dist-final', 'dist-final2', 'dist-final4', 'vendor', '__pycache__', '.cache'])
+
+/** 简单 glob → 正则：支持 ** / * / ?。 */
+function globToRe(pat) {
+  const s = String(pat || '**/*').replace(/\\/g, '/')
+  let out = '^'
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (ch === '*') {
+      if (s[i + 1] === '*') {
+        out += '.*'
+        i += 1
+        if (s[i + 1] === '/') i += 1
+      } else out += '[^/]*'
+    } else if (ch === '?') out += '[^/]'
+    else if ('.+^${}()|[]\\'.includes(ch)) out += '\\' + ch
+    else out += ch
+  }
+  return new RegExp(out + '$', 'i')
+}
+
+/** 走树收文件；跳过依赖/构建目录，最多 maxFiles 个。 */
+async function walkFiles(root, { maxFiles = 3000, maxDepth = 8 } = {}) {
+  const out = []
+  const walk = async (dir, lv) => {
+    if (out.length >= maxFiles || lv > maxDepth) return
+    let ents = []
+    try {
+      ents = await fsp.readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of ents) {
+      if (out.length >= maxFiles) return
+      if (e.name.startsWith('.') && e.isDirectory()) continue
+      const abs = path.join(dir, e.name)
+      if (e.isDirectory()) {
+        if (SKIP_DIRS.has(e.name.toLowerCase())) continue
+        await walk(abs, lv + 1)
+      } else out.push(abs)
+    }
+  }
+  await walk(root, 1)
+  return out
+}
+
+/** 文本判断：前 4KB 有 NUL 就当二进制。 */
+async function looksBinary(file) {
+  try {
+    const fh = await fsp.open(file, 'r')
+    const buf = Buffer.alloc(4096)
+    const { bytesRead } = await fh.read(buf, 0, 4096, 0)
+    await fh.close()
+    return buf.subarray(0, bytesRead).includes(0)
+  } catch {
+    return true
+  }
+}
+
+export const SEARCH_TOOLS = [
+  {
+    name: 'grep',
+    kind: 'read',
+    label: '搜内容',
+    desc:
+      '在一个目录里搜文本（默认整个项目目录）。pattern 是正则；include 限定文件名（如 *.md、正文.md）；返回「文件 / 第几行 / 那一行内容」。' +
+      '想找「某章在哪、哪段写了什么」就用它，别一章一章 read。',
+    params: {
+      pattern: '要搜的内容（正则，纯文字也行）',
+      path: '在哪个目录里搜，不填就是项目目录',
+      include: '只搜这些文件名，支持逗号分隔或多个 *.md，默认全是文本文件',
+      ignoreCase: 'true 忽略大小写，默认 true',
+      limit: '最多返回多少处，默认 60',
+      maxFiles: '最多翻多少个文件，默认 3000',
+    },
+    run: async (ctx, a) => {
+      const pat = String(a?.pattern ?? a?.query ?? a?.q ?? '').trim()
+      if (!pat) return bad('要给 pattern（要搜的内容）')
+      let re
+      try {
+        re = new RegExp(pat, a?.ignoreCase === false ? '' : 'i')
+      } catch {
+        re = new RegExp(pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      }
+      const root = resolvePath(a?.path || '.', ctx)
+      const limit = Math.min(300, Math.max(1, Number(a?.limit) || 60))
+      const inc = String(a?.include || '')
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean)
+        .map((x) => globToRe(x.includes('/') ? x : '**/' + x))
+      const files = await walkFiles(root, { maxFiles: Math.min(20000, Number(a?.maxFiles) || 3000) })
+      const matches = []
+      let scanned = 0
+      for (const f of files) {
+        if (matches.length >= limit) break
+        if (inc.length && !inc.some((r) => r.test(f.replace(/\\/g, '/')))) continue
+        if (await looksBinary(f)) continue
+        scanned += 1
+        let text = ''
+        try {
+          text = await fsp.readFile(f, 'utf8')
+        } catch {
+          continue
+        }
+        const lines = text.split(/\r?\n/)
+        for (let i = 0; i < lines.length && matches.length < limit; i += 1) {
+          if (re.test(lines[i])) {
+            matches.push({ file: f, line: i + 1, text: lines[i].trim().slice(0, 200) })
+          }
+        }
+      }
+      if (!matches.length) {
+        return ok(`在 ${scanned} 个文本文件里没找到「${pat}」。换个词，或者用 list_dir 看看目录结构。`, { matches: [], scanned })
+      }
+      return ok(
+        `${root} 下找到 ${matches.length} 处（翻了 ${scanned} 个文本文件）` + (matches.length >= limit ? '，已经到上限' : ''),
+        { root, matches, scanned },
+      )
+    },
+  },
+  {
+    name: 'glob',
+    kind: 'read',
+    label: '按名字找文件',
+    desc: '按文件名模式找文件（如 **/*.md、第*章/正文.md、*.json），默认在项目目录下找。找文件用这个，比 list_dir 一层层翻快。',
+    params: { pattern: '文件名模式，默认 **/*', path: '从哪个目录开始，不填就是项目目录', limit: '最多返回多少个，默认 120' },
+    run: async (ctx, a) => {
+      const pat = String(a?.pattern || '**/*').trim()
+      const root = resolvePath(a?.path || '.', ctx)
+      const limit = Math.min(500, Math.max(1, Number(a?.limit) || 120))
+      const re = globToRe(pat)
+      const files = await walkFiles(root, { maxFiles: 20000 })
+      const hits = []
+      for (const f of files) {
+        const rel = path.relative(root, f).replace(/\\/g, '/')
+        if (re.test(rel) || re.test(f.replace(/\\/g, '/'))) {
+          hits.push({ path: f, rel })
+          if (hits.length >= limit) break
+        }
+      }
+      if (!hits.length) return ok(`${root} 下没有匹配「${pat}」的文件`, { root, files: [] })
+      return ok(`${root} 下 ${hits.length} 个文件匹配「${pat}」` + (hits.length >= limit ? '，已经到上限' : ''), { root, files: hits })
     },
   },
 ]

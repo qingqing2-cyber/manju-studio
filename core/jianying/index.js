@@ -231,6 +231,16 @@ export async function previewDraft(projectId, chapterId, {
  * @param {()=>boolean} [o.shouldStop] 返回 true 就中止（前端「取消」按钮接这个）
  * @returns {Promise<object>}
  */
+// 软取消按项目查（懒加载，避免循环依赖）
+async function flowCanceled(projectId) {
+  try {
+    const mod = await import('../project-flow.js')
+    return mod.isSoftCanceled(projectId)
+  } catch {
+    return false
+  }
+}
+
 export async function exportDraft(projectId, chapterId, {
   edl = null,
   name = '',
@@ -292,7 +302,7 @@ export async function exportDraft(projectId, chapterId, {
     fps: Number(p.fps) || 30,
     // 取消：默认接主进程的软取消位。前端点「取消」→ flow:abortTask → 这里
     // 下一段开头就跳出。不打断正在读的那个文件（读一个文件是毫秒级的事）。
-    shouldStop: shouldStop || (await import('../project-flow.js')).isSoftCanceled,
+    shouldStop: shouldStop || (() => flowCanceled(projectId)),
     onProgress,
   })
 

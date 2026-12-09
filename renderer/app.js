@@ -23,6 +23,7 @@ import { bindMemoryCat } from './memory-ui.js'
 import { bindBillionCat } from './billion-ui.js'
 import { bindCapabilityCat } from './capability-ui.js'
 import { mountCapSide } from './cap-side.js'
+import { installSubagents } from './subagent-ui.js'
 import { renderSkillPanes } from './skill-panes.js'
 import { initModelPicker, mountModelPickers, syncModelPickers, openModelManager, pickedOf } from './model-picker.js'
 
@@ -339,6 +340,8 @@ async function boot() {
     fillStyleSelects()
     await refreshProjects()
     bindEvents()
+    // 子智能体入口要在 bindEvents 之后挂：它自己绑自己的按钮
+    mountSubAgentBtn()
     initTheme()
     // 配置里的 ui.* 才是用户真正的偏好（themeMode / themeColor / fontScale / radius），
     // 上面 initTheme() 只是按 localStorage 先把首帧压住，这里再把偏好覆盖上去。
@@ -1179,6 +1182,8 @@ async function openProject(id) {
   // 都先把书架收起来 —— openProject 是所有入口的共同出口。
   hideShelf()
   state.project = r.data
+  // 子智能体按项目筛：换了项目就得重数，否则按钮上还是上一本的数字
+  subAgentRef?.refresh?.()
   // 告诉主进程「现在打开的是这个项目」——本机 MCP 服务按项目建工具上下文，
   // 换项目不重建的话，外部客户端拿到的还是上一个项目的 id。
   api.mcpSetActiveProject?.(state.project.id)?.catch?.(() => {})
@@ -1619,10 +1624,12 @@ function pendingCard(p) {
   body.appendChild(kvRow('参数', a))
 
   const act = el('div', 'astep-act')
+  // 把这张卡的 pendingId 一起带过去：另一个窗口先处理过的话，主进程会拒掉，
+  // 而不是把现在已经挂着的那一步（可能是你没看过的）直接执行。
   const okBtn = el('button', 'btn primary accent-fill mini', p.guard ? '还是做吧' : '做吧')
-  okBtn.onclick = () => agentAct('approve')
+  okBtn.onclick = () => agentAct('approve', p.pendingId)
   const noBtn = el('button', 'btn ghost mini', '跳过')
-  noBtn.onclick = () => agentAct('skip')
+  noBtn.onclick = () => agentAct('skip', p.pendingId)
   act.appendChild(okBtn)
   act.appendChild(noBtn)
   body.appendChild(act)
@@ -1631,7 +1638,7 @@ function pendingCard(p) {
 }
 
 /** 确认 / 跳过。跑起来的时候不让连点，避免同一步花两份钱。 */
-async function agentAct(kind) {
+async function agentAct(kind, pendingId = '') {
   const id = state.project?.id
   if (!id) return
   // 点头之后它又跑起来了：清掉「等你点头」那条，状态栏跟着走
@@ -1641,8 +1648,10 @@ async function agentAct(kind) {
   setAgentStatus(kind === 'approve' ? '正在做…' : '跳过这一步…', true)
   try {
     const a = apiFor()
-    const r = kind === 'approve' ? await a.approve(id) : await a.skip(id)
+    const r = kind === 'approve' ? await a.approve(id, pendingId) : await a.skip(id, pendingId)
     if (!r.ok) toast(r.error, 'error')
+    // 版本对不上：主进程一个动作都没执行，把最新状态刷出来让人重新看那张卡。
+    else if (r.data?.action === 'stale') toast(r.data.text || '这一步已经变了，刷新一下再点', 'warn')
     if (isEditor()) await loadEditorState()
     await refreshProject()
     renderMessages()
@@ -1658,17 +1667,37 @@ async function agentAct(kind) {
   }
 }
 
+// 「模型在等回话」一共等了多久。
+//
+// 为什么需要：模型是**非流式**的，一次请求最长能给到 5 分钟超时，这期间界面上除了
+// 「正在思考（第 N 步）」没有任何变化 —— 用户看到的是「卡住了 / 没有反馈」（m37655）。
+// 这个秒表让它原地一秒一秒地涨，至少知道它是活着在等。
+let waitSince = 0
+let waitTick = null
+
 function setAgentStatus(text, busy) {
   const s = $('#agent-status')
   if (!s) return
   const on = Boolean(busy)
-  const t = String(text ?? '')
-  const lab = s.querySelector('.agent-status-text')
-  if (lab) {
-    if (lab.textContent !== t) lab.textContent = t
-  } else {
-    s.textContent = t
+  const base = String(text ?? '')
+  // 只在「从空闲变忙」时重置秒表，忙中更新文案不重置。
+  if (on && !waitSince) waitSince = Date.now()
+  if (!on) waitSince = 0
+
+  const paint = () => {
+    const t = on && waitSince ? `${base} · 等模型回话 ${Math.round((Date.now() - waitSince) / 1000)}s` : base
+    const lab = s.querySelector('.agent-status-text')
+    if (lab) {
+      if (lab.textContent !== t) lab.textContent = t
+    } else {
+      s.textContent = t
+    }
   }
+  paint()
+  clearInterval(waitTick)
+  waitTick = null
+  if (on) waitTick = setInterval(paint, 1000)
+
   s.classList.toggle('busy', on)
   if (on) s.dataset.live = '1'
   else delete s.dataset.live
@@ -2165,12 +2194,86 @@ async function loadEditorState() {
   return state.editorState
 }
 
+/**
+ * 压缩摘要卡：默认收起，点开能看到被压掉的原文（wireSkip 的那些）。
+ *
+ * 用户 m39552：压缩之后历史「直接看不见了」，只剩一行摘要。
+ * 原文其实还在 history 里（只是不再发给模型），所以这里能原样展开。
+ */
+function appendCompactRow(box, m) {
+  const row = el('div', 'compact-row ' + (m.role || ''))
+  const who = m.role === 'user' ? '你' : m.role === 'assistant' ? '它' : m.tool || '工具'
+  row.appendChild(el('span', 'compact-who', who))
+  row.appendChild(el('span', 'compact-text', String(m.text || m.feed || '').slice(0, 1200)))
+  box.appendChild(row)
+}
+
+/** 存档按钮：更早那几轮的原文不在 history 里，去 .agent-compact.json 取回来。 */
+function compactMoreButton(body, rows, it, projectId) {
+  if (!it.blockId || it.originalsInline) return
+  const more = el('button', 'compact-more', '看更早的原文（存档）')
+  more.onclick = async () => {
+    more.disabled = true
+    more.textContent = '读存档…'
+    try {
+      const r = await window.manju.compactBlock(projectId, it.blockId)
+      let b = (r && r.data) || r || {}
+      if (b && b.data) b = b.data
+      if (b.originalDropped) {
+        more.textContent = '更早的原文超出保留上限了，只剩摘要'
+        return
+      }
+      const orig = Array.isArray(b.original) ? b.original : []
+      if (!orig.length) {
+        more.textContent = '存档里没有原文（这一块当时只留了摘要）'
+        return
+      }
+      for (const m of orig) appendCompactRow(rows, m)
+      more.remove()
+    } catch (e) {
+      more.disabled = false
+      more.textContent = '读存档失败：' + ((e && e.message) || e)
+    }
+  }
+  body.appendChild(more)
+}
+
+function compactCard(it) {
+  const d = el('details', 'compact-card')
+  const s = el('summary', 'compact-sum')
+  const n = it.compressed?.length || 0
+  // 老记录只有 text，没有 items 字段 —— 从文案里把条数抠出来，别显示「0 条」。
+  const mm = /前面\s*(\d+)\s*条/.exec(String(it.text || ''))
+  // 摘要文本里的「前面 N 条」是**上一次**压缩时的数字；这次吞进卡里的可能是更多（n）。
+  // 取三者最大，别让标题说 27 条、点开却有一百多条（2026-12-09 m41136 顺手修）。
+  const total = Math.max(Number(it.items) || 0, mm ? Number(mm[1]) : 0, n) || 0
+  // 有折叠区间就按区间说话（对齐 DSH 的 m00150–m00220）
+  s.textContent = it.foldFrom && it.foldTo
+    ? `【折叠】${it.foldFrom}–${it.foldTo}（${total} 条）${n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : ''}`
+    : `前面 ${total} 条历史已压缩成摘要${n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : ''}`
+  d.appendChild(s)
+  // 展开后先看到的是**当时的对话与动作**，摘要放最后（用户 m41136：点开只想看之前聊了什么）。
+  const body = el('div', 'compact-body')
+  const rows = el('div', 'compact-rows')
+  for (const m of it.compressed || []) appendCompactRow(rows, m)
+  body.appendChild(rows)
+  compactMoreButton(body, rows, it, state.project?.id || '')
+  body.appendChild(el('div', 'compact-sum-sep', '这一段摘要'))
+  body.appendChild(el('div', 'compact-sum-text', it.text || ''))
+  d.appendChild(body)
+  return d
+}
 function renderMessages() {
   const box = $('#messages')
   holdScroll(box)
   box.innerHTML = ''
   const ag = currentAgent()
-  const hist = ag?.history ?? []
+  const allHist = ag?.history ?? []
+  // 2026-12-09（m41417）：像 DSH 一样往上滚看历史。默认铺最近 400 条，
+  // 再往上还有的话，顶部给一个「看更早的」按钮，点一次多铺 400 条。
+  const HIST_CAP = Math.max(200, Number(state.histShown) || 400)
+  const histCut = Math.max(0, allHist.length - HIST_CAP)
+  const hist = histCut ? allHist.slice(histCut) : allHist
   // 旧的纯聊天记录只有制作 Agent 那边有；剪辑师没有 chat 这回事
   const chat = isEditor() ? [] : (state.project?.chat ?? [])
 
@@ -2230,8 +2333,23 @@ function renderMessages() {
 
   // 连续的工具步归成一组：读一镜 → 改一镜 → 再读一镜，本来就是同一件事的过程。
   // （早先按 kind 死分会把它们切成一条一条，反而折不起来。）
+  if (histCut > 0) {
+    const older = el('button', 'load-older', `看更早的（还有 ${histCut} 条）`)
+    older.onclick = () => { state.histShown = HIST_CAP + 400; renderMessages() }
+    box.appendChild(older)
+  }
   const seq = []
-  for (const h of hist) {
+  for (let hi = 0; hi < hist.length; hi++) {
+    const h = hist[hi]
+    // 压缩摘要 + 紧随其后的「被压掉原文」（wireSkip）：合成一张可展开的卡。
+    if (h && h.role === 'compact') {
+      // 2026-12-09（用户 m41417「上划就能看到历史会话」）：不再把后面几十条原文一口吞进卡片，
+      // 它们照常当消息画出来；摘要卡只当一条分隔条。只有那一段原文已经不在 history 里
+      // （更早的压缩删过）时，才给「看更早的原文（存档）」按钮去 .agent-compact.json 取。
+      const hasInline = Boolean(h.foldFrom) && hist.some((x) => x && x.ref === h.foldFrom)
+      seq.push({ ...h, compressed: [], originalsInline: hasInline })
+      continue
+    }
     const isTool = h.role === 'tool'
     const last = seq[seq.length - 1]
     if (isTool && last && last.group && last.items.length < 40) last.items.push(h)
@@ -2242,6 +2360,7 @@ function renderMessages() {
     const it = seq[i]
     if (it.group && it.items.length >= 2) box.appendChild(groupCard(it))
     else if (it.group) box.appendChild(stepCard(it.items[0]))
+    else if (it.role === 'compact') box.appendChild(compactCard(it))
     else if (it.role === 'user') box.appendChild(bubble('user', it.text || ''))
     else
       box.appendChild(
@@ -2735,6 +2854,22 @@ function bindAgentEvents() {
         if (sum && msg) sum.textContent = prog && !msg.includes(prog) ? `${msg}（${prog}）` : msg
       }
       repaintTrace(box)
+      return
+    }
+    if (e.type === 'context') {
+      // 上下文被动过（折叠 / 裁掉 / 压缩失败）：在过程条上留一行，状态栏挂一句。
+      // 不画的话，模型已经在更少的历史上工作，而人还以为它记得前面说过的约定。
+      const txt = String(e.text || '').trim()
+      if (txt) {
+        pushTrace({
+          key: `ctx:${e.action || 'change'}`,
+          state: e.action === 'failed' ? 'bad' : 'wait',
+          kind: 'ctx',
+          text: txt,
+        })
+        setAgentStatus(txt, false)
+        repaintTrace(box)
+      }
       return
     }
     if (e.type === 'need-confirm') {
@@ -10700,7 +10835,7 @@ function beginTask(kind, { total = 0, title = '' } = {}) {
   // 拆分镜/提升画质这五条最常用的路一开跑就立刻被判「已取消」，一张都不出，
   // 界面也不说为什么 —— 用户只能关掉软件重开。
   // 清记号这件事必须发生在「每个任务开跑前」，所以放在这里，一处管全部。
-  api.resetCancel?.().catch(() => {})
+  api.resetCancel?.(state.project?.id || '').catch(() => {})
   state.task = {
     kind, total, index: 0, title, message: '', failed: [], canceled: false,
     startedAt: Date.now(), stepPct: 0, log: [],
@@ -10774,7 +10909,7 @@ function cancelTask() {
   state.task.canceled = true
   updateTask({ message: '正在取消…' })
   // 通知主进程置位；万一 IPC 挂了也把前端标记留着，至少不会重复点
-  api.abortTask?.().catch(() => {})
+  api.abortTask?.(state.project?.id || '').catch(() => {})
 }
 
 /**
@@ -10979,7 +11114,7 @@ async function withProgress(kind, title, begin, fn, onMsg, resumeOpts) {
   beginTask(kind, { title })
   // 每个批量任务开跑前清掉上一次的取消标记，免得刚启动就被上一次的取消带停。
   // 这里必须 await：保证「清零」比这次批量的第一个 IPC 先到主进程。
-  await api.resetCancel?.().catch(() => {})
+  await api.resetCancel?.(state.project?.id || '').catch(() => {})
   updateTask({ message: begin })
   setBusy(true, begin)
   const off = api.onProgress((d) => {
@@ -12339,6 +12474,7 @@ $('#modal-provider').onclick = (e) => { if (e.target && e.target.id === 'modal-p
     alDrawer.onclick = () => {
       const al = agentLimitsOfConfig()
       if ($('#cfg-agent-max-steps')) $('#cfg-agent-max-steps').value = String(al.maxSteps)
+      if ($('#cfg-agent-max-tool-calls')) $('#cfg-agent-max-tool-calls').value = String(al.maxToolCalls)
       if ($('#cfg-agent-auto-continue')) $('#cfg-agent-auto-continue').value = al.autoContinue ? 'true' : 'false'
       if ($('#cfg-agent-continue-rounds')) $('#cfg-agent-continue-rounds').value = String(al.autoContinueRounds)
       open('#modal-agent-limits')
@@ -14213,6 +14349,7 @@ function bindModals() {
     alBtn.onclick = () => {
       const al = agentLimitsOfConfig()
       if ($('#cfg-agent-max-steps')) $('#cfg-agent-max-steps').value = String(al.maxSteps)
+      if ($('#cfg-agent-max-tool-calls')) $('#cfg-agent-max-tool-calls').value = String(al.maxToolCalls)
       if ($('#cfg-agent-auto-continue')) $('#cfg-agent-auto-continue').value = al.autoContinue ? 'true' : 'false'
       if ($('#cfg-agent-continue-rounds')) $('#cfg-agent-continue-rounds').value = String(al.autoContinueRounds)
       renderAgentProgress(state.agentProgress || null)
@@ -14226,8 +14363,11 @@ function bindModals() {
     alSave.onclick = async () => {
       // 0 = 不限步数（用户 m16609 要求）。空/负/非数字都当 0，别悄悄回退成 200。
       const rawMax = Number($('#cfg-agent-max-steps')?.value)
+      // 工具调用上限与步数同语义：0 / 空 / 非数字 = 不限。
+      const rawTools = Number($('#cfg-agent-max-tool-calls')?.value)
       const patch = {
         maxSteps: rawMax > 0 ? Math.max(8, Math.min(2000, Math.floor(rawMax))) : 0,
+        maxToolCalls: rawTools > 0 ? Math.floor(rawTools) : 0,
         autoContinue: $('#cfg-agent-auto-continue')?.value === 'true',
         autoContinueRounds: Math.max(0, Math.min(10, Number($('#cfg-agent-continue-rounds')?.value) || 0)),
       }
@@ -14579,8 +14719,11 @@ function agentLimitsOfConfig() {
   // 0 / 缺省 = 不限。旧代码用 `Number(a.maxSteps) || 200`，会把 0 也变成 200 ——
   // 用户设了「不限」反而显示 200 步，这一处必须分开判。
   const m = Number(a.maxSteps)
+  const t = Number(a.maxToolCalls)
   return {
     maxSteps: Number.isFinite(m) && m > 0 ? m : 0,
+    // 0 / 缺省 = 不限（与步数同一套语义，用户要求不限制资源）。
+    maxToolCalls: Number.isFinite(t) && t > 0 ? t : 0,
     autoContinue: a.autoContinue !== false,
     autoContinueRounds: Number(a.autoContinueRounds ?? 2),
   }
@@ -14600,7 +14743,7 @@ function renderAgentProgress(prog) {
   const limits = p?.limits || agentLimitsOfConfig()
   const line = p
     ? (p.text || `【进度】${p.task || '继续这一章'}：${p.note || '接着做'}。接着往下做，别重头再来。`)
-    : `当前进度：还没记过；单轮 ${stepLimitText(limits.maxSteps)}，${limits.autoContinue ? `到顶自动续跑 ${limits.autoContinueRounds} 轮` : '到顶就停'}。`
+    : `当前进度：还没记过；单轮 ${stepLimitText(limits.maxSteps)}，${Number(limits.maxToolCalls) > 0 ? `最多 ${limits.maxToolCalls} 次工具调用，` : ''}${limits.autoContinue ? `到顶自动续跑 ${limits.autoContinueRounds} 轮` : '到顶就停'}。`
   const shown = /当前进度|进度/.test(line) ? line : `当前进度：${line}`
   box.textContent = shown
   if (p) setAgentStatus(String(shown).replace(/\s+/g, ' ').slice(0, 160), false)
@@ -18482,9 +18625,26 @@ function capSide() {
       root: '#cap-side',
       project: () => state.project,
       projectId: () => state.project?.id || '',
+      askText: (o) => askText(o),
     })
   }
   return capSideRef
+}
+
+/**
+ * 子智能体入口（用户 m36840）：Agent 栏标题行一个「子智能体 N」，点开是名单，
+ * 点名字整栏切到那个子任务的界面，返回回主对话。只读，数据在 userdata/subagents/。
+ */
+let subAgentRef = null
+function mountSubAgentBtn() {
+  if (subAgentRef) return subAgentRef
+  subAgentRef = installSubagents({
+    aside: document.querySelector('#chat-pane'),
+    header: document.querySelector('#chat-pane .pane-head .head-title'),
+    getProjectId: () => state.project?.id || '',
+    api,
+  })
+  return subAgentRef
 }
 
 function renderPersonalCat() {

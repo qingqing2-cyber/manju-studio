@@ -15,11 +15,11 @@
  *   -s 输出尺寸必须是 32 的倍数；-f 帧数(24fps)；-m 模型目录(默认 models/h3)
  *   0 = 自动内存预算（按当前可用显存/内存）
  */
-import { join, dirname } from 'node:path'
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, copyFileSync, statSync } from 'node:fs'
+import { join, dirname, basename } from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, copyFileSync, statSync, realpathSync } from 'node:fs'
 
-import { resolve as resolveLocal } from './local-paths.js'
+import { hasNcnnFiles, resolve as resolveLocal } from './local-paths.js'
 import { findFfmpeg } from './assemble.js'
 
 function sleep(ms) {
@@ -64,6 +64,42 @@ function isDirSafe(p) {
   try { return existsSync(p) && statSync(p).isDirectory() } catch { return false }
 }
 
+/** 路径是否纯 ASCII（Windows 下中文路径会让视频 exe 崩溃）。 */
+function isWinAscii(p) {
+  return /^[\x00-\x7F]*$/.test(String(p))
+}
+
+/**
+ * 给含非 ASCII 的真实目录建一个 ASCII junction 别名，返回别名路径。
+ * E:\h3vid\j1、j2… 依次编号；已存在的 junction 直接复用（真实目录一致时）。
+ */
+function ensureAsciiJunction(realDir) {
+  const root = 'E:\\h3vid'
+  try { mkdirSync(root, { recursive: true }) } catch { /* */ }
+  for (let i = 0; i < 26; i++) {
+    const alias = join(root, 'j' + i)
+    try {
+      if (existsSync(alias)) {
+        // 已有别名：指向同一个真实目录就直接复用
+        const real = fsRealpathSafe(alias)
+        if (real && real.toLowerCase() === String(realDir).toLowerCase()) return alias
+        continue
+      }
+      spawnSyncSafe('cmd.exe', ['/c', 'mklink', '/J', alias, String(realDir)])
+      if (existsSync(alias)) return alias
+    } catch { /* */ }
+  }
+  return String(realDir) // 26 个都用尽了就原样返回（让它撞错误信息）
+}
+
+function fsRealpathSafe(p) {
+  try { return realpathSync(p) } catch { return null }
+}
+
+function spawnSyncSafe(cmd, args) {
+  try { spawnSync(cmd, args, { windowsHide: true, timeout: 10000 }) } catch { /* */ }
+}
+
 /** 尺寸取 32 的最近倍数（h3 硬要求）。 */
 function round32(n) {
   const v = Math.round(Number(n) / 32) * 32
@@ -84,10 +120,19 @@ export async function generateH3Video(p, opts) {
   if (!existsSync(c.exe)) {
     throw new Error(`H3 可执行文件不存在：${c.exe}。去「设置 → 本地服务 → H3」填安装目录（含 h3-ncnn-vulkan.exe）`)
   }
-  const modelDir = c.modelsDir
-  if (!modelDir || !existsSync(join(modelDir))) {
-    throw new Error(`H3 模型目录不存在：${modelDir || '(空)'}。先下载 h3 权重（约 128GB），再在「设置 → 本地服务 → H3」填模型目录`)
+  const modelDir0 = c.modelsDir
+  if (!modelDir0 || !existsSync(join(modelDir0))) {
+    throw new Error(`H3 模型目录不存在：${modelDir0 || '(空)'}。先下载 h3 权重（约 128GB），再在「设置 → 本地服务 → H3」填模型目录`)
   }
+  // 视频 exe 对非 ASCII 路径会 0xC0000005 崩溃（实测 E:\AI模型\... 传进去变乱码）。
+  // 模型目录含非 ASCII 时，在 E:\h3vid 下建 junction 别名，用别名路径喂 exe。
+  let modelDir = modelDir0
+  if (isWinAscii(modelDir0) === false) {
+    modelDir = ensureAsciiJunction(modelDir0)
+  }
+  const imageFile0 = imageFile
+  const imageSafe = isWinAscii(imageFile0) === false ? ensureAsciiJunction(dirname(imageFile0)) : dirname(imageFile0)
+  const imageArg = imageSafe === dirname(imageFile0) ? imageFile : join(imageSafe, basename(imageFile0))
 
   const w = round32(width || c.width)
   const h = round32(height || c.height)
@@ -99,7 +144,7 @@ export async function generateH3Video(p, opts) {
   const args = [
     '-t', 'fl2va',
     '-p', String(prompt),
-    '-i', imageFile,
+    '-i', imageArg,
     '-o', rawOut,
     '-s', `${w},${h}`,
     '-f', String(frames),
@@ -107,6 +152,7 @@ export async function generateH3Video(p, opts) {
     '--vram-budget', String(c.vramBudget),
     '--ram-budget', String(c.ramBudget),
     '--rough-mode', String(p.roughMode || 0),
+    '--kv-cache-mib', String(p.kvCacheMib || 6144),
   ]
   onProgress?.({ stage: `H3 出片（${w}×${h}，${frames}帧）`, pct: 15 })
   const r = await new Promise((resolve, reject) => {
@@ -163,7 +209,7 @@ export async function testH3Ncnn(p) {
     let hasWeight = false
     try {
       const fs = await import('node:fs')
-      hasWeight = fs.readdirSync(c.modelsDir).some((n) => /\.ncnn\.(param|bin)$/i.test(n))
+      hasWeight = hasNcnnFiles(c.modelsDir)
     } catch { /* */ }
     if (!hasWeight) problems.push(`模型目录里没有 .ncnn 权重：${c.modelsDir}`)
   }

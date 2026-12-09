@@ -38,9 +38,9 @@ const clip = (s, n) => {
  * @returns {Promise<{ok:boolean, summary:string, detail:object}>}
  *   summary 进 subagent 的记录、父任务读得到；detail 是给界面看的结构化信息
  */
-export async function runIsolated(task, { onEvent, depth = 1, reuseProject = null } = {}) {
+export async function runIsolated(task, { onEvent, depth = 1, reuseProject = null, signal = null } = {}) {
   // 动态 import：见文件头「为什么不在这里静态 import」。
-  const { agentSend, agentSetMode, readAgentState } = await import('./index.js')
+  const { agentSend, agentApprove, readAgentState, withLane } = await import('./index.js')
 
   const brief = String(task?.task ?? '').trim()
   const goal = String(task?.goal ?? '').trim()
@@ -48,11 +48,20 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
     return { ok: false, summary: '子任务没给内容（task 是空的）', detail: { reason: 'empty-task' } }
   }
 
+  // 跑在哪：三种情况
+  //   ① 换人重跑（reuseProject）：专用工作区，上一轮的产出这轮读得到；
+  //   ② 有 parentProject：**直接在用户这本书里跑**，只是对话单独一条车道（lane）。
+  //      用户 m37179：「不能让子智能体也可以看到这些东西吗，让它可以看到真正的项目」。
+  //      车道让它的历史/模式跟主对话分开，互不覆盖；
+  //   ③ 都没有：临时项目，跑完删。
+  const realId = String(task?.parentProject ?? '').trim()
   let proj = null
+  let lane = ''
   if (reuseProject) {
-    // 换人重跑：每轮都用同一本「工作区」，上一轮写进文件的产出这一轮读得到。
-    // 一次性项目做不到这件事 —— 上一轮的文件随目录一起删了，下一轮只能看简报。
     proj = { id: String(reuseProject) }
+  } else if (realId) {
+    proj = { id: realId }
+    lane = `sub-${String(task?.id ?? 'x').trim()}`
   } else {
     try {
       proj = createProject({ title: `子任务 ${String(task?.id ?? '').trim()}`.trim(), mode: 'novel' })
@@ -77,12 +86,50 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
   }
 
   try {
-    // full = 不停下来问人。子任务没人看着，停下来等确认就是永远等下去。
-    await agentSetMode(id, 'full')
-    const text = goal ? `${brief}\n\n什么算做完：${goal}` : brief
-    const res = await agentSend(id, text, { onEvent: relay, depth })
-
-    const st = await readAgentState(id)
+    // 先说清你在哪：默认在临时项目里跑，看不到也改不了用户那本书；有 parentProject 时
+    // 直接在那本书里跑（单独车道），能读也能写。
+    // 不说的话它会去试 read_manuscript / save_blueprint，读到空、写进临时项目，
+    // 然后回来报「卡住了」（用户 m37135 贴的那条结论就是这么来的）。
+    const where = reuseProject
+      ? `【你在哪】你在一个专用的工作区项目里跑（${id}），上一轮的产出在这个工作区的文件里。\n\n`
+      : lane
+        ? `【你在哪】你就在用户正在写的这本书里（${id}），只是你的对话是单独一条。\n` +
+          `正文、角色、大纲、设定你都能读，写进去就是**真的改了**这本书 —— 动手前先看清楚现状，别把别人刚写的东西盖掉。\n\n`
+        : `【你在哪】你在一个临时项目里跑（${id}），它跑完就删。你看不到、也改不了用户正在写的那本书 ——\n` +
+          `读正文、改蓝图、建角色、埋线索这类必须动那本书的活，不要硬试，直接回一句「这活得主对话自己干」并说明原因；\n` +
+          `只做能在这个临时项目里独立完成的部分（查资料、写方案、做分析、跑计算）。\n\n`
+    const text = where + (goal ? `${brief}\n\n什么算做完：${goal}` : brief)
+    // 车道：它这轮的历史与模式写进 project.agent.lanes[<lane>]，主对话那条不受影响。
+    const run = async () => {
+      // 模式跟主对话一致（用户 m37255）：主对话是「每步问我」，子任务也会停在待确认上。
+      //
+      // 但**不再默认替人点头**（2026-12-08 审计）。以前这里遇到 need-confirm 就
+      // 自动 agentApprove，最多 30 次 —— 等于「派个子任务」可以绕过主界面的审批档位，
+      // 直接执行付费出图、覆盖正文、删文件这类动作，而人只看到一句「自动放行了 N 次」。
+      //
+      // 现在的规矩：只有派活方显式写了 autoApprove:true（或该动作本身是只读）才自动放行；
+      // 其余情况停下来，把待确认的动作原样带回主对话，由人决定。
+      // steps 是子任务的真实预算：主循环默认 maxSteps=0（不限），不把它显式传下去，
+      // 「40 步预算」就只是记录里的一行字，子任务实际可以一直跑。
+      // 0 = 不限步数：不传 stepLimit，由主循环自己的设置决定。
+      const rawSteps = Number(task?.steps)
+      const steps = Number.isFinite(rawSteps) && rawSteps > 0 ? Math.floor(rawSteps) : 0
+      let r = await agentSend(id, text, { onEvent: relay, depth, signal, stepLimit: steps })
+      let approvals = 0
+      let blocked = null
+      while (r?.action === 'need-confirm') {
+        if (signal?.aborted) break
+        const pend = r.pending || {}
+        const autoOk = task?.autoApprove === true || String(pend.kind || '') === 'read'
+        if (!autoOk) { blocked = pend; break }
+        approvals += 1
+        if (approvals > 30) break
+        r = await agentApprove(id, { onEvent: relay, signal, stepLimit: steps })
+      }
+      const state = await readAgentState(id)
+      return { r, state, approvals, blocked }
+    }
+    const { r: res, state: st, approvals, blocked } = lane ? await withLane(lane, run) : await run()
     const used = st.history
       .filter((h) => h.role === 'tool' && h.tool)
       .map((h) => h.tool)
@@ -91,14 +138,38 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
     const summary =
       clip(String(said?.text ?? res?.text ?? '').trim(), 4000) || '（子任务跑完了，但没留下结论）'
 
+    // 这段对话要留一份给界面看（用户 m36840：客户端里要能点进去看）。车道会被轮换掉，
+    // 不留档就查不到了。只留最后 40 条、每条 600 字：task 记录要进 JSON，留太多会撑大文件。
+    const history = (st.history || []).slice(-40).map((m) => ({
+      role: m.role,
+      tool: m.tool || '',
+      ok: m.ok,
+      text: clip(String(m.text ?? m.feed ?? ''), 600),
+    }))
+
+    const cancelled = Boolean(signal?.aborted) || res?.action === 'aborted'
+    const notes = []
+    if (approvals) notes.push(`（模式跟主对话一致，中间有 ${approvals} 次待确认由程序自动放行。）`)
+    if (blocked) {
+      notes.push(
+        `（停下来等你点头：它想「${blocked.label || blocked.tool || '继续下一步'}」，` +
+        `这一步 ${blocked.kind || 'write'} 级，子任务不替你批准。到主对话点「确认」或先改成候选模式再派。）`,
+      )
+    }
+    if (cancelled) notes.push('（已停止：收到取消信号，做到哪算哪，已发生的写入不撤回。）')
     return {
-      ok: res?.action !== 'error',
-      summary,
+      ok: !cancelled && !blocked && res?.action !== 'error',
+      cancelled,
+      summary: [summary, ...notes].filter(Boolean).join('\n\n'),
       detail: {
         action: res?.action ?? '',
         steps: used.length,
         tools: [...new Set(used)].slice(0, 30),
         depth,
+        approvals,
+        blocked: blocked || null,
+        cancelled,
+        history,
       },
     }
   } catch (e) {
@@ -110,13 +181,95 @@ export async function runIsolated(task, { onEvent, depth = 1, reuseProject = nul
   } finally {
     // 临时项目一定删：留着的话人的书库里会慢慢攒出一堆「子任务 xxx」的空书。
     // 换人重跑的那本例外 —— 它就是它的工作区，删了下一轮就没地方接着做。
-    if (!reuseProject) {
+    if (!reuseProject && !lane) {
       try {
         deleteProject(id, { permanent: true })
       } catch (e) {
         console.warn('[isolate] 临时项目没删掉：', id, e?.message || e)
       }
     }
+  }
+}
+
+/**
+ * 子任务停在「等你确认」之后，从原地接着跑。
+ *
+ * 为什么需要它（2026-12-08 修）：子任务的待确认动作存在**它自己的车道**里
+ * （project.agent.lanes['sub-\u003cid\u003e'].pending），而主对话的「确认」按钮走的是
+ * 主车道 —— 两个槽位不同，人点了也批不到它。结果那个 pending 永远挂着，
+ * 子任务卡在 blocked 上，既不能批准也不能继续，只能取消重派。
+ *
+ * 这里直接在它的车道上调 agentApprove，把这一步执行掉再往下跑；
+ * 再遇到下一个待确认动作就再次停下，形状和第一次跑完全一致。
+ */
+export async function resumeIsolated(task, { onEvent, signal = null } = {}) {
+  const { agentApprove, readAgentState, withLane } = await import('./index.js')
+  const projectId = String(task?.parentProject ?? '').trim()
+  if (!projectId) {
+    return { ok: false, summary: '这条子任务没有所属项目，接不上（可能是老记录）', detail: { reason: 'no-project' } }
+  }
+  const lane = `sub-${String(task?.id ?? '').trim()}`
+
+  const relay = (e) => {
+    try { onEvent?.(e) } catch { /* 转发失败不连坐 */ }
+  }
+
+  const run = async () => {
+    const before = await readAgentState(projectId)
+    if (!before.pending) {
+      return { ok: false, summary: '它现在没有在等确认的动作（可能已经被人处理过）', detail: { reason: 'no-pending' } }
+    }
+    // 0 = 不限步数：不传 stepLimit，由主循环自己的设置决定。
+    const rawSteps = Number(task?.steps)
+    const steps = Number.isFinite(rawSteps) && rawSteps > 0 ? Math.floor(rawSteps) : 0
+    let approvals = 0
+    let blocked = null
+    let r = await agentApprove(projectId, { onEvent: relay, signal, stepLimit: steps })
+    while (r?.action === 'need-confirm') {
+      if (signal?.aborted) break
+      const pend = r.pending || {}
+      const autoOk = task?.autoApprove === true || String(pend.kind || '') === 'read'
+      if (!autoOk) { blocked = pend; break }
+      approvals += 1
+      if (approvals > 30) break
+      r = await agentApprove(projectId, { onEvent: relay, signal, stepLimit: steps })
+    }
+    return { r, state: await readAgentState(projectId), approvals, blocked }
+  }
+
+  try {
+    const { r: res, state: st, approvals, blocked } = await withLane(lane, run)
+    const cancelled = Boolean(signal?.aborted) || res?.action === 'aborted'
+    const said = [...(st.history || [])].reverse().find((h) => h.role === 'assistant' && String(h.text ?? '').trim())
+    const summary = clip(String(said?.text ?? res?.text ?? '').trim(), 4000) || '（接着跑完了，但没留下结论）'
+    const notes = []
+    if (blocked) {
+      notes.push(`（又停下来等你点头：它想「${blocked.label || blocked.tool || '继续下一步'}」，这一步 ${blocked.kind || 'write'} 级。）`)
+    }
+    if (cancelled) notes.push('（已停止：收到取消信号，已发生的写入不撤回。）')
+    return {
+      ok: !cancelled && !blocked && res?.action !== 'error',
+      cancelled,
+      summary: [summary, ...notes].filter(Boolean).join('\n\n'),
+      detail: {
+        action: res?.action ?? '',
+        tools: [...new Set((st.history || []).filter((h) => h.role === 'tool' && h.tool).map((h) => h.tool))].slice(0, 30),
+        approvals,
+        blocked: blocked || null,
+        cancelled,
+        resumed: true,
+        // 和首跑同形：详情页读的就是 detail.history，不带的话「接着跑」之后
+        // 面板里看到的还是停下来之前那段对话。
+        history: (st.history || []).slice(-40).map((m) => ({
+          role: m.role,
+          tool: m.tool || '',
+          ok: m.ok,
+          text: clip(String(m.text ?? m.feed ?? ''), 600),
+        })),
+      },
+    }
+  } catch (e) {
+    return { ok: false, summary: `接着跑挂了：${clip(String(e?.message || e), 400)}`, detail: { reason: 'threw' } }
   }
 }
 

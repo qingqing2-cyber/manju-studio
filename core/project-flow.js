@@ -91,23 +91,28 @@ const NO_THINKING = `
  *
  * 一次批量任务开跑前由前端调 resetSoftCancel() 清掉，避免上一次的取消串到下一次。
  */
-let softCancel = false
+// 按项目记：小说模式点「暂停」不该把短剧模式那边的批量出图也停掉（用户 m39805）。
+// '*' 表示「全局取消」，退出、切项目这种清场才用得到。
+const softCanceled = new Set()
 
 /** 点取消：置位，等当前这一条做完后循环自行跳出。 */
-export function requestSoftCancel() {
-  softCancel = true
+export function requestSoftCancel(projectId = '') {
+  softCanceled.add(String(projectId || '*'))
   return true
 }
 
 /** 新任务开跑前清标记。 */
-export function resetSoftCancel() {
-  softCancel = false
+export function resetSoftCancel(projectId = '') {
+  // 给了项目只清它；不给就清全局标记（不动别人项目自己的）
+  if (projectId) softCanceled.delete(String(projectId))
+  else softCanceled.delete('*')
   return true
 }
 
 /** 当前是否已请求取消（只给本模块的批量循环用）。 */
-export function isSoftCanceled() {
-  return softCancel
+export function isSoftCanceled(projectId = '') {
+  if (softCanceled.has('*')) return true
+  return projectId ? softCanceled.has(String(projectId)) : false
 }
 
 async function callJson(promptSpec, { signal, temperature, llm: llmOverride } = {}) {
@@ -149,7 +154,10 @@ async function callJson(promptSpec, { signal, temperature, llm: llmOverride } = 
     throw lastErr
   }
 
-  const bigger = Math.min(32000, Math.round((cfg.maxTokens || 16000) * 1.5))
+  // 0 = 不设上限（core/llm.js outLimit 会省掉这个字段）。这种情况下加码没有意义，
+  // 重试只收紧提示词，不再硬塞一个数字上限（用户 m41697）。
+  const noLimit = !(Number(cfg.maxTokens) > 0)
+  const bigger = noLimit ? 0 : Math.min(32000, Math.round((cfg.maxTokens || 16000) * 1.5))
   let r
   try {
     r = await run()
@@ -158,7 +166,7 @@ async function callJson(promptSpec, { signal, temperature, llm: llmOverride } = 
     // 吃光、content 直接是空的（core/llm.js chatOpenai 的 finish_reason==='length' 分支）。
     // 这类错误进不到下面的 extractJson catch，得在这里接住，用更大额度 +
     // 更紧凑提示重问一次，别让整本抽取跑到第 48 段才整批失败。
-    if (!/截断/.test(e.message) || bigger <= (cfg.maxTokens || 0)) throw e
+    if (!/截断/.test(e.message) || (!noLimit && bigger <= (cfg.maxTokens || 0))) throw e
     r = await run('\n\n（上次输出被截断了。这次请更紧凑：每条描述一句话写完，但 JSON 必须完整闭合。）', bigger)
   }
   try {
@@ -171,7 +179,7 @@ async function callJson(promptSpec, { signal, temperature, llm: llmOverride } = 
     const noJson = /找不到 JSON/.test(e.message)
     if (!truncated && !noJson) throw e
 
-    const canRetry = truncated && bigger > (cfg.maxTokens || 0)
+    const canRetry = truncated && (noLimit || bigger > (cfg.maxTokens || 0))
     if (!canRetry && !noJson) throw e
 
     const r2 = await run(truncated

@@ -241,9 +241,10 @@ const api = {
   charFormFull: (id, ids, opts) => call('flow:charFormFull', id, ids, opts),
   formRefGroups: (id, ids) => call('flow:formRefGroups', id, ids),
   /** 批量任务取消：主进程置位后，各批量循环在下一个边界跳出（正在跑的那一条会跑完）。 */
-  abortTask: () => call('flow:abortTask'),
+  // 取消/暂停按项目隔离：传项目 id 只断这个项目的活（用户 m39805）
+  abortTask: (id) => call('flow:abortTask', id),
   /** 批量任务开跑前清取消标记。 */
-  resetCancel: () => call('flow:resetCancel'),
+  resetCancel: (id) => call('flow:resetCancel', id),
   patchCharacter: (id, characterId, patch) => call('flow:patchCharacter', id, characterId, patch),
   regenCharacterProfile: (id, characterId, note) => call('flow:regenCharacterProfile', id, characterId, note),
   duplicateCharacterForm: (id, characterId, form) => call('flow:duplicateCharacterForm', id, characterId, form),
@@ -480,9 +481,11 @@ const api = {
 
   // ── 漫剧 Agent（取代中间对话框：它自己动手做完整条链）──
   agentState: (id) => call('flow:agentState', id),
+  compactBlock: (id, blockId) => call('agent:compactBlock', id, blockId),
   agentSend: (id, text) => call('flow:agentSend', id, text),
-  agentApprove: (id) => call('flow:agentApprove', id),
-  agentSkip: (id) => call('flow:agentSkip', id),
+  // pendingId：界面上那张卡对应哪一步。带上它，另一个窗口先处理过就会被拒。
+  agentApprove: (id, pendingId) => call('flow:agentApprove', id, pendingId || ''),
+  agentSkip: (id, pendingId) => call('flow:agentSkip', id, pendingId || ''),
   // 暂停 / 现在忙不忙。名字叫 abort 是因为底下就是 AbortController：
   // 掐的是「正在等的那次模型请求」，不是把已经做完的事撤回去。
   agentAbort: (id) => call('flow:agentAbort', id),
@@ -492,6 +495,14 @@ const api = {
   agentReset: (id) => call('flow:agentReset', id),
   /** 这一轮干过什么的流水账（项目目录/.agent/run.log）在哪。 */
   agentLog: (id) => call('flow:agentLog', id),
+
+  // ── 子智能体（subagent）只读：主对话派出去的隔离子任务 ──
+  subtaskList: (projectId) => call('agent:subtasks', projectId),
+  subtaskDetail: (projectId, id) => call('agent:subtaskDetail', projectId, id),
+  /** 停掉一个还在跑/排队的子任务（不能撤回已经写完的东西）。 */
+  subtaskCancel: (id) => call('agent:subtaskCancel', id),
+  /** 从「等你确认」处接着跑（子任务的待确认动作在它自己的车道上）。 */
+  subtaskResume: (id) => call('agent:subtaskResume', id),
 
   // ── magpie 路由账本（本机网关自己的 groups[]，改了立刻推）──
   /** 账本状态：文件在哪、几条组、几条生图组。 */

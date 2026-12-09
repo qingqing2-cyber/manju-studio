@@ -64,12 +64,15 @@ test('基础能力关不掉：base 会抛中文错，状态不变', async () => 
   }
 })
 
-test('关掉 subagent 后它的三个工具从工具表里消失，再打开又回来', async () => {
+test('关掉 subagent 后它的工具从工具表里消失，再打开又回来', async () => {
   const root = freshHome()
   try {
     capIndex.init(root)
     const tools = await import('../core/agent/tools.js')
-    const names = () => new Set(tools.toolsForMode('maintain').map((t) => t.name))
+    // 2026-12-08：子智能体属于制作/写作 Agent，维护者表里**明确不给**
+    // （用户 m37571 划的边界：维护者只改软件，不接子任务/目标/todo）。
+    // 所以这条用例查 drama 那张表。
+    const names = () => new Set(tools.toolsForMode('drama').map((t) => t.name))
 
     // subagent 默认是关的 —— 所以默认工具表里就不该有它。
     assert.equal(names().has('dsh_subagent_spawn'), false, 'subagent 默认关着，工具表里不该有它的工具')
@@ -79,10 +82,24 @@ test('关掉 subagent 后它的三个工具从工具表里消失，再打开又�
 
     capIndex.setEnabled(root, 'subagent', false)
     assert.equal(names().has('dsh_subagent_spawn'), false, '关掉之后必须消失')
-    assert.equal(tools.toolByName('dsh_subagent_spawn', 'maintain'), null, 'toolByName 也必须拦下')
+    assert.equal(tools.toolByName('dsh_subagent_spawn', 'drama'), null, 'toolByName 也必须拦下')
 
     capIndex.setEnabled(root, 'subagent', true)
     assert.equal(names().has('dsh_subagent_spawn'), true, '再打开要能回来')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('子任务能力挂出了 cancel：跑偏了能叫停，不用等它自己结束', async () => {
+  const root = freshHome()
+  try {
+    capIndex.init(root)
+    const b = registry.getBundle('subagent')
+    assert.equal(typeof b?.api?.cancel, 'function', 'subagent 必须暴露 cancel')
+    // 不存在的 id 要明确拒绝，而不是假装停成功
+    const r = b.api.cancel('sub-不存在')
+    assert.equal(r.ok, false)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

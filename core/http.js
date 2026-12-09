@@ -84,7 +84,7 @@ async function pace(key, rpm, signal) {
 /**
  * @param {string} url
  * @param {RequestInit} init
- * @param {{attempts?:number, label?:string, baseDelayMs?:number, maxDelayMs?:number, onWait?:(info)=>void, signal?:AbortSignal, rpm?:number, paceKey?:string}} opts
+ * @param {{attempts?:number, label?:string, baseDelayMs?:number, maxDelayMs?:number, onWait?:(info)=>void, signal?:AbortSignal, rpm?:number, paceKey?:string, timeoutMs?:number}} opts
  * @returns {Promise<Response>} 只在「重试用尽」或「不该重试」时才抛
  */
 export async function fetchRetry(url, init, opts = {}) {
@@ -97,6 +97,11 @@ export async function fetchRetry(url, init, opts = {}) {
     signal,
     rpm = 0,
     paceKey = '',
+    // 单次请求的硬超时。**没有它，一次卡住的请求会让整个 Agent 永远停在「正在思考」**
+    // —— 用户 m37655：网关显示在调模型，界面几十分钟没有下一步，也没有报错。
+    // fetch 本身不会超时，只有我们自己掐才算数。给 5 分钟：够慢模型出长回答，
+    // 又不至于一次卡死就把整轮吊住。
+    timeoutMs = 300000,
   } = opts
 
   let lastText = ''
@@ -107,16 +112,35 @@ export async function fetchRetry(url, init, opts = {}) {
     await pace(paceKey, rpm, signal)
 
     let res
+    // 两个来源都能掐断这一次请求：用户点暂停（外层 signal）、或者它自己超时。
+    // 用 reason 区分，别把「超时」当成「用户取消」—— 那会让人以为是自己点错了。
+    const ctl = new AbortController()
+    const onUserAbort = () => ctl.abort(new Error('已取消'))
+    if (signal?.aborted) throw new Error('已取消')
+    signal?.addEventListener?.('abort', onUserAbort, { once: true })
+    const timer = setTimeout(() => ctl.abort(new Error('TIMEOUT')), timeoutMs)
     try {
-      res = await fetch(url, { ...init, signal })
+      res = await fetch(url, { ...init, signal: ctl.signal })
     } catch (e) {
-      // 主动取消不重试
+      if (signal?.aborted) throw new Error('已取消')
+      if (ctl.signal.aborted) {
+        // 超时：值得重试一次（很多是上游偶发挂住），但要说清是超时
+        if (i === attempts - 1) {
+          throw httpError(`${label} 超时：${Math.round(timeoutMs / 1000)} 秒没有回应`, 0)
+        }
+        onWait?.({ attempt: i + 1, attempts, waitMs: baseDelayMs, reason: `${Math.round(timeoutMs / 1000)}s 超时` })
+        await sleep(Math.min(maxDelayMs, baseDelayMs), signal)
+        continue
+      }
       if (e.name === 'AbortError' || /已取消/.test(e.message)) throw e
       if (i === attempts - 1) throw httpError(`${label} 连不上：${e.message}`, 0)
       const wait = Math.min(maxDelayMs, baseDelayMs * 2 ** i)
       onWait?.({ attempt: i + 1, attempts, waitMs: wait, reason: e.message })
       await sleep(wait, signal)
       continue
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onUserAbort)
     }
 
     if (res.ok) return res

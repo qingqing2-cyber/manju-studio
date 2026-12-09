@@ -51,6 +51,8 @@ const bool = (v, fallback) => {
  */
 export const DEFAULT_LIMITS = Object.freeze({
   maxSteps: 0,
+  // 0 = 不限（默认）。想给自己设一个单轮工具调用预算，在「续跑设置」里填正数。
+  maxToolCalls: 0,
   autoContinue: true,
   autoContinueRounds: 2,
 })
@@ -69,9 +71,11 @@ export function normalizeLimits(cfg, env = process.env) {
   }
   // maxSteps：0 或负数 = 不限（原样保留，不夹到下限 8）；正数才夹 8..2000。
   // 旧行为把 0 也夹成 8，等于「想关掉上限反而变成最少步数」，这里必须分开处理。
-  const rawSteps = int(pick('maxSteps', 'MANJU_AGENT_MAX_STEPS', DEFAULT_LIMITS.maxSteps), DEFAULT_LIMITS.maxSteps)
+  const rawToolCalls = int(pick('maxToolCalls', 'MANJU_AGENT_MAX_TOOL_CALLS', DEFAULT_LIMITS.maxToolCalls), DEFAULT_LIMITS.maxToolCalls)
   return {
     maxSteps: rawSteps <= 0 ? 0 : clamp(rawSteps, 8, 2000),
+    // 0 = unlimited (as requested); positive values are configurable, without a low product-imposed ceiling.
+    maxToolCalls: rawToolCalls <= 0 ? 0 : Math.min(rawToolCalls, Number.MAX_SAFE_INTEGER),
     autoContinue: bool(pick('autoContinue', 'MANJU_AGENT_AUTO_CONTINUE', DEFAULT_LIMITS.autoContinue), DEFAULT_LIMITS.autoContinue),
     autoContinueRounds: clamp(int(pick('autoContinueRounds', 'MANJU_AGENT_AUTO_CONTINUE_ROUNDS', DEFAULT_LIMITS.autoContinueRounds), DEFAULT_LIMITS.autoContinueRounds), 0, 10),
   }
@@ -272,7 +276,12 @@ export function decideContinue(limits, info = {}) {
     return { go: true, by: 'limit', roundsUsed: used + 1, why: '' }
   }
   const g = info.goal && typeof info.goal === 'object' ? info.goal : null
-  const canLook = action === 'done' || reason === 'limit'
+  // 2026-12-09（用户 m41470「它还是会没完成任务就停」）：
+  // 原来只有 done / 步数到顶才续跑，模型说完一句「先写章纲」就被当成收工 —— 目标还在 active，
+  // 界面却停住不动。DSH 的行为是「目标没做完就一直往下走」，所以这里也把「普通回复」算进来。
+  // 唯一例外：它在问人（带了一组选项要人选）。那种情况下替它往下跑等于替用户做决定。
+  const asking = Boolean(info.asking)
+  const canLook = action === 'done' || reason === 'limit' || (action === 'reply' && !asking)
   if (g && g.go === true && canLook) {
     return { go: true, by: 'goal', roundsUsed: used, why: s(g.why) }
   }

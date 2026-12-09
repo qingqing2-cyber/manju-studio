@@ -97,6 +97,17 @@ registerBundle({
         return { block: true, reason: `「${name}」被审批规则硬拦了（设置 → 插件 → 审批补强 → deny）` }
       }
 
+      // 显式要求子任务自动批准，是一次授权升级。
+      // 即便项目当前是 never/auto，也必须在启动该子任务前让人确认一次；
+      // 否则模型只靠自己输出 autoApprove:true 就能绕过后续审批。
+      if (name === 'dsh_subagent_spawn' && args?.autoApprove === true) {
+        return {
+          ask: true,
+          reason: '这次派活要求子任务自动批准后续写入/生成，需要你明确确认',
+          review: '批准后，子任务遇到的后续待确认动作会自动放行；请确认任务范围和目标项目。',
+        }
+      }
+
       // 人指定了「这个工具每次都要问」——但已经在问的不要重复
       if (c.extra.includes(name)) {
         const already = ctx?.mustAsk === true
@@ -119,6 +130,15 @@ registerBundle({
       }
       return undefined
     },
+  },
+  // 界面传参的声明（2026-12-08 审计：cap:call 要有参数校验）。
+  // setLevel 只声明类型、不声明 enum：这个方法的设计是「不传或乱传都往后循环一格」
+  // （测试 P3-7 钉住的正是这个），在入口用 enum 拦死会把既有行为改坏。
+  paramSchema: {
+    setLevel: { type: 'string' },
+    setEnabled: { type: 'boolean' },
+    setRisky: { type: 'boolean' },
+    setLists: { type: 'object' },
   },
   api: {
     /** 设置页详情面板：显示当前规则和最近一次触发。 */

@@ -97,8 +97,9 @@ test('开了目标包、设了目标 → 画一张目标卡，带轮次与剩余
   assert.equal(box.hidden, false)
   const text = dom.text(box)
   assert.match(text, /把前 20 章拆完/)
-  assert.match(text, /第 0\/10 轮/)
-  assert.match(text, /还剩 10/)
+  // 2026-12-08：轮数上限已被用户取消（m36879），maxRounds 传什么都不记，恒为 0。
+  // 卡片改成只报「已跑 N 轮」；这里断言文案与实现同步，而不是继续钉住旧的 0/10。
+  assert.match(text, /已跑 0 轮/)
   assert.equal(cards(dom).length, 1, '只开了目标，就该只有一张卡')
   m.dispose()
 })

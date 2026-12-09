@@ -68,7 +68,8 @@ function hasWeights(dir) {
  * 顶层一个 .ncnn.param 都没有 —— 只看顶层的话，扫到了也判不过，等于永远认不出来。
  * 只下探一层：再深就是模型内部的实现细节，不该由这里决定。
  */
-function hasNcnnFiles(dir, depth = 1) {
+/** 目录（含下一层）有没有 ncnn 权重 —— h3image/h3ncnn 的 testH3* 探测也用，导出复用。 */
+export function hasNcnnFiles(dir, depth = 1) {
   if (!isDir(dir)) return false
   let entries
   try {

@@ -33,6 +33,11 @@ const state = () => ({
 test('[1] normalizeLimits：默认不限步数（0）、自动续跑开、轮数有上限；配置可覆盖', () => {
   const d = C.normalizeLimits({}, {})
   assert.equal(d.maxSteps, 0, '默认 0 = 不限步数（用户 m16609 关掉 200 步上限）')
+  // 不限资源：默认不限工具调用数；正数完全按用户设置，不做产品级硬夹。
+  assert.equal(d.maxToolCalls, 0, '默认 0 = 不限工具调用数')
+  assert.equal(C.normalizeLimits({ agent: { maxToolCalls: 1 } }, {}).maxToolCalls, 1, '用户填多少就多少，不偷偷抬到下限')
+  assert.equal(C.normalizeLimits({ agent: { maxToolCalls: 99999 } }, {}).maxToolCalls, 99999, '不设产品级上限')
+  assert.equal(C.normalizeLimits({}, { MANJU_AGENT_MAX_TOOL_CALLS: '40' }).maxToolCalls, 40, '环境变量能应急覆盖')
   assert.equal(d.autoContinue, true, '长活接着往下做')
   assert.equal(d.autoContinueRounds, 2)
 

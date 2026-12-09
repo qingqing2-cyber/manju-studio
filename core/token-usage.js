@@ -184,25 +184,68 @@ export function modeOf(dataRoot, projectId) {
   if (!dataRoot || !projectId) return ''
   const key = dataRoot + '|' + projectId
   if (modeCache.has(key)) return modeCache.get(key)
+  const probe = (dir) => {
+    if (!dir) return ''
+    try {
+      const f = path.join(dir, 'project.json')
+      if (fs.existsSync(f)) {
+        const j = JSON.parse(fs.readFileSync(f, 'utf8'))
+        // 老项目没有 mode 字段，按短剧算（那时只有短剧模式）
+        return String(j.mode || 'drama')
+      }
+      if (fs.existsSync(path.join(dir, '本书详情'))) {
+        // 小说书没有 project.json，靠这套目录认出来（用户 m36382）。
+        // 这里写字面量而不是 import novel-fs 的 LAYOUT：token-usage 是底层模块，
+        // 不想为了一个目录名把整条小说链路拉进来。
+        return 'novel'
+      }
+    } catch {
+      /* 这个位置读不到就算没找到 */
+    }
+    return ''
+  }
   let mode = ''
   try {
-    const dir = path.join(dataRoot, 'projects', projectId)
-    const f = path.join(dir, 'project.json')
-    if (fs.existsSync(f)) {
-      const j = JSON.parse(fs.readFileSync(f, 'utf8'))
-      // 老项目没有 mode 字段，按短剧算（那时只有短剧模式）
-      mode = String(j.mode || 'drama')
-    } else if (fs.existsSync(path.join(dir, '本书详情'))) {
-      // 小说书没有 project.json，靠这套目录认出来（用户 m36382）。
-      // 这里写字面量而不是 import novel-fs 的 LAYOUT：token-usage 是底层模块，
-      // 不想为了一个目录名把整条小说链路拉进来。
-      mode = 'novel'
+    // 默认位置
+    mode = probe(path.join(dataRoot, 'projects', projectId))
+    // 用户给项目换过文件夹（userdata/project-roots.json 里是 id → 绝对路径）。
+    // 不看这张表的话，放在 E:\AI小说文件 下的书永远归不到 novel，
+    // 「用量」页就一直是 0（用户 m37076：agent 界面用了 28.1 万，设置里空着）。
+    if (!mode) {
+      const custom = customRootOf(dataRoot, projectId)
+      if (custom) mode = probe(custom)
     }
   } catch {
     /* 读不到就当未知 */
   }
   modeCache.set(key, mode)
   return mode
+}
+
+/**
+ * 自定义项目根：userdata/project-roots.json 里 id → 绝对路径。
+ * 按 mtime 缓存 —— 用量页 4 秒轮询一次，不该每次都读盘解析。
+ */
+const rootsCache = new Map()
+function customRootOf(dataRoot, projectId) {
+  const f = path.join(dataRoot, 'project-roots.json')
+  let mtime = 0
+  try {
+    mtime = fs.statSync(f).mtimeMs
+  } catch {
+    return ''
+  }
+  let entry = rootsCache.get(f)
+  if (!entry || entry.mtime !== mtime) {
+    try {
+      entry = { mtime, map: JSON.parse(fs.readFileSync(f, 'utf8')) || {} }
+    } catch {
+      entry = { mtime, map: {} }
+    }
+    rootsCache.set(f, entry)
+  }
+  const v = entry.map && entry.map[projectId]
+  return typeof v === 'string' ? v : ''
 }
 
 /**

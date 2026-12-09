@@ -153,24 +153,7 @@ function pkgsOfServer(s) {
 }
 
 export const MAINTAIN_TOOLS = [
-  {
-    name: 'web_search',
-    kind: 'read',
-    label: '上网搜',
-    desc: '用 Bing 搜网页，返回标题 / 网址 / 摘要。查「有没有现成的 MCP 服务」「这个包叫什么名字」「某个报错怎么解」用它。不花 key，也不要用户配 API。搜完别急着装，先用 find_package 或 read_url 把事实核一遍。',
-    params: { query: '要搜的话，越具体越好，别写一句话', limit: '要几条，默认 8' },
-    run: async (ctx, a) => {
-      const q = String(a?.query ?? '').trim()
-      if (!q) return bad('要给 query')
-      try {
-        const list = await webSearch(q, { limit: Number(a?.limit) || 8, signal: ctx?.signal })
-        if (!list.length) return bad(`「${q}」没搜到东西。换个说法，或者直接用 find_package 查包名。`)
-        return ok(`搜到 ${list.length} 条`, { results: list })
-      } catch (e) {
-        return bad(`搜索失败：${e?.message || e}`)
-      }
-    },
-  },
+  // web_search / read_url 已移到 core/agent/tools-net.js（四个 Agent 共用）。
   {
     name: 'find_package',
     kind: 'read',
@@ -407,24 +390,6 @@ export const MAINTAIN_TOOLS = [
           (first ? `。下一步：read_url {"url":"${first.readUrl}"} 看它长什么样，别重新搜。` : ''),
         { ...out, stopSearching: true },
       )
-    },
-  },
-  {
-    name: 'read_url',
-    kind: 'read',
-    label: '读一个网页或文件',
-    desc: '抓一个 http(s) 地址的正文（最多 2MB，超时 30 秒），用来读 README、SKILL.md、registry 的 JSON。只放行 http(s)，不会去读本机文件。装之前用它把「这个仓库到底给的是什么」核一遍。',
-    params: { url: '要读的地址' },
-    run: async (ctx, a) => {
-      const url = String(a?.url ?? '').trim()
-      if (!/^https?:\/\//i.test(url)) return bad('只认 http(s) 地址')
-      try {
-        const r = await fetchText(url, { signal: ctx?.signal })
-        const head = r.note ? `（${r.note}）` : ''
-        return ok(`读到 ${r.text.length} 字${head}`, { text: clip(r.text, 12000), url, finalUrl: r.finalUrl || url })
-      } catch (e) {
-        return bad(`读不了：${e?.message || e}`)
-      }
     },
   },
   {

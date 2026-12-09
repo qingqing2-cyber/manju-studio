@@ -173,6 +173,19 @@ function isOllama(llm) {
  * 机器直接 OOM（实测报 "failed to allocate buffer of size 15569256448"）。
  * 走原生接口能显式给 num_ctx，2024 字一章只要 4k 上下文，32k 档就够，内存立刻降下来。
  */
+/**
+ * 单次输出额度。返回 0 表示「不设上限」—— 调用方应把 max_tokens 之类整段省掉，
+ * 交给服务端按模型自己的上限决定（用户 m41697：不想设这个限制）。
+ * 只有显式填了正数才真的带上去；填 0 / auto / none / 留空 一律当不限制。
+ */
+function outLimit(llm) {
+  const v = llm?.maxTokens
+  if (v === undefined || v === null || v === '' || v === 0) return 0
+  if (typeof v === 'string' && ['auto', 'none', 'unlimited', '0'].includes(v.trim().toLowerCase())) return 0
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+}
+
 async function chatOllama({ llm, messages, jsonMode, signal }) {
   const body = {
     model: llm.model,
@@ -184,7 +197,7 @@ async function chatOllama({ llm, messages, jsonMode, signal }) {
       temperature: llm.fixedTemperature ?? llm.temperature ?? 0.8,
       num_ctx: llm.numCtx ?? 16384,
       // 本地推理慢，给足输出预算，但别无限
-      num_predict: llm.maxTokens ?? 16000,
+      num_predict: outLimit(llm) || -1,
       // 默认全部塞 GPU —— 但 ComfyUI 同时开着时显存早被它吃光了（实测只剩 600MB），
       // 8B 模型硬挤会把两边都拖垮。localGpuLayers 设 0 表示纯 CPU 跑。
       ...(llm.localGpuLayers !== undefined ? { num_gpu: llm.localGpuLayers } : {}),
@@ -292,7 +305,7 @@ async function chatInner({ messages, llm: override, jsonMode = false, signal, to
       ? withKeyRotation(keys, (k) => fn({ ...llm, apiKey: k }), { providerId: llm.providerId || llm.label })
       : fn(llm)
 
-  if (llm.kind === 'anthropic') return tryKey((l) => chatAnthropic({ llm: l, messages, signal, maxTokens: l.maxTokens }))
+  if (llm.kind === 'anthropic') return tryKey((l) => chatAnthropic({ llm: l, messages, signal, maxTokens: outLimit(l) || undefined }))
   // 本地 ollama 走原生 /api/chat：只有它能设 num_ctx，不设会按元数据开满 KV 直接 OOM。
   if (isOllama(llm)) return chatOllama({ llm, messages, jsonMode, signal })
   // 方舟上有的模型（doubao-seed-evolving 这类）只认 /responses 端点，
@@ -318,7 +331,7 @@ async function chatAccount({ llm, messages, jsonMode, signal }) {
     id,
     model: llm.model,
     messages: msgs,
-    maxTokens: llm.maxTokens ?? 4096,
+    maxTokens: outLimit(llm),
     temperature: llm.temperature,
     timeoutMs: 180000,
     signal,
@@ -414,15 +427,15 @@ async function chatResponses({ llm, messages, jsonMode, signal }) {
   // 推理型模型把「思考」和「正文」算在同一份 max_output_tokens 里。
   // 8000 常常光思考就吃光（表现为 status=incomplete、正文为空），所以这里给足；
   // 结构化输出（jsonMode）本来就长，再加一档。
-  const want = llm.maxTokens ?? 8000
-  const budget = jsonMode ? Math.max(want, 24000) : Math.max(want, 16000)
+  // 没填就不带 max_output_tokens，让服务端按模型上限给（用户 m41697）。
+  const want = outLimit(llm)
+  // want=0 → budget=0 → build() 不带这个字段（真·不限制）；填了才按原来的下限抬。
+  const budget = want ? (jsonMode ? Math.max(want, 24000) : Math.max(want, 16000)) : 0
 
   const build = (maxOut) => {
-    const body = {
-      model: llm.model,
-      input,
-      max_output_tokens: maxOut,
-    }
+    const body = { model: llm.model, input }
+    // 不填额度就整段省掉，交给服务端（m41697）。
+    if (maxOut) body.max_output_tokens = maxOut
     // 这个端点没有 response_format，JSON 只能靠提示词约束（prompt 里已经写死了）。
     if (system) body.instructions = system
     if (jsonMode) body.text = { format: { type: 'json_object' } }
@@ -464,7 +477,7 @@ async function chatResponses({ llm, messages, jsonMode, signal }) {
   let data = await post(budget)
   let text = pick(data)
   // 还是被思考吃光了，就把额度翻倍再问一次（上限 64000）
-  if (!text && truncated(data) && budget < 64000) {
+  if (!text && truncated(data) && budget > 0 && budget < 64000) {
     data = await post(Math.min(64000, budget * 2))
     text = pick(data)
   }
@@ -487,9 +500,13 @@ async function chatOpenai({ llm, messages, jsonMode, signal, tools, toolChoice }
     model: llm.model,
     messages,
     temperature: llm.fixedTemperature ?? llm.temperature ?? 0.8,
-    max_tokens: llm.maxTokens ?? 8000,
     stream: false,
   }
+  // 输出额度：没填就**不带这个字段**，让服务端按模型自己的上限给
+  // （用户 m41697「maxTokens能不能不设置限制」）。以前默认写死 8000，
+  // 写整章正文/章纲会被拦腰截断，再被当成「坏 JSON」反复重写。
+  const outMax = outLimit(llm)
+  if (outMax) body.max_tokens = outMax
   // 原生工具：给了就走 function calling。
   // 和 jsonMode 互斥 —— 有的网关两个一起发会 400（response_format 要求纯 JSON，
   // tools 又允许它调工具，两边打架），所以有 tools 时不再设 response_format。
@@ -539,6 +556,17 @@ async function chatOpenai({ llm, messages, jsonMode, signal, tools, toolChoice }
     }
     throw new Error(`${llm.label} 返回了空内容`)
   }
+  // 2026-12-09（用户 m41633 截图：agent 连续三次「刚才那段不是合法 JSON」）：
+  // 真正的原因不是它乱写，是**输出被 token 额度截断** —— JSON 写到一半就没了，
+  // 解析当然失败。以前只在「内容为空」时才报截断，非空截断就这样一路被当成坏 JSON。
+  if (choice?.finish_reason === 'length') {
+    const e = new Error(
+      `${llm.label} 的输出被截断了（token 额度用完，写到一半断了）。` +
+        '这一步要写的东西太长：拆成两三次写（先写骨架再补细节），或者把单次内容缩短。'
+    )
+    e.code = 'TRUNCATED'
+    throw e
+  }
   return { text, usage: data?.usage ?? null, raw: data, toolCalls }
 }
 
@@ -558,7 +586,8 @@ async function chatAnthropic({ llm, messages, signal, maxTokens }) {
       },
       body: JSON.stringify({
         model: llm.model,
-        max_tokens: maxTokens ?? 8000,
+        // Anthropic 的 max_tokens 是必填项，不能省 —— 不填额度时给一个够大的值（m41697）。
+        max_tokens: maxTokens ?? 32000,
         temperature: llm.fixedTemperature ?? llm.temperature ?? 0.8,
         ...(sys ? { system: sys } : {}),
         messages: rest.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
@@ -597,7 +626,7 @@ async function chatStreamInner({ messages, llm: override, onDelta, signal }) {
   assertReady(llm)
 
   if (llm.kind === 'anthropic') {
-    const r = await chatAnthropic({ llm, messages, signal, maxTokens: llm.maxTokens })
+    const r = await chatAnthropic({ llm, messages, signal, maxTokens: outLimit(llm) || undefined })
     onDelta?.(r.text)
     return { text: r.text }
   }
@@ -615,7 +644,8 @@ async function chatStreamInner({ messages, llm: override, onDelta, signal }) {
         model: llm.model,
         messages,
         temperature: llm.fixedTemperature ?? llm.temperature ?? 0.8,
-        max_tokens: llm.maxTokens ?? 8000,
+        // 不设限时整段省掉（m41697），流式这条路和普通请求保持一致。
+        ...(outLimit(llm) ? { max_tokens: outLimit(llm) } : {}),
         stream: true,
         ...reasoningBody(llm.providerId, effortOf(llm), llm.model),
       }),

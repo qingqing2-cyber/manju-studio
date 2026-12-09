@@ -738,7 +738,11 @@ async function callOnce(c, a, { model, messages, maxTokens, temperature, timeout
     return { text: r.text, model: r.model || model, usage: null, reasoning: r.reasoning || '' }
   }
   const headers = c.auth(a)
-  const maxTok = c.minMaxTokens ? Math.max(maxTokens, c.minMaxTokens) : maxTokens
+  // maxTokens = 0 表示调用方不想设限（core/llm.js 的 outLimit）。账号型通道的端点
+  // 普遍把这个字段当必填，所以给一个「大到不会被拦」的值，真正的上限由账号套餐决定。
+  const maxTok = maxTokens > 0
+    ? (c.minMaxTokens ? Math.max(maxTokens, c.minMaxTokens) : maxTokens)
+    : Math.max(c.minMaxTokens || 0, 16000)
 
   let body
   if (c.anthropicShape) {

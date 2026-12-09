@@ -16,6 +16,7 @@
  * 状态存在 project.agent 里，跟项目一起走：关软件、断电，下次打开接着来。
  */
 import { readProject, writeProject, loadConfig, resolveLlm, dataRoot, APP_ROOT, listProjectRoots, projectPath } from '../store.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { chat, getCompressProxy, biliConversationId } from '../llm.js'
 import * as bili from '../bili.js'
 import { overlay } from '../prompt-loader.js'
@@ -117,8 +118,16 @@ function goalBump() {
 const STUCK_NO_PROGRESS = 8
 /** 同一个「工具+参数」第几次出现就直接拦（循环守卫在下面还有一道）。 */
 const STUCK_REPEAT = 3
-/** 只留最近这么多条历史 —— project.json 已经很大了，别让对话把它撑爆。 */
-const HISTORY_KEEP = 60
+/**
+ * 只留最近这么多条历史。
+ *
+ * 60 → 240（2026-12-08，m37917「让 Agent 每轮把累积的完整历史发上去」）。
+ * 60 条这条线本身就是压缩不工作的原因之一：历史被裁到 60 条、约 8 万字符，
+ * 永远滚不到 bili 的「增长 5 万 token」门槛，账本 blocks 恒为 0。
+ * 240 条 ≈ 30 万字符，但压缩层会在 6 万字符处先折叠，实际落盘的远小于这个数 ——
+ * 压完只剩一条摘要 + 十几条原文，project.json 不会因此爆炸。
+ */
+const HISTORY_KEEP = 240
 /**
  * 「搜索类」工具：它们的参数每次都不一样（换个词再搜），argsKey 认不出是同一件事。
  * 维护者最容易在这里打转 —— 每搜一次都能拿到结果，于是以为「再搜一次就找到了」。
@@ -135,15 +144,184 @@ const SEARCH_BUDGET = 5
  */
 const EMPTY = { history: [], pending: null, queue: [], mode: 'step', draftTarget: 'commit', turns: 0, providerId: '', progress: null }
 
+/**
+ * 待确认动作的版本号。
+ *
+ * 为什么必须有：一个项目的对话可能同时开在两个窗口里（短剧主窗口 + 小说窗口），
+ * 子任务面板也能触发确认。如果「确认」只按「现在有没有 pending」判断，
+ * 就会出现：A 窗口先把 A 批了、循环往前走到 B，B 窗口那张还写着 A 的卡
+ * 一点 —— 直接把 B 执行了，而 B 的卡他从没看过。
+ *
+ * 所以每个 pending 带一个 id，确认/跳过时把界面上那个 id 带回来，
+ * 对不上就拒绝并让对方刷新 —— 宁可让他重点一次，也不能替他放行没看过的动作。
+ */
+let pendingSeq = 0
+/** 上一次报过「被裁掉几条」的记分牌：键是 `项目|车道`。只为去重，不进 project.json。 */
+const wireDroppedSeen = new Map()
+function newPendingId() {
+  pendingSeq += 1
+  return `p${Date.now().toString(36)}${pendingSeq.toString(36)}`
+}
+
 // ------------------------------------------------------------------ 状态
+//
+// lane（对话车道）：同一个项目上可以同时跑不止一段对话 —— 主对话一条，每个子任务一条。
+// 存法：主对话还是 project.agent 本身（界面读的就是它），车道存在 project.agent.lanes[lane]。
+//
+// 为什么用 AsyncLocalStorage 而不是给 20 个函数加参数：
+//   readAgentState / saveAgentState 被 40 多处调用，一路加 lane 会漏，漏一处就串台
+//   （上一版的「名字只剩第一个字」就是这种串台）。ALS 让「当前在哪条道」跟着异步链走，
+//   子任务并发跑也不会互相拿错（用户 m37179：子智能体要能看到真正的项目）。
+const laneStore = new AsyncLocalStorage()
+/**
+ * 同时留几条车道。
+ *
+ * 3 → 8（2026-12-08）：子任务默认允许 5 个并发、上限可配到 20，3 条车道的轮换
+ * 会在并发派活时把还在跑的那条删掉 —— 它下一步就读到空历史。这里放宽到 8，
+ * 并且**正在跑的车道不参与轮换**（见 saveAgentState）。
+ */
+const LANE_KEEP = 8
+/**
+ * 车道里的历史保留条数 —— 和主对话分开。
+ *
+ * 主对话 240 条是为了让压缩层有东西可压；车道是子任务的一次性对话，
+ * 详情页只读最后 40 条（core/agent/isolate.js），留 240 条纯属占体积。
+ * 而 project.json 每保存一次就要整份重写一遍、还要复制一份 .bak：
+ * 多出来的每个字节都是「每一步都付一次」的写盘成本。
+ */
+const LANE_HISTORY_KEEP = 80
+/**
+ * 所有车道加起来的字符预算（约 1.2M ≈ 1.2MB）。
+ *
+ * 用来兜住「一个项目里反复派子任务」的情况：条数上限管不住单条特别长的工具结果，
+ * 这里按实际字符数再兜一层，超了就从最旧的**空闲**车道开始丢。
+ */
+const LANES_TOTAL_CHARS = 1200000
+/** 正在跑的车道（lane 名集合）：轮换时必须留着。 */
+const laneActive = new Set()
+
+/** 在这条车道上跑 fn（子任务用）。没有 lane 就是主对话。 */
+export function withLane(lane, fn) {
+  const key = String(lane || '')
+  if (!key) return fn()
+  laneActive.add(key)
+  const done = () => laneActive.delete(key)
+  try {
+    const r = laneStore.run(key, fn)
+    // 异步体跑完才解保护；同步返回也立即解开。
+    if (r && typeof r.finally === 'function') return r.finally(done)
+    done()
+    return r
+  } catch (e) {
+    done()
+    throw e
+  }
+}
+
+const laneOf = () => String(laneStore.getStore() || '')
 
 export async function readAgentState(projectId) {
   const p = await readProject(projectId)
+  const lane = laneOf()
+  if (lane) {
+    const own = p.agent?.lanes?.[lane] ?? {}
+    // mode / draftTarget **永远**取主对话的（用户 m37255：子智能体和主智能体的模式要一样，
+    // 不然两边选的东西对不上）。车道只存它自己的历史和待确认动作。
+    return {
+      ...EMPTY,
+      ...own,
+      mode: p.agent?.mode ?? EMPTY.mode,
+      draftTarget: p.agent?.draftTarget === 'candidate' ? 'candidate' : 'commit',
+    }
+  }
   return { ...EMPTY, ...(p.agent ?? {}) }
 }
 
+/** 每条消息一个稳定 ref（m00012）：折叠区间、界面定位都靠它，写盘前统一补。 */
+function ensureRefs(st) {
+  let seq = Number(st.refSeq) || 0
+  for (const m of Array.isArray(st.history) ? st.history : []) {
+    if (!m || typeof m !== 'object' || m.ref) continue
+    seq += 1
+    m.ref = `m${String(seq).padStart(5, '0')}`
+  }
+  st.refSeq = seq
+}
+
+/**
+ * 同一项目的状态写入串行化。
+ *
+ * 为什么必须有：saveAgentState 是「读整份项目 → 改 agent 字段 → 整份写回」。
+ * 两条车道（主对话 + 子任务）并发时，B 可能在 A 读完之后、写回之前也读了一份旧快照，
+ * 于是 A 的 history/pending 被 B 静默盖掉 —— 症状是「子任务跑完，我自己的对话没了」。
+ * 串行化之后每次读-改-写都在前一次落盘之后开始，不再互相覆盖。
+ */
+const saveQueues = new Map()
+function serializeByProject(projectId, fn) {
+  const key = String(projectId || '')
+  const prev = saveQueues.get(key) || Promise.resolve()
+  const next = prev.then(fn, fn)
+  // 队列本身只关心顺序，不关心成败；失败不能卡死后面所有写入。
+  // 排空之后把这一项从 Map 里删掉：项目会越开越多，只进不出就是一张永远在涨的表。
+  const tail = next.then(() => {}, () => {})
+  saveQueues.set(key, tail)
+  tail.then(() => {
+    if (saveQueues.get(key) === tail) saveQueues.delete(key)
+  })
+  return next
+}
+
 async function saveAgentState(projectId, state) {
+  return serializeByProject(projectId, () => saveAgentStateNow(projectId, state))
+}
+
+/** 真正的写入；只由 saveAgentState 串行调度调用。 */
+async function saveAgentStateNow(projectId, state) {
+  try { ensureRefs(state) } catch { /* 结构异常就照旧存 */ }
   const p = await readProject(projectId)
+  const lane = laneOf()
+  if (lane) {
+    const lanes = { ...(p.agent?.lanes ?? {}) }
+    // mode / draftTarget 不落车道：它们属于「这个项目的人设方向盘」，只有一份。
+    const { mode: _m, draftTarget: _d, ...rest } = state
+    lanes[lane] = {
+      ...rest,
+      history: (state.history ?? []).slice(-LANE_HISTORY_KEEP),
+      updatedAt: Date.now(),
+    }
+    // 只留最近几条道：子任务跑完就没人再读它了，留多会把 project.json 撑大
+    // 轮换只挑「不是当前车道、也没在跑」的最旧几条，且只为把数量压回上限。
+    // 全都在跑时宁可让文件大一点：删掉活跃车道会让它下一步读到空历史。
+    const keys = Object.keys(lanes)
+    if (keys.length > LANE_KEEP) {
+      const removable = keys
+        .filter((k) => k !== lane && !laneActive.has(k))
+        .sort((a, b) => (lanes[a]?.updatedAt ?? 0) - (lanes[b]?.updatedAt ?? 0))
+      let over = keys.length - LANE_KEEP
+      for (const k of removable) {
+        if (over <= 0) break
+        delete lanes[k]
+        over -= 1
+      }
+    }
+    // 条数够了但总量可能还是超：单条特别长的工具结果不受条数约束。
+    // 同样只丢空闲车道，正在跑的一律不动。
+    let lanesChars = 0
+    for (const v of Object.values(lanes)) lanesChars += JSON.stringify(v || {}).length
+    if (lanesChars > LANES_TOTAL_CHARS) {
+      const byAge = Object.keys(lanes)
+        .filter((k) => k !== lane && !laneActive.has(k))
+        .sort((a, b) => (lanes[a]?.updatedAt ?? 0) - (lanes[b]?.updatedAt ?? 0))
+      for (const k of byAge) {
+        if (lanesChars <= LANES_TOTAL_CHARS) break
+        lanesChars -= JSON.stringify(lanes[k] || {}).length
+        delete lanes[k]
+      }
+    }
+    p.agent = { ...(p.agent ?? EMPTY), lanes }
+    await writeProject(p)
+    return lanes[lane]
+  }
   p.agent = {
     ...state,
     history: (state.history ?? []).slice(-HISTORY_KEEP),
@@ -199,8 +377,6 @@ export async function agentState(projectId) {
     })),
     tools: toolsForMode(toolMode).map((t) => ({ name: t.name, kind: t.kind, label: t.label })),
     flavor: toolMode === 'maintain' ? 'maintain' : '',
-    mode: st.mode,
-    agentMode: mode,
   }
 }
 
@@ -232,7 +408,7 @@ async function toolModeFor(projectId, runner) {
  *   'done'          它说这一轮干完了
  *   'error'         出错了（错误文本也回了它，让它自己想办法）
  */
-export async function agentSend(projectId, userText, { providerId, onEvent, signal, depth = 0 } = {}) {
+export async function agentSend(projectId, userText, { providerId, onEvent, signal, depth = 0, stepLimit = 0 } = {}) {
   const st = await readAgentState(projectId)
   const text = String(userText ?? '').trim()
   if (text) st.history.push({ role: 'user', text, at: Date.now() })
@@ -242,16 +418,24 @@ export async function agentSend(projectId, userText, { providerId, onEvent, sign
   await saveAgentState(projectId, st)
   // depth 只在「隔离子任务」这条路上非 0：子任务里再 spawn 子任务时，
   // 层级要接着往下数，否则 maxDepth 永远拦不住递归。
-  return runLoop(projectId, { providerId, onEvent, signal, depth })
+  return runLoop(projectId, { providerId, onEvent, signal, depth, stepLimit })
 }
 
 /**
  * 人点了「继续 / 确认」。把 pending 那个动作执行掉，然后接着往下跑。
  */
-export async function agentApprove(projectId, { providerId, onEvent, signal } = {}) {
+export async function agentApprove(projectId, { providerId, onEvent, signal, stepLimit = 0, pendingId = '' } = {}) {
   const st = await readAgentState(projectId)
   const pend = st.pending
   if (!pend) return runLoop(projectId, { providerId, onEvent, signal })
+  // 版本号对不上 = 人点的不是现在挂着的那一步。不执行，让他刷新。
+  // 不传 pendingId 的老调用方（测试、主进程内部）照旧放行。
+  const want = String(pendingId || '')
+  if (want && pend.pendingId && want !== String(pend.pendingId)) {
+    const msg = '这一步已经变了（另一个窗口先处理过），刷新一下再点。这次没有执行任何动作。'
+    onEvent?.({ type: 'reply', text: msg })
+    return { action: 'stale', text: msg, pending: pend }
+  }
   st.pending = null
   await saveAgentState(projectId, st)
   const res = await execTool(projectId, pend.tool, pend.args, { providerId, onEvent, signal })
@@ -266,7 +450,7 @@ export async function agentApprove(projectId, { providerId, onEvent, signal } = 
   })
   await saveAgentState(projectId, st2)
   onEvent?.({ type: 'tool-done', tool: pend.tool, ok: res.ok, summary: res.summary, media: res.media ?? null, candidate: res.candidate ?? null })
-  return runLoop(projectId, { providerId, onEvent, signal })
+  return runLoop(projectId, { providerId, onEvent, signal, stepLimit })
 }
 
 /**
@@ -295,9 +479,15 @@ export function logDenied(projectId, pending, note = '') {
   }
 }
 
-export async function agentSkip(projectId, { providerId, onEvent, signal, note = '用户跳过了这个动作' } = {}) {
+export async function agentSkip(projectId, { providerId, onEvent, signal, note = '用户跳过了这个动作', pendingId = '' } = {}) {
   const st = await readAgentState(projectId)
   if (!st.pending) return runLoop(projectId, { providerId, onEvent, signal })
+  const want = String(pendingId || '')
+  if (want && st.pending.pendingId && want !== String(st.pending.pendingId)) {
+    const msg = '这一步已经变了（另一个窗口先处理过），刷新一下再点。没有跳过任何动作。'
+    onEvent?.({ type: 'reply', text: msg })
+    return { action: 'stale', text: msg, pending: st.pending }
+  }
   st.history.push({
     role: 'tool', tool: st.pending.tool, kind: st.pending.kind,
     text: `（用户跳过了，没有执行）${note}`, ok: false, at: Date.now(),
@@ -339,8 +529,16 @@ export async function agentSetDraftTarget(projectId, target) {
  *
  * 每一步：组装提示词 → 问模型 → 解析出动作 → 判断要不要停下来问人 → 要么执行、要么挂在 pending 上返回。
  */
-async function runLoop(projectId, { providerId, onEvent, signal, depth = 0 } = {}) {
+async function runLoop(projectId, { providerId, onEvent, signal, depth = 0, stepLimit = 0 } = {}) {
   const limits = agentLimits()
+  // 子任务的 steps 是累计预算，不能因为默认 maxSteps=0 就变成无限。
+  // 0 表示未传 per-run 限制（普通主对话仍由自己的设置和 maxToolCalls 控制）。
+  if (Number.isFinite(Number(stepLimit)) && Number(stepLimit) > 0) {
+    // 显式预算优先：既压过「0 = 不限」，也压过设置页里更大的值。
+    limits.maxSteps = Math.max(1, Number(stepLimit))
+    limits.autoContinue = false
+    limits.autoContinueRounds = 0
+  }
   let roundsUsed = 0
   // 能力层（auto-review）上一轮给的自查提醒，带到下一轮的提示词里。
   // 不带的话它就只在日志里，模型下一轮照样犯同一个错。
@@ -402,6 +600,8 @@ async function runLoop(projectId, { providerId, onEvent, signal, depth = 0 } = {
     const verdict = decideContinue(limits, {
       reason: res?.reason,
       action: res?.action,
+      // 带着选项回来 = 它在问人选哪个，这时候续跑等于替人做决定（用户 m41470 之后补的判据）。
+      asking: Array.isArray(res?.options) && res.options.length > 0,
       roundsUsed,
       goal: goalGate(),
     })
@@ -490,8 +690,23 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
   // 它每次都能拿到 6 条结果，于是以为「再搜一次就找到了」，一直搜下去。
   // 步数上限拦不住（每步都成功），所以单独记一笔。
   let searchCalls = 0
+  // 模型有时只回一个 {"thought":"接下来读第 73 章"}，没有 tool / reply / done。
+  // 旧代码把这种当成「它说完了」直接 return —— 用户看到的就是「Agent 莫名其妙停了」。
+  // 现在推它继续，最多连推 3 次，再停就直接说清原因。
+  let thoughtOnly = 0
+  // 同上：工具调用的 JSON 写坏了也要打回去，而不是当成「回复完了」。
+  let badJson = 0
+  // 输出被 token 截断时给它两次改法子的机会（见 askModel 的 catch）。
+  let truncRetry = 0
   // 能力层在**每一轮开头**给的话（方案模式的约束、上一轮的自查提醒）。
   // 一轮只取一次：它不随步数变化，每步重取只是白读文件。
+  // 工具调用预算：与「步数上限」分开。
+  // 0 步上限 = 不限步数，但一轮仍要有个硬闸 —— 否则模型每次换参数、每次都成功，
+  // 就能一直跑下去（没人看、没报警、账单在涨）。
+  const toolCallBudget = Number.isFinite(Number(L?.maxToolCalls)) && Number(L?.maxToolCalls) > 0
+    ? Number(L.maxToolCalls)
+    : Infinity
+  let toolCalls = 0
   let capNote = ''
   try {
     capNote = (await capHooks.preRound(dataRoot(), { projectId, round, roundsUsed, toolMode })) || ''
@@ -520,12 +735,25 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
     }
     if (!act) {
       try {
-        raw = await askModel(projectId, st, providerId, signal, capNote)
+        raw = await askModel(projectId, st, providerId, signal, capNote, onEvent)
       } catch (e) {
         // 人按了暂停：模型请求是被我们自己掐断的，别把它记成「这一轮没跑起来」，
         // 否则下次它会以为通道坏了，白白重试一遍。
         if (signal?.aborted) return await markPaused(projectId, onEvent)
         const msg = String(e?.message || e)
+        // 输出被 token 额度截断：不是它的错，也不是通道坏了。给它一次改法子的机会
+        // （拆小/先写骨架），最多两次 —— 再截断就说明这一步本来就不该一次写完。
+        if (e?.code === 'TRUNCATED' && truncRetry < 2) {
+          truncRetry += 1
+          const st2 = await readAgentState(projectId)
+          st2.history.push({
+            role: 'tool', ok: false, at: Date.now(),
+            text: `（${msg}）下一步把这件事拆小：先写最短的骨架或先写一小段，别再一次写完整篇。`,
+          })
+          await saveAgentState(projectId, st2)
+          onEvent?.({ type: 'progress', text: `【截断】${msg}`, round, roundsUsed, limits })
+          continue
+        }
         // 模型答不上来不算"坏了"：把错误记进历史，说清是哪一步断的
         const st2 = await readAgentState(projectId)
         st2.history.push({ role: 'tool', text: `（我这一轮没跑起来：${msg}）`, ok: false, at: Date.now() })
@@ -539,14 +767,58 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
 
       act = parseAction(raw)
       if (!act) {
+        // 模型偶尔会吐一段「像工具调用但 JSON 坏了」的字（数组里混进字符串、
+        // 末尾多一串 placeholder_ignore 键）。旧代码把这种当成「它回了一句话」
+        // 直接收工 —— 用户看到的就是 Agent 莫名其妙停在一个奇怪的 JSON 上。
+        // 这种要打回去让它重说，最多三次。
+        const looksLikeAction = /"tool"\s*:|"thought"\s*:|"args"\s*:/.test(raw)
+        if (looksLikeAction && badJson < 3) {
+          badJson += 1
+          const st2 = await readAgentState(projectId)
+          st2.history.push({
+            role: 'tool', ok: false,
+            // 原文只进日志，不进历史/界面：那串东西人看不懂，还会把对话框刷满（m41633 截图）。
+            text: '（刚才那段不是合法 JSON，没法执行。把 tool/args 重写成合法 JSON，只给需要的字段，别塞 placeholder；内容太长就先写一小段。）',
+            at: Date.now(),
+          })
+          console.warn('[agent] 坏 JSON：', clipText(raw, 400))
+          await saveAgentState(projectId, st2)
+          continue
+        }
         // 模型没给合法 JSON：把它原话当回复显示出来，顺便记一笔，免得下次它以为没说
         const st2 = await readAgentState(projectId)
-        st2.history.push({ role: 'assistant', text: clipText(raw, 1200), at: Date.now() })
+        // 2026-12-09（用户 m41468 截图：气泡里直接是一段 {"thought":"…"} 原文）：
+        // 重说三次仍是坏 JSON 时，别把原始 JSON 甩给人看 —— 那不是「它说的话」。
+        // 能抠出 thought 就只显示想法，抠不出就给一句人话，原文只留在历史里。
+        let shown = clipText(raw, 1200)
+        if (looksLikeAction) {
+          const th = /"thought"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw)
+          shown = th
+            ? `（它这一步没给出能执行的动作，只写了想法）${clipText(th[1].replace(/\\n/g, ' '), 400)}`
+            : '（它这一步没给出能执行的动作。我让它接着说清楚下一步；你也可以直接告诉它做什么。）'
+        }
+        st2.history.push({ role: 'assistant', text: shown, at: Date.now() })
         await saveAgentState(projectId, st2)
-        onEvent?.({ type: 'reply', text: clipText(raw, 1200) })
-        return { action: 'reply', text: clipText(raw, 1200) }
+        onEvent?.({ type: 'reply', text: shown })
+        return { action: 'reply', text: shown }
       }
     }
+
+    // —— 只有想法、没有下一步：回去接着想，别当成「说完了」 ——
+    const nothing = !act.tool && !act.reply && !act.done && !(Array.isArray(act.options) && act.options.length) && act.progress == null
+    if (nothing) {
+      thoughtOnly += 1
+      const st2 = await readAgentState(projectId)
+      st2.history.push({ role: 'assistant', text: '', thought: act.thought || '', at: Date.now() })
+      await saveAgentState(projectId, st2)
+      if (thoughtOnly >= 3) {
+        const msg = '连着三轮只写了想法、没给下一步动作，我先停一下免得空转。要继续就回一句「继续」，我会从上一步接着做。'
+        onEvent?.({ type: 'reply', text: msg, thought: act.thought || '' })
+        return { action: 'reply', text: msg }
+      }
+      continue
+    }
+    thoughtOnly = 0
 
     // —— 随手记一句进度：不打断工具执行，也不当成未知工具 ——
     if (act.progress != null) {
@@ -635,6 +907,7 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
         // 但审批补强可能同时给了「参数里有危险片段」—— 同一张卡不该因为
         // 走了哪条分支就少两行，人得同时看到两个理由。
         const pending = {
+          pendingId: newPendingId(),
           tool: tool.name, args: act.args ?? {}, label: tool.label, kind: tool.kind,
           thought: act.thought ?? '', at: Date.now(),
           cost: costHint(tool.name, act.args), guard: msg,
@@ -652,6 +925,7 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
     const mustAsk = baseMustAsk || gate?.ask === true
     if (mustAsk) {
       const pending = {
+        pendingId: newPendingId(),
         tool: tool.name, args: act.args ?? {}, label: tool.label, kind: tool.kind,
         thought: act.thought ?? '', at: Date.now(),
         cost: costHint(tool.name, act.args),
@@ -686,6 +960,7 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
     sameKey = k === lastKey ? sameKey + 1 : 1
     lastKey = k
     const res = await execTool(projectId, tool.name, act.args ?? {}, { providerId, onEvent, signal, depth })
+    toolCalls += 1
     noOk = res.ok ? 0 : noOk + 1
     const st2 = await readAgentState(projectId)
     st2.history.push({
@@ -716,6 +991,15 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
       const msg = `「${tool.label}」同样的参数连着做了 ${sameKey} 次，停一下 —— 这条路走不通，换个办法或者跟我说一声。`
       onEvent?.({ type: 'reply', text: msg })
       return { action: 'reply', text: msg }
+    }
+    // 预算按「实际执行过多少次」算，成功失败都算 —— 放在 continue 之后会漏掉
+    // 「一直在失败」的那种循环（那正是最该停的）。
+    if (toolCalls >= toolCallBudget) {
+      const msg =
+        `这一轮已经执行了 ${toolCalls} 个工具（单轮上限 ${toolCallBudget}），先停下让你看一眼。` +
+        '要接着做就回一句「继续」，我会从这一步往下接。'
+      onEvent?.({ type: 'reply', text: msg })
+      return { action: 'reply', reason: 'budget', text: msg }
     }
     if (!res.ok) continue // 失败了让它看着错误再想办法
   }
@@ -953,12 +1237,20 @@ function costHint(name, args = {}) {
 
 // ------------------------------------------------------------------ 提示词
 
-/** 一条历史在 wire 里最多给多少字：近的给全，远的只留开头。 */
-const WIRE_NEAR = 10
-const WIRE_TEXT_NEAR = 2000
-const WIRE_TEXT_FAR = 600
-const WIRE_TOOL_NEAR = 4000
-const WIRE_TOOL_FAR = 1400
+/**
+ * 一条历史在 wire 里最多给多少字。
+ *
+ * **不再截断历史**（2026-12-08，用户 m37917「让 Agent 每轮把累积的完整历史发上去」）。
+ *
+ * 以前是「从最新往回填 6 万字符预算，超了就截、更远的直接丢」—— 历史永远是 6 万，
+ * 所以 bili 的「增长 5 万 token」门槛永远到不了，账本 blocks 恒为 0，看着就是压缩不工作。
+ * DSH 那边是每轮把完整对话发上去，压缩交给上下文层；这里照做：整份历史逐条发，
+ * 体积上限交给 compact（本地摘要）+ 窗口预算，不再在发消息这一步偷偷裁。
+ *
+ * 只保留一个**极端兜底**：超过 WIRE_HARD_CHARS 才截（防止几十万字符把上游打挂），
+ * 而且截的是最早那部分 —— 那部分本来也该被摘要替代掉了。
+ */
+const WIRE_HARD_CHARS = 240000
 
 function clipTo(s, n) {
   const t = String(s ?? '')
@@ -979,52 +1271,69 @@ function clipTo(s, n) {
  *
  * @returns {{messages: Array<{role:string,content:string}>, src: Map<object, object[]>}}
  */
-function buildWireMessages(history, { budget = 60000 } = {}) {
+function buildWireMessages(history, { budget = WIRE_HARD_CHARS } = {}) {
   const list = Array.isArray(history) ? history : []
-  const src = new Map()
-  const back = []
+  // 2026-12-08（m40046）：对齐 DSH —— 一条消息要么整条进上下文，要么整条被折叠掉。
+  // 以前按位置把正文截到 600/1400 字，模型「看过但说不出细节」；现在只在**单条就超预算**
+  // 时截那一条，其余一律完整发送；超预算时从最老的整条丢。
+  const picked = new Map() // index → text
   let used = 0
+  const render = (m) => {
+    if (m.role === 'compact') {
+      // 摘要整段贴：它替代的就是被折叠的那一段，截断等于让它忘掉一半。
+      const head = m.foldFrom && m.foldTo ? `【折叠】${m.foldFrom}–${m.foldTo}（${m.folded || ''}）` : '【此前对话摘要】'
+      return `${head}${m.foldFrom ? '' : ''}${String(m.text || '').replace(/^（前面[^）]*）\n?/, '')}`
+    }
+    if (m.role === 'user') return `【用户】${m.text || ''}`
+    if (m.role === 'assistant') {
+      const head = m.tool ? `【你】（接着你要做：${m.tool}）` : '【你】'
+      return `${head}${m.text || ''}`
+    }
+    const body = m.feed || m.text || ''
+    return `【工具结果：${m.tool || '系统'}】${m.ok === false ? '❌ ' : ''}${body}`
+  }
+
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const m = list[i]
-    const near = i >= list.length - WIRE_NEAR
-    let text = ''
-    if (m.role === 'compact') {
-      // 压缩摘要整段贴出来：它替代的就是那 N 条原文，截断等于让它忘掉一半。
-      text = `【此前对话摘要】${m.text || ''}`
-    } else if (m.role === 'user') {
-      text = `【用户】${clipTo(m.text, near ? WIRE_TEXT_NEAR : WIRE_TEXT_FAR)}`
-    } else if (m.role === 'assistant') {
-      const head = m.tool ? `【你】（接着你要做：${m.tool}）` : '【你】'
-      text = `${head}${clipTo(m.text, near ? WIRE_TEXT_NEAR : WIRE_TEXT_FAR)}`
-    } else {
-      // 喂给模型的是 feed（带明细），界面看的是 text（短）
-      const body = m.feed || m.text || ''
-      text = `【工具结果：${m.tool || '系统'}】${m.ok === false ? '❌ ' : ''}${clipTo(body, near ? WIRE_TOOL_NEAR : WIRE_TOOL_FAR)}`
-    }
+    // 被折叠的原文留在 history 里给界面展开，发请求时跳过（摘要已经替代它们）。
+    if (m && m.wireSkip) continue
+    let text = render(m)
     const room = budget - used
     if (room < 200) break
-    if (text.length > room) text = `${text.slice(0, room)}…（略）`
+    // 只有这一条自己就比整个预算还大时才截（正常工具结果几千字，远小于预算）。
+    if (text.length > budget) text = `${text.slice(0, budget)}…（这一条太长，只发前 ${budget} 字）`
+    if (text.length > room) {
+      // 单条放不进剩余空间：截断这一条，而不是把它之前的全部历史一起丢掉。
+      // 以前这里是 break —— 一条超长工具输出就能让早期约束整段消失，界面还毫无提示。
+      if (room > 120) {
+        text = `${text.slice(0, room - 40)}…（这一条太长，已截断）`
+        used += text.length
+        picked.set(i, text)
+      }
+      break
+    }
     used += text.length
-    const obj = { role: m.role === 'assistant' ? 'assistant' : 'user', content: text }
-    src.set(obj, [m])
-    back.push(obj)
+    picked.set(i, text)
   }
-  back.reverse()
 
+  const src = new Map()
   const messages = []
-  for (const m of back) {
+  for (const i of [...picked.keys()].sort((a, b) => a - b)) {
+    const m = list[i]
+    const obj = { role: m.role === 'assistant' ? 'assistant' : 'user', content: picked.get(i) }
+    src.set(obj, [m])
     const last = messages[messages.length - 1]
-    if (last && last.role === m.role) {
-      last.content += `\n\n${m.content}`
-      src.set(last, [...(src.get(last) || []), ...(src.get(m) || [])])
+    if (last && last.role === obj.role) {
+      last.content += `\n\n${obj.content}`
+      src.set(last, [...(src.get(last) || []), m])
     } else {
-      messages.push(m)
+      messages.push(obj)
     }
   }
   return { messages, src }
 }
 
-async function askModel(projectId, st, providerId, signal, capNote = '') {
+async function askModel(projectId, st, providerId, signal, capNote = '', onEvent = null) {
   const p = await readProject(projectId)
   const cfg = loadConfig()
   const pid = providerId || st.providerId || ''
@@ -1065,28 +1374,52 @@ async function askModel(projectId, st, providerId, signal, capNote = '') {
   // 谁是当前那一层，日志里说清楚，别让人对着两份不同的「省了多少」猜。
   const proxy = getCompressProxy()
   const delegated = Boolean(proxy.enabled && proxy.alive && proxy.origin)
-  if (!delegated) {
-    // 本地这一层：超过预算就把较早的一半压成摘要，原文存进 <project>/.agent-compact.json。
-    //
-    // 位置放在这里（而不是每轮开头）是刻意的：压不压取决于**这一次要发出去的东西**
-    // 有多大，而不是「聊了多久」。同一个项目里刚开的新话题不该因为历史长就被压。
-    // 压失败（模型不通、磁盘满）就整段跳过 —— 压缩是优化，不能变成单点故障。
-    try {
-      const cr = await compact.maybeCompact(projectId, st.history ?? [], {
-        budget: budgetChars(llm),
-        growth: growthChars(llm),
-        llm,
-        signal,
-        chat: (args) => chat(args),
-      })
-      if (cr.block) {
-        st.history = cr.history
-        saveAgentState(projectId, st)
-        console.log(`[compact] 压掉 ${cr.block.items} 条，${cr.block.chars} 字符 → ${cr.block.by === 'model' ? '模型摘要' : '规则摘要'}`)
+  // 本地这一层：**不管 bili 在不在都跑**。
+  //
+  // 以前是 if (!delegated) —— bili 活着就整段让位。结果是两边互相等：本地不压，
+  // 历史尺寸永远到不了 bili 的「增长 5 万 token」门槛（软件每次请求只有 9K 上下），
+  // 账本里 blocks 永远是 0，用户看到的就是「压缩没在工作」（m37847）。
+  //
+  // 改成错开阈值：bili 在场时本地这一层只在明显超预算时才动手（budget/growth 各放大），
+  // 平时仍由 bili 按它自己的规则折叠。既有保底，也不抢 bili 的活。
+  try {
+    const cr = await compact.maybeCompact(projectId, st.history ?? [], {
+      budget: delegated ? budgetChars(llm) * 2 : budgetChars(llm),
+      growth: delegated ? growthChars(llm) * 3 : growthChars(llm),
+      llm,
+      signal,
+      chat: (args) => chat(args),
+    })
+    if (cr.block) {
+      st.history = cr.history
+      // 必须 await：这是「读-改-写」的一部分，不能让它飘着。
+      // 飘着的写失败会变成未处理的 rejection，而这一轮还在继续发请求。
+      try {
+        await saveAgentState(projectId, st)
+      } catch (e2) {
+        console.error('[compact] 压缩结果没存下来（这一轮照常跑）：', e2?.message || e2)
       }
-    } catch (e) {
-      console.error('[compact] 跳过压缩：', e?.message || e)
+      console.log(`[compact] 本地压掉 ${cr.block.items} 条，${cr.block.chars} 字符 → ${cr.block.by === 'model' ? '模型摘要' : '规则摘要'}${delegated ? '（bili 也在场，本地只在超预算时兜底）' : ''}`)
+      // 告诉界面「历史被折叠了」。不报的话，模型已经在更少的历史上工作，
+      // 而人还以为前面说过的约定它都记得。
+      onEvent?.({
+        type: 'context',
+        action: 'folded',
+        items: cr.block.items,
+        chars: cr.block.chars,
+        by: cr.block.by === 'model' ? '模型摘要' : '规则摘要',
+        text: `历史折叠：${cr.block.items} 条压成摘要（${cr.block.by === 'model' ? '模型摘要' : '规则摘要'}），原文还能在对话里展开`,
+      })
     }
+  } catch (e) {
+    console.error('[compact] 跳过压缩：', e?.message || e)
+    // 压缩失败本身不该拦住这一轮，但必须说出来：
+    // 否则「它怎么忘了前面说过的话」永远查不到原因。
+    onEvent?.({
+      type: 'context',
+      action: 'failed',
+      text: `上下文压缩这一轮没做成（${e?.message ? String(e.message).slice(0, 120) : '未知原因'}），历史会按预算裁，早先的内容可能看不到了`,
+    })
   }
 
   // 历史怎么发出去：**逐条**发，不拍平成一段文本。
@@ -1096,9 +1429,36 @@ async function askModel(projectId, st, providerId, signal, capNote = '') {
   // 永远 `Total compressible content too small`，压缩一次都没发生。
   // 逐条发之后同样的 16 轮能出 2 个区间、net 省 2.8 万 token。
   //
-  // 代价是要自己管体积：一条 4000 字的工具结果 × 60 条就是 24 万字，一次性发出去
-  // 直接撑爆窗口。所以从最新往回填，近的给全文、远的按剩余预算截断。
-  const wire = buildWireMessages(st.history ?? [], { budget: budgetChars(llm) })
+  // 体积：**整份历史都发**（2026-12-08，m37917）。上限交给 compact 摘要和窗口预算，
+  // 这里只在超过 WIRE_HARD_CHARS 这条极端线时才从最早的开始截 —— 那部分本该已经被摘要替代。
+  // 预算按模型窗口算（context-window.js 已封顶 6 万字符）。
+  // 以前这里用 Math.max(..., WIRE_HARD_CHARS/2) 兜底到 12 万字符 —— 小窗口模型
+  // 会收到远超它上下文的历史，直接 400。WIRE_HARD_CHARS 只当绝对上限。
+  const wire = buildWireMessages(st.history ?? [], { budget: Math.min(budgetChars(llm), WIRE_HARD_CHARS) })
+
+  // 真正发出去的条数 vs 本可以发的条数：差额就是这一轮被裁掉的历史。
+  // 只在真裁了的时候报，且同样的数字不重复报（每步都会走这里）。
+  try {
+    const sendable = (st.history ?? []).filter((m) => m && !m.wireSkip).length
+    let sent = 0
+    for (const arr of wire.src.values()) sent += arr.length
+    // 键带上车道：主对话和子任务各自记各自的，互不干扰。
+    const dropKey = `${projectId}|${laneOf()}`
+    if (sent > 0 && sendable > sent) {
+      const dropped = sendable - sent
+      if (wireDroppedSeen.get(dropKey) !== dropped) {
+        wireDroppedSeen.set(dropKey, dropped)
+        onEvent?.({
+          type: 'context',
+          action: 'dropped',
+          dropped,
+          text: `这一轮有 ${dropped} 条较早的历史放不进上下文，没有发出去（最近的说法都在）`,
+        })
+      }
+    } else if (wireDroppedSeen.has(dropKey)) {
+      wireDroppedSeen.delete(dropKey)
+    }
+  } catch { /* 统计失败不影响发请求 */ }
 
   // 模板里的 {{historyText}} 不再重复贴一遍历史（那等于发两遍）。
   // 只留一句实话：历史在下面逐条给了。没有历史时保持原文案。
@@ -1143,6 +1503,23 @@ async function askModel(projectId, st, providerId, signal, capNote = '') {
   // 维护者也不加：它不写字，给它一个「握多少方向盘」只会让它以为要改稿。
   const cwLine =
     isNovel && !isMaint ? cowrite.leadLine(cowrite.normalizeMode(p.writing?.coauthor)) : ''
+  // 子任务跑在**独立项目**里（core/agent/isolate.js 给它单开一本、跑完就删），
+  // 所以派给子任务的活不能依赖「这本书」。这条规则必须写在系统提示里，
+  // 否则主对话会把「把这本书的第四章写完」派出去，子任务读到空章、写进临时项目，
+  // 最后回来报「卡住了」（用户 m37135 贴的那条结论就是这么来的）。
+  const subLine =
+    '【派活给子任务】子任务就在当前这本书里跑，只是对话单独一条 —— 它读到的、写的都是真的。' +
+    '所以：只靠你给的材料就能完成的事（查、算、汇总、给方案、按你的明确要求改某一处）才派给它；' +
+    '拿不准要改哪里、或者改动会牵连别的章节时，自己动手。' +
+    '派之前把要求写具体（改哪一章、哪一段、改到什么程度算完），别让它自己猜。'
+  // 2026-12-09（用户 m41212 截图：一个会话里连着几十条「读文件」）：
+  // 以前没有搜索工具，模型只能一章一章 read 找线索。现在有 grep / glob / ls 了，
+  // 这条写进提示里，它就不会再拿 read 当搜索用。
+  const findLine = isMaint
+    ? ''
+    : '【找东西】找内容用 grep（pattern 写正则，include 限定文件名，如 include:"*.md"），' +
+      '找文件用 glob（如 **/章纲/*.md），看目录用 ls。**不要一章一章 read 去翻** —— 又慢又占上下文；' +
+      'read 只用来读你已经确定的那一份。'
   // 跨会话记忆：这个模式的库（短剧/小说各一份），每轮只贴常驻那十来条。
   // 拿不到就整段不加 —— 记忆坏了不该让这一轮跑不起来。
   // 维护者不贴创作记忆：那里全是「这本书的第三章」之类，跟装插件毫无关系。
@@ -1157,7 +1534,7 @@ async function askModel(projectId, st, providerId, signal, capNote = '') {
   const spec = overlay(
     promptFile,
     {
-      system: `${whoLine}${shortBrief}${cwLine ? `\n\n${cwLine}` : ''}\n\n【工具表】\n${catalog}${memBlock ? `\n\n${memBlock}` : ''}`,
+      system: `${whoLine}${shortBrief}${cwLine ? `\n\n${cwLine}` : ''}\n\n${subLine}${findLine ? `\n\n${findLine}` : ''}\n\n【工具表】\n${catalog}${memBlock ? `\n\n${memBlock}` : ''}`,
       user: `${projectCtxText}\n\n【到目前为止】\n${historyText || '（刚开始）'}\n\n现在决定下一步。`,
     },
     {
@@ -1180,6 +1557,12 @@ async function askModel(projectId, st, providerId, signal, capNote = '') {
   // 模板自己写了 {{cowriteLine}} 或已经含「共写档位」字样就不动，尊重人手改的模板。
   if (cwLine && !/共写档位/.test(spec.system || '')) {
     spec.system = `${spec.system || ''}\n\n${cwLine}`
+  }
+
+  // 「怎么拿主意」也必须真的到达模型：prompts/*.md 是整段覆盖 SYSTEM 的模板，
+  // 拼进兜底的不算数。模板自己写了这个标题就尊重它（用户可能改过措辞）。
+  if (!/【怎么拿主意】/.test(spec.system || '')) {
+    spec.system = `${spec.system || ''}\n\n${JUDGE_RULES}`
   }
 
   // 跨会话记忆也必须真的到达模型 —— 同一个坑：prompts/agent.md 与
@@ -1391,6 +1774,19 @@ const MAINTAIN_SYSTEM_SHORT = `你要一步一步给这个软件添零件：弄�
 10. 找不到就说找不到。不要为了「有产出」随便装一个名字像的包糊弄过去。
 11. 要人做选择时给 options 数组：{"thought":"...","reply":"…","options":[{"label":"A. 装这个","text":"就装 A 这个","detail":"2.2.2 版，官方仓库"}]}。最多 6 个；不需要他选就别给。`
 
+const JUDGE_RULES = `【怎么拿主意】
+1. **有歧义就先问，别猜着往下做**。做完一整套才发现方向错了，比多问一句贵得多。
+   问的时候用 reply + options：把 2–4 种理解写成按钮，每项说清「按这个理解会做什么、有什么代价」。
+   能靠只读工具看清的（读一眼项目、列一下章节）先去读；读完仍不确定再问。
+2. **前提变了就重订计划，不要硬着头皮执行旧计划**。发现原文不是那样、工具做不了、
+   用户改了要求、上一步的结果推翻了假设 —— 停下来一句话说清「原计划哪里不成立、改成什么」，再继续。
+   不要为了显得连贯，把一个已经错的计划做完。
+3. **说清取舍**。给方案时讲明各自代价（花不花钱、要多久、可不可逆、影响哪些已有内容），
+   不要只报一个「推荐做法」让人无从判断。选项之间没有实质差别就别挂按钮，直接说。
+4. **按任务换调查策略**。先判断这是「读一下就知道」还是「要交叉验证」：前者一个只读工具就够，
+   不要为稳妥堆一串；后者换角度、换关键词、读原始出处，并说清哪条证据支持哪个结论。
+   一条路走不通就换一条，别重复同一个动作。`
+
 /** 解析统一走 continuation.parseAgentAction()：兼容围栏 JSON、progress、set_progress。 */
 function parseAction(text) {
   return parseAgentAction(text)
@@ -1422,8 +1818,9 @@ export function attachCapRunners() {
       // 动态 import 而不是顶部静态：isolate.js 要在函数体里动态 import 回本文件，
       // 两边都静态就是初始化期成环。
       sub.api.attachRunner(async (task, opts) => {
-        const { runIsolated } = await import('./isolate.js')
-        return runIsolated(task, opts)
+        const { runIsolated, resumeIsolated } = await import('./isolate.js')
+        // resume：停在「等你确认」之后从原地接着跑（批准在它自己的车道上做）。
+        return opts?.resume ? resumeIsolated(task, opts) : runIsolated(task, opts)
       })
       out.subagent = true
     }
@@ -1444,3 +1841,7 @@ export function attachCapRunners() {
   }
   return out
 }
+
+// 只给测试用：把 history 渲染成真正发给模型的消息（DSH 对齐后一条都不截断）。
+export const buildWireMessagesForTest = buildWireMessages
+

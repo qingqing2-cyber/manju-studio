@@ -211,7 +211,9 @@ function defaultLlm() {
   return {
     active: 'deepseek',
     temperature: 0.8,
-    maxTokens: 8000,
+    // 0 = 不设输出上限（core/llm.js 的 outLimit 会把这个字段整段省掉，由服务端按模型上限给）。
+    // 2026-12-09 用户 m41697「maxTokens能不能不设置限制」。
+    maxTokens: 0,
     providers,
   }
 }
@@ -829,18 +831,22 @@ export const DEFAULT_CONFIG = {
         baseUrl: '',
         apiKey: '',
         model: 'MiniMax-H3 · FL2VA 首帧生视频',
-        durations: [5, 10, 20],
+        durations: [2, 5, 10],
         // 路径由「设置 → 开发者 → 本地服务 → H3」填 / 自动扫描，
         // 见 core/local-paths.js（resolve('h3-ncnn', 'home') / resolve('h3-ncnn', 'models')）。
         exePath: '',
         modelsDir: '',
-        width: 704,
-        height: 1280,
+        // 4060 Ti 8GB 实测：352×352/20步/rough3 一镜 1-2 秒片约 1 小时；
+        // 704×1280/50步（原默认）在这张卡上要 3 小时+，降到能跑动的档。
+        width: 352,
+        height: 352,
         fps: 24,
         // 0 = 自动（按当前可用显存/内存），3GB 卡别手动设高
-        vramBudget: 0,
-        ramBudget: 0,
-        note: 'nihui 的 ncnn 版 MiniMax-H3 视频模型，单文件 exe，NVIDIA/AMD/Intel 走 Vulkan 即跑，免 CUDA/Python/FFmpeg。权重流式加载，3GB 显存能出低分辨率短视频。首帧图走 FL2VA。权重约 128GB，放在安装目录的 models/h3 下，在「设置 → 本地服务 → H3」填模型目录。',
+        vramBudget: 4500,
+        ramBudget: 8000,
+        roughMode: 3,
+        kvCacheMib: 3000,
+        note: 'nihui 的 ncnn 版 MiniMax-H3 视频模型，单文件 exe，NVIDIA/AMD/Intel 走 Vulkan 即跑，免 CUDA/Python/FFmpeg。权重流式加载，3GB 显存能出低分辨率短视频。首帧图走 FL2VA。权重约 128GB，放在安装目录的 models/h3 下，在「设置 → 本地服务 → H3」填模型目录。8GB 卡建议 352×352 + rough-mode 3，一镜约 1 小时。',
         docs: 'https://github.com/nihui/h3-ncnn-vulkan',
       },
       'comfyui-video': {
@@ -1477,6 +1483,9 @@ export const DEFAULT_CONFIG = {
    */
   agent: {
     maxSteps: 0,
+    // 0 = 不限。用户要求不限制资源：默认不给单轮工具调用数设上限，
+    // 想自己设一个预算的人可以在「续跑设置」里填正数。
+    maxToolCalls: 0,
     autoContinue: true,
     autoContinueRounds: 2,
   },
@@ -1826,7 +1835,7 @@ function migrate(cfg) {
     }
     fresh.active = id
     fresh.temperature = old.temperature ?? 0.8
-    fresh.maxTokens = old.maxTokens ?? 8000
+    fresh.maxTokens = old.maxTokens ?? 0
     cfg.llm = fresh
   }
   // 缺 provider 时补齐（用户手改过 config.json 的情况）
@@ -2045,7 +2054,7 @@ export function resolveLlm(cfg = loadConfig(), providerId = '') {
     keyMode: p.keyMode ?? '',
     needsKey: p.needsKey !== false,
     temperature: l.temperature ?? 0.8,
-    maxTokens: l.maxTokens ?? 8000,
+    maxTokens: l.maxTokens ?? 0,
     // 用户有没有要求「别思考，直接答」（老开关，保留兼容）
     thinkingOff: Boolean(p.thinkingOff),
     // 思考强度：default / none / low / medium / high / max，空串 = 没设过

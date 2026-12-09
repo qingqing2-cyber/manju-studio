@@ -7361,3 +7361,175 @@ label[id$="-key-row"] { display: block; }
 .usage-tip[hidden] { display: none; }
 .usage-tip b { font-size: 13px; font-variant-numeric: tabular-nums; }
 .usage-tip span { color: var(--fg-3); font-variant-numeric: tabular-nums; }
+
+/* ============================================================
+ * 子智能体面板（用户 m36840）
+ * 盖住整个 Agent 栏：点名单位置不变，点名字整栏换成它的界面。
+ * ============================================================ */
+.sa-btn { gap: 6px; }
+.sa-btn.on { border-color: var(--accent-line); color: var(--fg); }
+.sa-count {
+  min-width: 16px; padding: 0 5px; border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--fg); font-size: 11px; line-height: 16px; text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.sa-pane {
+  position: absolute; inset: 0; z-index: 8;
+  display: flex; flex-direction: column;
+  background: var(--bg); border-left: 1px solid var(--line);
+}
+.sa-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 10px; border-bottom: 1px solid var(--line); flex: 0 0 auto;
+}
+.sa-head-gap { flex: 1 1 auto; }
+.sa-title { font-size: 12.5px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sa-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px; }
+.sa-empty { color: var(--fg-3); font-size: 13px; line-height: 1.8; padding: 12px 4px; }
+.sa-hint { color: var(--fg-3); font-size: 12px; }
+.sa-row {
+  display: flex; flex-direction: column; gap: 4px; width: 100%; min-width: 0; overflow: hidden; text-align: left;
+  padding: 9px 10px; margin-bottom: 6px; border-radius: 9px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--mat);
+}
+.sa-row:hover { border-color: var(--accent-line); }
+.sa-row-1 { display: flex; align-items: center; gap: 7px; }
+.sa-row-name { flex: 1 1 auto; min-width: 0; font-size: 12.5px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sa-row-2 {
+  font-size: 12px; color: var(--fg-2); line-height: 1.5;
+  /* 换成两行截断：nowrap 单行时，长英文/长 id 会把字顶到卡片外面去（用户 m37042）。 */
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; word-break: break-word; min-width: 0;
+}
+.sa-row-3 { font-size: 11px; color: var(--fg-3); }
+.sa-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--fg-3); flex: 0 0 auto; }
+.sa-dot.running { background: #2f9e6e; animation: saPulse 1.4s ease-in-out infinite; }
+.sa-dot.done { background: var(--accent); }
+.sa-dot.failed { background: #c0392b; }
+.sa-dot.queued { background: #c99a2e; }
+@keyframes saPulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
+.sa-badge {
+  margin-left: auto; font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--line); color: var(--fg-3);
+}
+.sa-badge.running { color: #2f9e6e; border-color: color-mix(in srgb, #2f9e6e 40%, var(--line)); }
+.sa-badge.done { color: var(--accent); }
+.sa-badge.failed { color: #c0392b; border-color: color-mix(in srgb, #c0392b 40%, var(--line)); }
+.sa-detail { display: flex; flex-direction: column; gap: 12px; }
+.sa-facts { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 9px; background: var(--mat); }
+.sa-fact { display: flex; gap: 8px; font-size: 12px; }
+.sa-fact-k { color: var(--fg-3); flex: 0 0 74px; }
+.sa-fact-v { color: var(--fg); word-break: break-word; }
+.sa-sec-t { font-size: 12px; font-weight: 600; color: var(--fg-2); margin-bottom: 5px; }
+.sa-sec-b { font-size: 12.5px; line-height: 1.75; color: var(--fg); white-space: pre-wrap; word-break: break-word; }
+.sa-sec.bad .sa-sec-t { color: #c0392b; }
+.sa-hist { display: flex; flex-direction: column; gap: 6px; }
+.sa-msg { border-left: 2px solid var(--line); padding: 2px 0 2px 8px; }
+.sa-msg.assistant { border-left-color: var(--accent-line); }
+.sa-msg.tool { border-left-color: #c99a2e; }
+.sa-msg.bad { border-left-color: #c0392b; }
+.sa-msg-who { font-size: 10.5px; color: var(--fg-3); margin-bottom: 2px; }
+.sa-msg-text { font-size: 12px; line-height: 1.65; color: var(--fg-2); white-space: pre-wrap; word-break: break-word; }
+.sa-foot { display: flex; gap: 8px; padding-top: 6px; }
+
+/* 压缩摘要卡（用户 m39552）：默认收起，点开看被压掉的原文 */
+.compact-card {
+  margin: 10px 0;
+  border: 1px dashed var(--line, #d9d2c4);
+  border-radius: 10px;
+  background: var(--mat, #f7f4ec);
+  padding: 8px 12px;
+}
+.compact-card > .compact-sum {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--muted, #8a8175);
+  user-select: none;
+}
+.compact-card[open] > .compact-sum { margin-bottom: 8px; }
+.compact-body { max-height: 420px; overflow: auto; }
+.compact-sum-text {
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text, #2f2b26);
+  white-space: pre-wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line, #e6e0d4);
+  margin-bottom: 8px;
+}
+.compact-row { display: flex; gap: 8px; padding: 3px 0; font-size: 12px; line-height: 1.6; }
+.compact-who { flex: none; width: 40px; color: var(--muted, #8a8175); }
+.compact-text { white-space: pre-wrap; word-break: break-word; color: var(--text, #2f2b26); opacity: .86; }
+/* 压缩卡底部的「读存档」按钮（m41136）：更早那几轮原文不在 history 里，要去 .agent-compact.json 取。 */
+.compact-more {
+  margin: 8px 0 2px;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  background: none;
+  border: 1px dashed var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.compact-more:hover { color: var(--fg); border-color: var(--accent-line); }
+.compact-more:disabled { opacity: .6; cursor: default; }
+/* 展开后先列当时的对话与动作（m41136），摘要单独收尾。 */
+.compact-rows { display: flex; flex-direction: column; gap: 3px; }
+.compact-sum-sep {
+  margin: 10px 0 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  font-size: 10.5px;
+  letter-spacing: .06em;
+  color: var(--fg-3);
+}
+.compact-more {
+  margin: 8px 0 2px;
+  align-self: flex-start;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  background: none;
+  border: 1px dashed var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.compact-more:hover { color: var(--fg); border-color: var(--accent-line); }
+.compact-more:disabled { opacity: .6; cursor: default; }
+/* 往上翻还有更早的历史时，顶部那个「看更早的」按钮（m41417）。 */
+.load-older {
+  align-self: center;
+  margin: 4px auto 10px;
+  padding: 5px 14px;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.load-older:hover { color: var(--fg); border-color: var(--accent-line); }
+/* 能力卡右上角那排小动作（目标：改/暂停/完成；清单：加一条）—— 用户 m41470 要「界面上能建」。 */
+.cap-side-head { display: flex; align-items: center; gap: 8px; }
+.cap-side-head .cap-side-k { margin-right: auto; }
+.cap-side-acts { display: flex; gap: 4px; flex: 0 0 auto; }
+.cap-side-act {
+  padding: 1px 7px;
+  font: inherit;
+  font-size: 10.5px;
+  color: var(--fg-3);
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.6;
+}
+.cap-side-act:hover { color: var(--fg); border-color: var(--accent-line); }
+.cap-side-act.ok:hover { color: var(--accent); border-color: var(--accent); }
+.cap-side-todorow { cursor: pointer; border: none; background: none; text-align: left; width: 100%; padding: 0; font: inherit; }
+.cap-side-todorow:hover .cap-side-v { color: var(--fg); }
+.cap-side-todorow.done .cap-side-v { color: var(--fg-3); text-decoration: line-through; }

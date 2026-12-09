@@ -29,11 +29,14 @@ import { append } from '../log.js'
 
 const MAX_DEPTH = 3
 const MAX_ACTIVE = 5
-const DEFAULT_STEPS = 40
+/** 默认 0 = 不限步数（用户要求不限制资源）。想给它预算就在配置/spawn 参数里写正数。 */
+const DEFAULT_STEPS = 0
 
 let runner = null // (task, {onEvent, signal}) => Promise<{summary, ok}>
 let running = 0
 const queue = []
+/** 每个正在跑的子任务一个取消开关：界面点「停止」/ 主对话调 cancel 都走这里。 */
+const controllers = new Map()
 
 function dir(root) {
   return path.join(root, 'subagents')
@@ -59,6 +62,34 @@ function writeTask(root, task) {
   fs.renameSync(tmp, f)
 }
 
+/**
+ * 进程没了但记录停在 running —— 派生一个「已中断」状态给界面看。
+ *
+ * 2026-12-08 用户问「点进去显示已中断，外面这张卡还写在跑」：
+ * 详情走的 agent:subtasks 有 stale 判定，侧栏能力卡走 api.list 读的是原始记录，
+ * 两条路各说各话。判定收敛到这里，两个入口共用。
+ *
+ * 只依据记录文件本身（心跳由 runTask 每 30 秒写一次）；主进程那条 IPC 还会
+ * 额外看车道最后一条消息，判得更准，两者不冲突。
+ */
+const STALE_MS = 10 * 60 * 1000
+function markStale(t, root) {
+  if (!t || (t.state !== 'running' && t.state !== 'queued')) return t
+  const cand = [t.heartbeatAt, t.doneAt, t.startedAt]
+    .map((x) => (x ? Date.parse(x) : 0))
+    .filter((n) => Number.isFinite(n) && n > 0)
+  if (!cand.length) return t
+  const idle = Date.now() - Math.max(...cand)
+  if (idle <= STALE_MS) return t
+  return {
+    ...t,
+    state: 'stale',
+    wasState: t.state,
+    idleMs: idle,
+    staleReason: `已经 ${Math.round(idle / 60000)} 分钟没有动静，进程应该已经不在了`,
+  }
+}
+
 /** 全部子任务记录。api.list / trace 共用一份，别再各读一遍目录。 */
 function listTasks(root) {
   try {
@@ -73,6 +104,7 @@ function listTasks(root) {
         }
       })
       .filter(Boolean)
+      .map((t) => markStale(t, root))
   } catch {
     return []
   }
@@ -97,10 +129,17 @@ function carryText(rec) {
   return lines.join('\n')
 }
 
+/** 步数预算：0 = 不限（用户要求不限制资源），正数原样采用。 */
+function nonNegSteps(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.floor(n)
+}
+
 function cfg() {
   const c = readState(dataRoot()).bundles?.subagent?.config ?? {}
   return {
-    maxSteps: Math.max(5, Math.min(120, Number(c?.maxSteps ?? DEFAULT_STEPS) || DEFAULT_STEPS)),
+    maxSteps: nonNegSteps(c?.maxSteps ?? DEFAULT_STEPS),
     maxActive: Math.max(1, Math.min(20, Number(c?.maxActive ?? MAX_ACTIVE) || MAX_ACTIVE)),
     maxDepth: Math.max(1, Math.min(MAX_DEPTH, Number(c?.maxDepth ?? MAX_DEPTH) || MAX_DEPTH)),
   }
@@ -113,7 +152,7 @@ function newId() {
 }
 
 /** 真正跑一个子任务。失败也写回，不能留一个永远 running 的幽灵。 */
-async function runTask(root, task, { onEvent } = {}) {
+async function runTask(root, task, { onEvent, resume = false } = {}) {
   if (typeof runner !== 'function') {
     task.state = 'failed'
     task.error = '子任务执行器没接上（index.js 没有注入 runner）'
@@ -121,18 +160,46 @@ async function runTask(root, task, { onEvent } = {}) {
     writeTask(root, task)
     return task
   }
+  const ctrl = new AbortController()
+  controllers.set(task.id, ctrl)
   task.state = 'running'
   task.startedAt = new Date().toISOString()
+  task.heartbeatAt = task.startedAt
   writeTask(root, task)
-  append(root, 'subagent', { event: 'start', id: task.id, depth: task.depth })
+  append(root, 'subagent', { event: resume ? 'resume' : 'start', id: task.id, depth: task.depth })
+  // 心跳（2026-12-08）：进程被杀时 await 永远不返回，记录会停在 running。
+  // 每 30 秒把「最后一次活着」写进记录，界面据此判断「已中断」而不是「跑了九小时」。
+  // 只写一个小字段，但整个文件要重写 —— 记录本身只有几 KB，可接受。
+  let beat = setInterval(() => {
+    // 已经取消的别再写：cancel() 已经把记录标成 cancelled，
+    // 心跳从内存里再写一次会把状态盖回 running（进程若正好在这时退出，
+    // 界面就永远显示「跑着」）。
+    if (ctrl.signal.aborted) return
+    try {
+      task.heartbeatAt = new Date().toISOString()
+      writeTask(root, task)
+    } catch { /* 写不进去就算了，不能因为心跳把任务带崩 */ }
+  }, 30_000)
+  if (beat.unref) beat.unref()
   try {
-    const r = await runner(task, { onEvent })
-    task.state = r?.ok === false ? 'failed' : 'done'
+    const r = await runner(task, { onEvent, signal: ctrl.signal, resume })
+    const stopped = ctrl.signal.aborted || r?.cancelled === true
+    // 等人点头既不是成功也不是失败：写进 blocked，界面才会说「等你确认」，
+    // 而不是把一次正常停下来记成「失败」（用户会以为任务坏了）。
+    const waiting = Boolean(r?.detail?.blocked)
+    task.state = stopped ? 'cancelled' : waiting ? 'blocked' : r?.ok === false ? 'failed' : 'done'
     task.summary = clip(String(r?.summary ?? ''), 4000)
     task.detail = r?.detail ?? null
+    // 界面要能点进去看这段对话（用户 m36840）。执行器把 history 放在 detail 里，
+    // 这里提到顶层一份 —— 列表/详情读的都是 task 记录本身，不必再认识 detail 的形状。
+    if (Array.isArray(r?.detail?.history)) task.history = r.detail.history
   } catch (e) {
-    task.state = 'failed'
-    task.error = clip(String(e?.message || e), 500)
+    task.state = ctrl.signal.aborted ? 'cancelled' : 'failed'
+    if (!ctrl.signal.aborted) task.error = clip(String(e?.message || e), 500)
+  } finally {
+    if (beat) clearInterval(beat)
+    controllers.delete(task.id)
+    if (ctrl.signal.aborted && task.state !== 'cancelled') task.state = 'cancelled'
   }
   task.doneAt = new Date().toISOString()
   writeTask(root, task)
@@ -147,7 +214,7 @@ function schedule(root, task, opts) {
     while (running < c.maxActive && queue.length) {
       const job = queue.shift()
       running += 1
-      runTask(root, job.task, job.opts)
+      runTask(root, job.task, job.opts || {})
         .catch(() => {})
         .finally(() => {
           running -= 1
@@ -194,7 +261,8 @@ registerBundle({
       params: {
         task: '必填。要它做什么，写成能独立看懂的一段话',
         goal: '可选。什么算做完，一句话',
-        steps: '可选。给它几步预算，默认 40，上限 120',
+        steps: '可选。给它几步预算；不传或写 0 = 不限步数',
+        autoApprove: '可选。true = 它遇到需要确认的写操作/生成时自动放行；默认 false（停下来交回主对话，由人点确认）',
       },
       run: async (ctx, a) => {
         const root = dataRoot()
@@ -214,7 +282,11 @@ registerBundle({
           goal: clip(String(a?.goal ?? '').trim(), 500),
           depth: Number(ctx?.depth ?? 0) + 1,
           parentProject: ctx?.projectId ?? '',
-          steps: Math.max(5, Math.min(120, Number(a?.steps ?? c.maxSteps) || c.maxSteps)),
+          // 0 = 不限步数（用户要求不限制资源）；正数才是预算。
+          steps: nonNegSteps(a?.steps ?? c.maxSteps),
+          // 默认 false：子任务旁边没有人点按钮，但也不该替人点头。
+          // 派活方明确写 true 才自动放行待确认的写操作/生成。
+          autoApprove: a?.autoApprove === true,
           state: 'queued',
           createdAt: new Date().toISOString(),
           // 血缘：谁派的。fork 出来的会额外带 forkOf（见 dsh_subagent_fork）。
@@ -227,7 +299,7 @@ registerBundle({
         // 立刻返回 id，别让主对话卡在这儿等子任务跑完
         schedule(root, rec, {})
         return ok(
-          `已开子任务 ${id}（第 ${rec.depth} 层，${rec.steps} 步预算）。它在后台跑，用 dsh_subagent_status 查`,
+          `已开子任务 ${id}（第 ${rec.depth} 层，${rec.steps > 0 ? `${rec.steps} 步预算` : '不限步数'}）。它在后台跑，用 dsh_subagent_status 查`,
           { id, state: 'queued', hint: '子任务只回结论，中间过程不会进你的上下文' },
         )
       },
@@ -245,6 +317,7 @@ registerBundle({
         id: '必填。从哪个子任务派生',
         task: '必填。这一支要做什么（在原来基础上改了什么）',
         steps: '可选。步数预算，默认沿用父任务的',
+        autoApprove: '可选。true = 自动放行待确认动作；不传就沿用父任务的设置',
       },
       run: async (ctx, a) => {
         const root = dataRoot()
@@ -266,7 +339,9 @@ registerBundle({
           goal: clip(String(a?.goal ?? parent.goal ?? '').trim(), 500),
           depth: Number(parent.depth ?? 1),
           parentProject: String(parent.parentProject ?? ctx?.projectId ?? ''),
-          steps: Math.max(5, Math.min(120, Number(a?.steps ?? parent.steps) || c.maxSteps)),
+          steps: nonNegSteps(a?.steps ?? parent.steps ?? c.maxSteps),
+          // 派生默认沿用父任务：上一支被允许自动放行，这一支才沿用，否则仍然交回人。
+          autoApprove: a?.autoApprove === undefined ? parent.autoApprove === true : a.autoApprove === true,
           state: 'queued',
           createdAt: new Date().toISOString(),
           lineage: {
@@ -325,7 +400,7 @@ registerBundle({
         const root = dataRoot()
         const id = String(a?.id ?? '').trim()
         if (id) {
-          const t = readTask(root, id)
+          const t = markStale(readTask(root, id), root)
           if (!t) return bad(`没有子任务 ${id}`)
           return ok(
             `${id}：${t.state}${t.state === 'done' ? `，结论 ${clip(t.summary, 200)}` : ''}`,
@@ -355,6 +430,7 @@ registerBundle({
             id: t.id,
             state: t.state,
             depth: t.depth,
+            autoApprove: t.autoApprove === true,
             task: clip(t.task, 60),
             summary: clip(t.summary || '', 120),
             at: ago(t.createdAt),
@@ -371,12 +447,21 @@ registerBundle({
       run: async (_ctx, a) => {
         const id = String(a?.id ?? '').trim()
         if (!id) return bad('id 必填')
-        const t = readTask(dataRoot(), id)
+        const t = markStale(readTask(dataRoot(), id), dataRoot())
         if (!t) return bad(`没有子任务 ${id}`)
+        if (t.state === 'stale') {
+          return bad(`${id} 已中断（${t.staleReason || '进程没了'}），没留下结论`)
+        }
         if (t.state === 'running' || t.state === 'queued') {
           return ok(`还在跑（${t.state}），等一会儿再取`, { id, state: t.state })
         }
         if (t.state === 'failed') return bad(`${id} 失败了：${t.error || '没给原因'}`)
+        if (t.state === 'blocked') {
+          // 它是停下来等人点头，不是做完了：半截结论不能当最终答案交出去。
+          const what = t.detail?.blocked?.label || t.detail?.blocked?.tool || '下一步'
+          return bad(`${id} 停在「等你确认」：它想${what}，还没做完。到子智能体面板点「确认并继续」`)
+        }
+        if (t.state === 'cancelled') return bad(`${id} 已被停止，没跑完`)
         return ok(clip(t.summary || '（子任务没给结论）', 600), { id, summary: t.summary, detail: t.detail })
       },
     },
@@ -388,6 +473,63 @@ registerBundle({
       return !!runner
     },
     hasRunner: () => typeof runner === 'function',
+    /**
+     * 停掉一个还在排队/在跑的子任务。
+     *
+     * 为什么必须有：子任务可能跑很久，以前派出去之后**没有任何办法叫停** ——
+     * 跑偏了只能等它自己结束或退出软件。现在每个任务一个 AbortController：
+     * 在跑的中断当前模型请求，排队的直接从队列摘掉。
+     */
+    cancel(id) {
+      const root = dataRoot()
+      const taskId = String(id || '').trim()
+      if (!taskId) return bad('id 必填')
+      const t = readTask(root, taskId)
+      if (!t) return bad(`没有子任务 ${taskId}`)
+      if (!['running', 'queued'].includes(String(t.state))) {
+        return bad(`子任务 ${taskId} 现在是 ${t.state}，不用再停`)
+      }
+      // 排队的：直接摘掉，别等它开跑。
+      const qi = queue.findIndex((j) => String(j.task?.id) === taskId)
+      if (qi >= 0) queue.splice(qi, 1)
+      const ctrl = controllers.get(taskId)
+      if (ctrl) {
+        ctrl.abort()
+      } else {
+        t.state = 'cancelled'
+        t.doneAt = new Date().toISOString()
+      }
+      t.cancelAt = new Date().toISOString()
+      writeTask(root, t)
+      append(root, 'subagent', { event: 'cancel', id: taskId, hadController: Boolean(ctrl) })
+      return ok(`已停止 ${taskId}${ctrl ? '' : '（还没开跑，直接作废）'}`, { id: taskId, state: 'cancelled' })
+    },
+    /**
+     * 从「等你确认」处接着跑。
+     *
+     * 为什么不是让人去主对话点确认：子任务的 pending 存在**它自己的车道**里
+     * （project.agent.lanes['sub-<id>'].pending），主对话的确认按钮读的是主车道 ——
+     * 两个槽位不同，点了也批不到它，子任务就永远卡在 blocked 上。
+     * 这里把任务重新排进队列，执行器会在它自己的车道上批准并继续。
+     */
+    resume(id) {
+      const root = dataRoot()
+      const taskId = String(id || '').trim()
+      if (!taskId) return bad('id 必填')
+      const t = readTask(root, taskId)
+      if (!t) return bad(`没有子任务 ${taskId}`)
+      if (!['blocked', 'failed', 'stale'].includes(String(t.state))) {
+        return bad(`子任务 ${taskId} 现在是 ${t.state}，不需要接着跑`)
+      }
+      if (typeof runner !== 'function') return bad('子任务执行器没接上，接不下去')
+      delete t.error
+      delete t.doneAt
+      t.state = 'queued'
+      t.resumedAt = new Date().toISOString()
+      writeTask(root, t)
+      schedule(root, t, { resume: true })
+      return ok(`${taskId} 接着跑（从它停下的那一步往后）`, { id: taskId, state: 'queued' })
+    },
     list: () => listTasks(dataRoot()),
     stats: () => ({ running, queued: queue.length, ...cfg() }),
   },

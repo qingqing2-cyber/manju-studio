@@ -146,6 +146,8 @@ registerBundle({
       return `【方案模式】现在只许读和想，写操作会被挡。${c.plan ? `方案：${c.plan}` : ''}\n把方案写清楚给用户看，等他说可以再 dsh_plan_exit。`
     },
   },
+  // 界面传参的声明（2026-12-08 审计：cap:call 要有参数校验）。
+  paramSchema: { setOn: { type: 'boolean' } },
   api: {
     status: cfg,
     isOn: () => cfg().on,

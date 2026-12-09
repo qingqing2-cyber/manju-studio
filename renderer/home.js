@@ -467,10 +467,10 @@ function renderRecent() {
     })
     .join('')
   list.querySelectorAll('.recent-item').forEach((el) => {
-    // 2026-12-04 改版：短剧模式有了书架，最近作品不再带 projectId 直达 ——
-    // 统一落到书架，由人点卡片进创作区（与小说模式入口一致）。
-    // 小说模式没书架？有（novel-mode.js 同款），所以两种模式都不带 id。
-    el.onclick = () => enterMode(el.dataset.mode, '')
+    // 2026-12-07（用户 m37300）：点最近作品直接进那个项目，不再先落书架。
+    // 两个模式都支持 ?project=<id>（novel-mode.js:5784、app.js:359 都读了），
+    // 所以带 id 进去就是「打开这本书 / 打开这部短剧」。
+    el.onclick = () => enterMode(el.dataset.mode, el.dataset.id || '')
   })
 }
 

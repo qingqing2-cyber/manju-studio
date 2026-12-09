@@ -20,7 +20,11 @@ import { readState, patchBundle } from '../state.js'
 import { ok, bad, clip, ago } from '../util.js'
 import { append } from '../log.js'
 
-const MAX_ROUNDS = 40
+// 目标不设轮数上限（用户 m36879：「不要设置agent的轮数限制」）。
+// 旧的 40 轮会让长活跑到一半硬停（一本书 112 章那种永远做不完）。
+// 真正的刹车在 runOneLoop 的 noOk / sameKey 和模型预算，不靠轮数；
+// 0 = 不限，跟 maxSteps 用同一个哨兵（JSON 存不下 Infinity）。
+const MAX_ROUNDS = 0
 
 function cfg() {
   const c = readState(dataRoot()).bundles?.goal?.config ?? {}
@@ -37,7 +41,11 @@ function cfg() {
     projectId: String(c.projectId ?? ''),
     state: ['active', 'paused', 'done', 'blocked'].includes(c.state) ? c.state : 'idle',
     rounds: Number(c.rounds ?? 0) || 0,
-    maxRounds: Math.max(1, Math.min(200, Number(c.maxRounds ?? MAX_ROUNDS) || MAX_ROUNDS)),
+    // 轮数不再设上限（用户 m36879：「不要设置agent的轮数限制」）。
+    // 老配置里可能还写着 40，那个值只用于界面显示历史，判断里一律不看 ——
+    // 否则「把 112 章整理完」这种长活跑到第 40 轮就被硬停，看着像软件坏了。
+    // 真正的刹车在 runOneLoop 的 noOk / sameKey 和模型预算。
+    maxRounds: 0,
     startedAt: c.startedAt ?? null,
     updatedAt: c.updatedAt ?? null,
     note: String(c.note ?? ''),
@@ -93,7 +101,7 @@ registerBundle({
         '「把前 20 章拆完并写出分集大纲」比「处理这本书」有用。',
       params: {
         objective: '必填。完成标准，一句话',
-        maxRounds: `可选。最多几轮，默认 ${MAX_ROUNDS}，上限 200`,
+        maxRounds: '可选。最多几轮；不填 = 不限轮数，上限 200',
       },
       run: async (_ctx, a) => {
         const objective = clip(String(a?.objective ?? '').trim(), 400)
@@ -178,6 +186,11 @@ registerBundle({
       },
     },
   ],
+  // 界面传参的声明（2026-12-08 审计：cap:call 要有参数校验，不能什么形状都往方法里塞）。
+  paramSchema: {
+    setObjective: { type: 'string' },
+    adopt: { type: 'string' },
+  },
   api: {
     current: cfg,
     brief,
@@ -215,17 +228,37 @@ registerBundle({
       const g = cfg()
       if (!g.objective) return { go: false, why: '没设目标' }
       if (g.state !== 'active') return { go: false, why: `目标是「${g.state}」` }
-      if (g.rounds >= g.maxRounds) return { go: false, why: `轮数用完（${g.rounds}/${g.maxRounds}）` }
       return { go: true, why: '' }
     },
     /** 续跑时插进提示词的那一句。 */
     promptLine() {
       const g = cfg()
       if (!g.objective || g.state !== 'active') return ''
-      return `【目标】${g.objective}\n【进度】第 ${g.rounds}/${g.maxRounds} 轮。做到哪了、下一步做什么，做完明确说 done。`
+      // 不写「第 N/40 轮」：没有 40 这回事了，写上去只会让人以为还会被卡。
+      return `【目标】${g.objective}\n【进度】已经跑了 ${g.rounds} 轮。做到哪了、下一步做什么，做完明确说 done。`
     },
     bump() {
       return save({ rounds: cfg().rounds + 1 })
+    },
+    /**
+     * 界面用：清掉目标（2026-12-09 m41470「界面上能建目标」—— 能建就得能删）。
+     * 只清 objective 与状态，保留 revision 递增，避免手里旧 revision 的界面偷偷改回来。
+     */
+    clearGoal() {
+      const g = cfg()
+      if (!g.objective) return bad('现在没有目标')
+      const next = save({ objective: '', state: 'idle', rounds: 0, note: '', blockedHits: 0, blockedReason: '', projectId: '' })
+      append(dataRoot(), 'goal', { event: 'clear' })
+      return ok('目标已清掉', next)
+    },
+    /** 界面用：把这本的目标拿过来（老记录没 projectId 时，开项目就认领给当前书）。 */
+    adopt(projectId) {
+      const g = cfg()
+      if (!g.objective) return bad('现在没有目标')
+      const pid = String(projectId || '')
+      if (!pid) return bad('要给 projectId')
+      if (String(g.projectId || '') === pid) return ok('目标已经归这本', g)
+      return ok('目标已归到这本', save({ projectId: pid }))
     },
   },
 })

@@ -44,14 +44,33 @@ export function windowOf(llm) {
   return 128000
 }
 
-/** 历史预算（字符）：窗口的 45%，留余量给系统提示、工具表、本轮输出。 */
+/**
+ * 历史预算（字符）：窗口的 45%，留余量给系统提示、工具表、本轮输出。
+ *
+ * 上限 CHARS_CAP：窗口 128000 时这里算出来是 14.4 万字符 —— 但 Agent 真正发出去的
+ * 只有 buildWireMessages 的 budget（默认 6 万字符），历史永远到不了 14 万。
+ * 结果就是「压缩层配好了、逻辑也对，却一次都没触发」（实测 2026-12-08：主对话 60 条
+ * 7.9 万字符、子任务车道 60 条 19.9 万字符，.agent-compact.json 都不存在）。
+ * 所以两者取小：既尊重小窗口，也不让预算超过真正会被发出的体积。
+ */
+export const CHARS_CAP = 60000
+
 export function budgetChars(llm) {
-  return Math.floor(windowOf(llm) * CHARS_PER_TOKEN * 0.45)
+  const byWindow = Math.floor(windowOf(llm) * CHARS_PER_TOKEN * 0.45)
+  return Math.min(CHARS_CAP, byWindow)
 }
 
-/** 增长层步长（字符）：距上次压缩涨了这么多就再压一次。 */
+/**
+ * 增长层步长（字符）：距上次压缩涨了这么多就再压一次。
+ *
+ * 同理封顶 2.4 万：DEFAULT_BUDGET 是 4 万，步长要是 11 万，压力层先到 4 万、
+ * 增长层永远追不上 —— 只剩「到 4 万才压」一条腿在走。
+ */
+export const GROWTH_CAP = 24000
+
 export function growthChars(llm) {
-  return Math.floor(windowOf(llm) * CHARS_PER_TOKEN * 0.35)
+  const byWindow = Math.floor(windowOf(llm) * CHARS_PER_TOKEN * 0.35)
+  return Math.min(GROWTH_CAP, byWindow)
 }
 
 /**

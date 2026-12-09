@@ -142,8 +142,8 @@ function mountOne(sel) {
 
   function syncBtn() {
     const v = sel.value
-    const label = v ? DEPS.labelOf(providerIdOf(), v) : ''
-    btnText.textContent = v || '（这家没列模型）'
+    const label = v ? labelFor(v) : ''
+    btnText.textContent = v ? (optionLabel(v) || v) : '（这家没列模型）'
     btnText.title = label && label !== v ? label : v
     btn.classList.toggle('mp-empty', !v)
     btn.disabled = Boolean(sel.disabled)
@@ -154,23 +154,49 @@ function mountOne(sel) {
     return [...sel.options].map((o) => o.value).filter(Boolean)
   }
 
+  /**
+   * 这个 id 在原生 select 里的显示文字。
+   *
+   * 为什么需要：两个页面填 option 的方式不一样 —— 短剧页只写 id，小说页写的是
+   * 「DS4.1F · 路由组」这种带服务商的人话标签（llmModelLabel）。DEPS.labelOf
+   * 只能给短剧页那种名字，小说页就会丢掉「· 路由组」这一段。
+   * 所以：labelOf 给不出东西、或给出来的就是 id 本身时，退回用 option 自己的文字。
+   */
+  function optionLabel(id) {
+    const o = [...sel.options].find((x) => x.value === id)
+    return String(o?.textContent || '').trim()
+  }
+  function labelFor(id) {
+    const l = DEPS.labelOf(providerIdOf(), id)
+    if (l && l !== id) return l
+    const t = optionLabel(id)
+    return t && t !== id ? t : id
+  }
+
   function paintList() {
     const q = search.value
     const ids = allIds()
-    view = filterModels(ids, q)
+    // 搜索要同时认 id 和界面上显示的那串（小说页的 option 文字带「· 路由组」，
+    // 只按 id 筛的话搜「路由组」一个都出不来）。
+    const words = String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+    view = words.length
+      ? ids.filter((id) => {
+          const hay = `${id} ${labelFor(id)}`.toLowerCase()
+          return words.every((w) => hay.includes(w))
+        })
+      : ids.slice()
     listBox.innerHTML = ''
     if (!view.length) {
       listBox.appendChild(el('div', 'mp-none', q ? `没有匹配「${q}」的模型` : '这家没有可选模型清单'))
       countTip.textContent = ids.length ? `0 / ${ids.length}` : ''
       return
     }
-    const pid = providerIdOf()
     view.forEach((id, i) => {
       const row = el('div', 'mp-row')
       row.dataset.id = id
       if (id === sel.value) row.classList.add('mp-on')
       if (i === cursor) row.classList.add('mp-cursor')
-      const label = DEPS.labelOf(pid, id)
+      const label = labelFor(id)
       const name = el('span', 'mp-row-name')
       name.appendChild(highlight(label || id, q))
       row.appendChild(name)

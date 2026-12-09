@@ -1986,6 +1986,9 @@
     <label>续跑轮数
       <input id="cfg-agent-continue-rounds" type="number" min="0" max="10" step="1" />
     </label>
+    <label>单轮最大工具调用数
+      <input id="cfg-agent-max-tool-calls" type="number" min="0" step="1" placeholder="0 = 不限" title="0 表示不限；正数表示这一轮最多执行多少个工具动作。默认不限。" />
+    </label>
     <p class="hint" id="agent-progress-text" style="margin:6px 0 0">当前进度：还没记过；到上限会自动写一句。</p>
     <div class="modal-actions">
       <button id="btn-agent-limits-save" class="btn primary">保存</button>

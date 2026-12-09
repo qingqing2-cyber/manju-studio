@@ -1,0 +1,40 @@
+name: ci
+
+# 2026-12-08 审计后新增（外部审查报告「构建/测试分层」）。
+#
+# 分层原则：这一份只跑「不需要外部服务」的三层，任何一层红了都不该发版。
+#   ① 语法：所有会进包的 .js 过 node --check（单测覆盖不到的模块靠这层）
+#   ② IPC 权限清单：每个 handle() 都要有风险等级，新增执行类通道会被点名
+#   ③ 单测：npm test（不需要网络/账号/模型服务）
+# 需要真实账号、模型服务、打包签名的 E2E 不进 CI —— 那些在发版前手工跑。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: ① 语法检查（所有会进包的 JS）
+        run: npm run check:syntax
+
+      - name: ② IPC 权限清单
+        run: npm run check:ipc
+
+      - name: ③ 单测
+        run: npm test
+
+      - name: ④ 打包物清单（不该进包的东西）
+        run: npm run check:package

@@ -48,8 +48,15 @@ export const SUMMARY_CHARS = 80
 const OMITTED_NOTICE_LIMIT = 12
 /** 那行里每条摘要多长。 */
 const OMITTED_SUMMARY_CHARS = 24
-/** 单条注入行的固定开销（`- [memory:xxxxxxxx:global@2026-12-01] ` 那段）。 */
-const LINE_OVERHEAD = 27
+/**
+ * 单条注入行的固定开销。
+ *
+ * 2026-12-09 修正：injectionLine() 已经把 `- [memory:...]` 那一段算进返回的字符串里了，
+ * 预算这里再 +27 就是**算两遍** —— 实测两行 104 字符被记成 158。
+ * 结果是 1500 的预算实际只用掉八成多，能装 11 条只装了 9 条。
+ * 常量留着给「将来想额外预留」用，但预算按真实字符算。
+ */
+const LINE_OVERHEAD = 0
 /** 冷数据门槛：这么多天没被检索命中过，就收进「冷数据」。 */
 export const COLD_DAYS = 30
 
@@ -161,10 +168,27 @@ function parse(text, fallbackId = '') {
   }
 }
 
+/**
+ * 原子写：先写临时文件，再改名。
+ *
+ * 临时文件名**必须带 pid + 时间戳**，不能是固定的 `${file}.tmp`。
+ *
+ * 2026-12-09 修正：原来这里用的是固定名。两个写入者同时写同一个文件时，
+ * A 刚写完 tmp 还没 rename，B 把同一个 tmp 覆盖成了自己的内容 ——
+ * 然后 A 的 rename 搬上去的是 B 的内容，A 的改动凭空消失且不报错。
+ * core/store.js 早就踩过这个坑并改成 pid+时间戳，这里（以及 compact.js）
+ * 当时漏了。现在三处统一。
+ */
 function writeAtomic(file, text) {
-  const tmp = `${file}.tmp`
-  fs.writeFileSync(tmp, text, 'utf8')
-  fs.renameSync(tmp, file)
+  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`
+  try {
+    fs.writeFileSync(tmp, text, 'utf8')
+    fs.renameSync(tmp, file)
+  } catch (e) {
+    // 写坏了就把临时文件清掉，别在记忆目录里留一堆 .tmp 垃圾
+    try { fs.rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    throw e
+  }
 }
 
 // ------------------------------------------------------------------ 增删改查
@@ -198,8 +222,10 @@ export function save(mode, input) {
     id,
     level: LEVELS.includes(input?.level) ? input.level : prev?.level || 'global',
     topic: String(input?.topic ?? prev?.topic ?? '').slice(0, 24),
+    // frontmatter 的 keywords 是逗号分隔的，词里带逗号会被读回成两个词
+    // （实测 '路径,D盘' → ['路径','D盘']）。写入时就把逗号换成空格。
     keywords: Array.isArray(input?.keywords)
-      ? input.keywords.map((s) => String(s).trim()).filter(Boolean).slice(0, 24)
+      ? input.keywords.map((s) => String(s).replace(/[,，]/g, ' ').trim()).filter(Boolean).slice(0, 24)
       : prev?.keywords || [],
     injected: input?.injected === undefined ? Boolean(prev?.injected) : Boolean(input.injected),
     status: 'approved',
@@ -264,7 +290,7 @@ export function update(mode, id, patch = {}) {
   }
   if (patch.keywords !== undefined) {
     next.keywords = Array.isArray(patch.keywords)
-      ? patch.keywords.map((s) => String(s).trim()).filter(Boolean).slice(0, 24)
+      ? patch.keywords.map((s) => String(s).replace(/[,，]/g, ' ').trim()).filter(Boolean).slice(0, 24)
       : next.keywords
   }
   if (patch.level !== undefined && LEVELS.includes(patch.level)) next.level = patch.level
@@ -522,7 +548,7 @@ export const SELF_TEXT =
   '每轮对话开始时，许愿台把本模式（短剧 / 小说各一本账）里「常驻」且已生效的记忆，' +
   '按单行摘要拼进 Agent 的系统提示。排序只看更新时间（最近改过的在前），' +
   `总预算 ${INJECTION_BUDGET} 字符；装不下的整条丢弃，并在末尾报一行「另有 N 条未注入」。` +
-  '正文不进提示——模型要靠 memory_search 才能读到全文。'
+  '正文不进提示——每行开头带 8 位 id，模型可以用 memory_get 取全文（memory_search 也能找到，但只回前 600 字）。'
 
 /**
  * 注入预览：跟真正注入**同源**（同一个 renderInjection），所以这里看到什么，
@@ -555,25 +581,63 @@ export function previewFor(mode, budget = INJECTION_BUDGET) {
  *
  * 只诊断不改 —— 要不要合并、删掉、补关键词由人或模型决定。
  * 自动合并记忆是危险的：两条看起来像重复的记忆，常常差在「当时为什么这么定」。
+ *
+ * 2026-12-09 修正重复判据。原来只用「前 120 字相同」判重，两个方向都会错：
+ *   · 开头 120 字相同、正文不同（同一句模板起头）→ 误报重复；
+ *   · 正文相同、开头不同（前面加了句废话）→ 漏报重复。
+ * 现在分两档：
+ *   · `dup`   —— 去掉空白后**整段正文完全相同**，这是真重复；
+ *   · `nearDup` —— 前 120 字相同但正文不同，这是「疑似」，
+ *     要报出来但必须标明是疑似，不能跟真重复混在一起让人去删。
  */
 export function sweep(mode) {
   const all = list(mode)
-  const out = { total: all.length, injected: 0, dup: [], oversize: [], thin: [], orphan: [], stale: [] }
-  const byKey = new Map()
+  const out = {
+    total: all.length,
+    injected: 0,
+    dup: [],
+    nearDup: [],
+    oversize: [],
+    thin: [],
+    orphan: [],
+    stale: [],
+  }
+  const byFull = new Map()
+  const byHead = new Map()
   for (const rec of all) {
     if (rec.injected) out.injected += 1
     if (rec.content.length > 3000) out.oversize.push({ id: rec.id, chars: rec.content.length, summary: deriveSummary(rec.content, 30) })
     if (!rec.keywords.length) out.thin.push({ id: rec.id, summary: deriveSummary(rec.content, 30), note: '没给关键词，将来搜不到' })
     if (!rec.injected && !rec.hitCount) out.orphan.push({ id: rec.id, summary: deriveSummary(rec.content, 30), note: '既没常驻也没被检索命中过' })
-    const norm = rec.content.replace(/\s+/g, '').slice(0, 120)
-    if (norm.length >= 20) {
-      const list2 = byKey.get(norm) || []
-      list2.push(rec)
-      byKey.set(norm, list2)
+    const full = rec.content.replace(/\s+/g, '')
+    // 整段完全相同 —— 门槛低一点（8 字）：一模一样就已经很确定了，
+    // 再要求「长到 20 字」会漏掉「字幕用简体」这类短规矩。
+    if (full.length >= 8) {
+      const g = byFull.get(full) || []
+      g.push(rec)
+      byFull.set(full, g)
+    }
+    const head = full.slice(0, 120)
+    if (head.length >= 12) {
+      const g = byHead.get(head) || []
+      g.push(rec)
+      byHead.set(head, g)
     }
   }
-  for (const group of byKey.values()) {
+  for (const group of byFull.values()) {
     if (group.length > 1) out.dup.push({ ids: group.map((r) => r.id), summary: deriveSummary(group[0].content, 30) })
+  }
+  for (const group of byHead.values()) {
+    if (group.length < 2) continue
+    // 这一组里如果有**不止一种**正文，说明它们只是开头像，正文其实不一样 ——
+    // 那就是「疑似」而不是「真重复」，必须分开报，不能混进 dup。
+    const distinct = new Set(group.map((r) => r.content.replace(/\s+/g, '')))
+    if (distinct.size < 2) continue // 全一样 → 那是 dup，上面已经报了
+    out.nearDup.push({
+      ids: group.map((r) => r.id),
+      summary: deriveSummary(group[0].content, 30),
+      note: '开头相同、正文不同 —— 可能是同一条的两次写法，也可能真的是两件事',
+    })
   }
   const budgetUsed = renderInjection(all.filter((r) => r.injected), INJECTION_BUDGET).chars
   out.budget = { used: budgetUsed, limit: INJECTION_BUDGET }

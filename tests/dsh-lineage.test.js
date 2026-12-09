@@ -90,6 +90,52 @@ test('P2-5 规则摘要里带【已经定下的】和【还没成的】', async 
   fs.rmSync(root, { recursive: true, force: true })
 })
 
+// ── 摘要不能喂给下一轮（m39954：重启后像失忆） ────────────────────────
+
+test('P2-6 压缩只用真实对话：老摘要丢掉、摘要里不出现「已压缩成摘要」', async () => {
+  const compact = await import('../core/compact.js')
+  const root = freshHome()
+  const history = []
+  for (let i = 0; i < 30; i += 1) {
+    history.push({ role: 'assistant', text: `第 ${i} 步：决定写第 ${i} 章`, tool: 'write_chapter' })
+    history.push({ role: 'tool', text: `第 ${i} 章写好了（1200 字）`, tool: 'write_chapter', ok: true })
+  }
+  // 塞三条上一轮的摘要（旧实现会把它们当素材再压一遍）
+  history.splice(40, 0, { role: 'compact', blockId: 'old1', text: '（前面 100 条历史已压缩成摘要）\n- 做完了：系统 —— （前面 98 条历史已压缩成摘要…）' })
+  history.splice(20, 0, { role: 'compact', blockId: 'old2', text: '（前面 80 条历史已压缩成摘要）\n- 做完了：系统' })
+
+  const r = await compact.maybeCompact('p2', history, { budget: 10, growth: 0 })
+  assert.ok(r.block, '预算这么小必须压')
+  const heads = r.history.filter((m) => m.role === 'compact')
+  assert.equal(heads.length, 1, '历史里只能留一条摘要，老摘要要丢掉')
+  assert.doesNotMatch(r.block.summary, /已压缩成摘要/, '摘要不能是摘要的摘要')
+  assert.match(r.block.summary, /第 \d+ 章写好了|决定写第/, '摘要要来自真实对话')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+// ── 折叠区间（m40046：对齐 DSH 的 m00150–m00220） ──────────────────────
+
+test('P2-7 压缩写 foldFrom/foldTo：摘要头能说出折了哪一段', async () => {
+  const compact = await import('../core/compact.js')
+  const root = freshHome()
+  const history = []
+  for (let i = 0; i < 30; i += 1) {
+    history.push({ role: 'assistant', text: `第 ${i} 步`, tool: 'write_chapter', ref: `m${String(i + 1).padStart(5, '0')}` })
+    history.push({ role: 'tool', text: `第 ${i} 章写好了`, tool: 'write_chapter', ok: true, ref: `m${String(i + 1).padStart(5, '0')}b` })
+  }
+  const r = await compact.maybeCompact('p3', history, { budget: 10, growth: 0 })
+  assert.ok(r.block, '必须触发压缩')
+  assert.match(r.block.foldFrom, /^m\d{5}/, 'foldFrom 要是 ref 形状')
+  assert.match(r.block.foldTo, /^m\d{5}/, 'foldTo 要是 ref 形状')
+  const head = r.history.find((m) => m.role === 'compact')
+  assert.equal(head.foldFrom, r.block.foldFrom)
+  assert.equal(head.foldTo, r.block.foldTo)
+  assert.match(head.folded, /\d+ 条/)
+  const folded = r.history.filter((m) => m.wireSkip)
+  assert.ok(folded.length > 0, '被折的原文还留在 history 里（界面要能展开）')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
 // ── 子任务 fork ───────────────────────────────────────────────────────
 
 test('P4-1 fork：新任务带父任务的过程，并记下 forkOf', async () => {
@@ -151,6 +197,44 @@ test('P4-2 fork：父任务不存在时直接拒，不造半条记录', async ()
     assert.equal(r.ok, false)
     assert.match(r.summary, /没有子任务/)
     assert.equal(fs.existsSync(path.join(root, 'subagents')), false, '不该留下目录或文件')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('P4-4 子任务 autoApprove：默认 false，显式 true 才落库，fork 不传就沿用父任务', async () => {
+  const root = freshHome()
+  try {
+    const capIndex = await import('../core/dsh-lite/index.js')
+    capIndex.init(root)
+    const { CAP_TOOLS } = await import('../core/dsh-lite/tools.js')
+    const { getBundle } = await import('../core/dsh-lite/registry.js')
+    // 假执行器：只证明「接上了」，不真跑模型。
+    getBundle('subagent').api.attachRunner(async () => ({ ok: true, summary: '假结论' }))
+
+    const spawn = CAP_TOOLS.find((t) => t.name === 'dsh_subagent_spawn')
+    assert.ok(spawn, 'spawn 工具必须存在')
+
+    const dir = path.join(root, 'subagents')
+    const readAll = () =>
+      fs.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')))
+
+    // ① 不写 autoApprove：默认 false —— 子任务遇到待确认要停下交回人
+    await spawn.run({ projectId: 'proj1' }, { task: '随便查点东西' })
+    const a = readAll()
+    assert.equal(a.length, 1)
+    assert.equal(a[0].autoApprove, false, '不传就是 false，不能悄悄打开')
+
+    // ② 显式 true 才落库
+    await spawn.run({ projectId: 'proj1' }, { task: '整章重写', autoApprove: true })
+    const b = readAll().find((t) => t.task === '整章重写')
+    assert.equal(b.autoApprove, true)
+
+    // ③ fork 不传就沿用父任务（父任务 true → 子任务 true）
+    const fork = CAP_TOOLS.find((t) => t.name === 'dsh_subagent_fork')
+    await fork.run({ projectId: 'proj1' }, { id: b.id, task: '换个写法再来一遍' })
+    const c = readAll().find((t) => t.task.includes('换个写法再来一遍'))
+    assert.equal(c.autoApprove, true, '不传时要沿用父任务')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

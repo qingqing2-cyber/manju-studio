@@ -362,22 +362,33 @@ test('§7-7 设了目标就会续跑：靠 goal 自己的轮数，不占自动�
     // 不占自动续跑额度：扣了的话「目标 40 轮」实际只跑得到 12 轮。
     assert.equal(v1.roundsUsed, 5)
 
+    // 2026-12-09（用户 m41470「它没做完就停」）：普通回复也续跑 —— 目标还 active 就不许收工。
+    const vReply = decideContinue(DEFAULT_LIMITS, { reason: 'reply', action: 'reply', roundsUsed: 5, goal: b.api.shouldContinue() })
+    assert.equal(vReply.go, true, '目标在跑，说一句话不该算收工')
+    assert.equal(vReply.by, 'goal')
+    // 但它带着选项回来 = 在问人选哪个，这时候替它往下跑就是替人做决定。
+    const vAsk = decideContinue(DEFAULT_LIMITS, { reason: 'reply', action: 'reply', asking: true, roundsUsed: 5, goal: b.api.shouldContinue() })
+    assert.equal(vAsk.go, false, '在问人的时候不续跑')
+    assert.match(vAsk.why, /等人/)
+
     // 在等人点头时绝不续跑 —— 替他点头就等于绕过审批。
     const v2 = decideContinue(DEFAULT_LIMITS, { reason: 'need-confirm', action: 'need-confirm', roundsUsed: 5, goal: b.api.shouldContinue() })
     assert.equal(v2.go, false)
     assert.match(v2.why, /等人/)
 
-    // 目标跑完就停，并说清为什么停
-    b.api.bump()
+    // 目标跑完就停 —— 但「轮数上限」已经不设了（用户 m36879「不要设置agent的轮数限制」）。
+    // 以前这里断言「跑到 40 轮就停」，那条规则已被用户明确取消；现在跑多少轮都继续，
+    // 真正的刹车是 noOk / sameKey 与模型预算（见 continuation.js 与 runOneLoop）。
+    // 传进来的 maxRounds 一律不记（goal.js 的 maxRounds 恒为 0）。
     for (let i = 0; i < 45; i++) b.api.bump()
     const v3 = decideContinue(DEFAULT_LIMITS, { reason: 'limit', action: 'reply', roundsUsed: 5, goal: b.api.shouldContinue() })
-    assert.equal(v3.go, false)
-    assert.match(v3.why, /轮数用完/)
+    assert.equal(v3.go, true, '不设轮数上限之后，跑了 45 轮也应当继续')
+    assert.equal(v3.by, 'goal')
 
-    // 提示词里必须带上完成标准和轮次，否则模型跑到第 5 轮就开始做别的。
+    // 提示词里必须带上完成标准与已跑轮次，否则模型跑到第 5 轮就开始做别的。
     const line = b.api.promptLine()
     assert.match(line, /把前 20 章拆完/)
-    assert.match(line, /第 \d+\/\d+ 轮/)
+    assert.match(line, /已经跑了 \d+ 轮/)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

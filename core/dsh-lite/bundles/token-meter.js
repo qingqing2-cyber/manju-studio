@@ -252,6 +252,8 @@ registerBundle({
       },
     },
   ],
+  // 界面传参的声明（2026-12-08 审计：cap:call 要有参数校验）。
+  paramSchema: { badge: { type: 'string' } },
   api: {
     record,
     snapshot() {

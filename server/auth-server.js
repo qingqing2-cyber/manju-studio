@@ -589,8 +589,25 @@ async function serveStatic(req, res, url) {
 
   // ---- 文件路径（防目录穿越） ----
   let rel = p === '/' ? '/index.html' : p
-  let file = path.join(SITE_ROOT, path.normalize(rel).replace(/^([/\\])+/, ''))
-  if (!file.startsWith(SITE_ROOT)) return send404(res)
+  // 2026-12-08 审计：原来用 `file.startsWith(SITE_ROOT)` 判归属。字符串前缀不等于目录包含 ——
+  // SITE_ROOT = D:/site 时，`D:/sitex/secret.txt` 也能通过（拼接后的兄弟目录）。
+  // path.relative 之后以 `..` 开头或本身是绝对路径，才是真的跑到外面去了。
+  // 另外 `path.normalize` 只做词法归一，软链能绕过词法边界 —— 所以再取一次 realpath 比对。
+  let file = path.join(SITE_ROOT, path.normalize(decodeURIComponent(rel)).replace(/^([/\\])+/, ''))
+  const inside = (root, target) => {
+    const relTo = path.relative(root, target)
+    return relTo === '' || (!relTo.startsWith('..') && !path.isAbsolute(relTo))
+  }
+  if (!inside(SITE_ROOT, file)) return send404(res)
+  // 目标存在才取 realpath（不存在的就是 404，不用为它多一次 IO 抛错）
+  try {
+    const realFile = fs.realpathSync(file)
+    const realRoot = fs.realpathSync(SITE_ROOT)
+    if (!inside(realRoot, realFile)) return send404(res)
+    file = realFile
+  } catch {
+    /* 文件不存在 / 链断：往下走原来的 404 分支 */
+  }
 
   const isDownload = rel.startsWith('/downloads/')
   let stat = null
@@ -623,7 +640,18 @@ async function serveStatic(req, res, url) {
 
   res.writeHead(200, { 'content-length': stat.size })
   if (req.method === 'HEAD') { res.end(); return }
-  fs.createReadStream(file).pipe(res)
+  // 2026-12-08 审计：`createReadStream(...).pipe(res)` 原来没有 error 处理。
+  // stat 之后文件被删/权限变化/盘掉线，读取流会 emit 'error' —— 没有监听器就是
+  // 未捕获异常，整个账号服务进程当场退出（官网连带挂掉）。这里兜住并安全收尾。
+  const stream = fs.createReadStream(file)
+  stream.on('error', (e) => {
+    console.warn('[static] 读取失败：', file, e?.message || e)
+    try { res.destroy() } catch { /* 已经断了 */ }
+  })
+  res.on('close', () => {
+    try { stream.destroy() } catch { /* 已经关了 */ }
+  })
+  stream.pipe(res)
 }
 
 function send404(res) {

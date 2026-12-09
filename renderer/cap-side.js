@@ -25,6 +25,7 @@ const STATE_TAG = {
   blocked: '卡住了',
   queued: '排队中',
   running: '在跑',
+  stale: '已中断',
   failed: '失败',
   ok: '完成',
 }
@@ -51,6 +52,8 @@ export function mountCapSide(ctx) {
   let dead = false
   /** token 卡的明细是否展开（点一下切换）。 */
   let tokOpen = false
+  /** 清单卡「已完成」是否摊开（默认收起，点一下展开）。 */
+  let doneOpen = false
   let timer = null
 
   const pid = () => (ctx.projectId ? String(ctx.projectId() || '') : '')
@@ -70,22 +73,122 @@ export function mountCapSide(ctx) {
   const tag = (s) => STATE_TAG[s] ?? String(s ?? '')
 
   // ────────────────────────────────────────────────── 各类卡
-  /** 目标：一行写完「干什么、第几轮、什么状态」。 */
+  /**
+   * 目标卡：`目标 · 改 / 暂停 / 完成 / 清` + 完成标准 + 轮次状态。
+   *
+   * 2026-12-09（用户 m41470「它没做完就停，能不能像 DSH 一样能建目标」）：
+   * 目标原来只有模型自己能建（dsh_goal_create），界面上只能看不能动 ——
+   * 人想说「我要的是把这本书整理完」都没地方说。这里补成真能操作：
+   *   定/改 → setObjective（会把状态拨回 active、清轮数）
+   *   暂停/继续 → togglePause
+   *   完成 → markDone
+   *   清 → clearGoal（当作没设过，和「完成」是两回事）
+   */
   function goalCard(g) {
     const card = el('div', 'cap-side-card cap-side-goal')
-    card.appendChild(el('span', 'cap-side-k', '目标'))
-    const main = el('span', 'cap-side-v', String(g.objective || ''))
+    const head = el('div', 'cap-side-head')
+    head.appendChild(el('span', 'cap-side-k', '目标'))
+    const acts = el('div', 'cap-side-acts')
+    const st = String(g.state || 'idle')
+    const cur = pid()
+
+    const edit = el('button', 'cap-side-act', g.objective ? '改' : '定一个')
+    edit.type = 'button'
+    edit.onclick = async () => {
+      const ask = ctx.askText
+      if (!ask) {
+        toast('这个界面没有输入框，去「设置 → 能力」里改', 'warn')
+        return
+      }
+      const text = await ask({
+        title: g.objective ? '改目标的完成标准' : '给 Agent 定一个目标',
+        desc: '写成「什么算做完」，比如「把前 20 章拆完并写出分集大纲」；它会一直做到完成或你说停。',
+        value: String(g.objective || ''),
+        placeholder: '什么算做完？',
+      })
+      if (!text) return
+      const r = await call('goal', 'setObjective', String(text)).catch((e) => ({
+        ok: false,
+        error: String(e?.message || e),
+      }))
+      if (r && r.ok === false) toast(r.error || '没改成', 'warn')
+      else toast('目标已设定', 'ok')
+      // 新建的目标归到当前这本，否则换书就看不到它了
+      if (cur) await call('goal', 'adopt', cur).catch(() => null)
+      refresh()
+    }
+    acts.appendChild(edit)
+
+    if (g.objective) {
+      // 老目标没记 projectId：给一个「归到这本」，不然它在书架视图里飘着
+      if (cur && !String(g.projectId || '')) {
+        const adopt = el('button', 'cap-side-act', '归到这本')
+        adopt.type = 'button'
+        adopt.onclick = async () => {
+          const r = await call('goal', 'adopt', cur).catch(() => null)
+          toast(r?.summary || '归到这本了', 'ok')
+          refresh()
+        }
+        acts.appendChild(adopt)
+      }
+      const pause = el('button', 'cap-side-act', st === 'active' ? '暂停' : '继续')
+      pause.type = 'button'
+      pause.onclick = async () => {
+        const r = await call('goal', 'togglePause').catch(() => null)
+        toast(r?.summary || '改好了', 'ok')
+        refresh()
+      }
+      acts.appendChild(pause)
+      if (st !== 'done') {
+        const done = el('button', 'cap-side-act ok', '完成')
+        done.type = 'button'
+        done.onclick = async () => {
+          const r = await call('goal', 'markDone').catch(() => null)
+          toast(r?.summary || '标记完成', 'ok')
+          refresh()
+        }
+        acts.appendChild(done)
+      }
+      const clr = el('button', 'cap-side-act', '清')
+      clr.type = 'button'
+      clr.title = '清掉这个目标（当作没设过；已经写进书里的内容不动）'
+      clr.onclick = async () => {
+        const ask = ctx.askConfirm
+        const yes = ask
+          ? await ask({ title: '清掉这个目标？', desc: '清掉之后它不会再按这个目标往下跑；已经写进书里的内容不动。', okText: '清掉', danger: true })
+          : true
+        if (!yes) return
+        await call('goal', 'clearGoal').catch(() => null)
+        refresh()
+      }
+      acts.appendChild(clr)
+    }
+    head.appendChild(acts)
+    card.appendChild(head)
+
+    const main = el(
+      'span',
+      'cap-side-v',
+      String(g.objective || '还没定目标 —— 点右上「定一个」，它就照着做到底'),
+    )
     main.title = String(g.objective || '')
     card.appendChild(main)
-    const st = String(g.state || 'idle')
-    const rest = Math.max(0, Number(g.maxRounds || 0) - Number(g.rounds || 0))
-    const meta = el(
-      'span',
-      `cap-side-meta${st === 'blocked' ? ' bad' : st === 'done' ? ' ok' : ''}`,
-      `${tag(st)} · 第 ${Number(g.rounds || 0)}/${Number(g.maxRounds || 0)} 轮 · 还剩 ${rest}`,
-    )
-    if (g.note) meta.title = String(g.note)
-    card.appendChild(meta)
+    if (g.objective) {
+      // 轮数上限已经不设了（用户 m36879）。maxRounds=0 时只报已跑轮数。
+      const maxRounds = Number(g.maxRounds || 0)
+      const rounds = Number(g.rounds || 0)
+      const progress =
+        maxRounds > 0
+          ? `第 ${rounds}/${maxRounds} 轮 · 还剩 ${Math.max(0, maxRounds - rounds)}`
+          : `已跑 ${rounds} 轮`
+      const meta = el(
+        'span',
+        `cap-side-meta${st === 'blocked' ? ' bad' : st === 'done' ? ' ok' : ''}`,
+        `${tag(st)} · ${progress}`,
+      )
+      if (g.note) meta.title = String(g.note)
+      card.appendChild(meta)
+    }
     return card
   }
 
@@ -109,9 +212,11 @@ export function mountCapSide(ctx) {
   function subCard(list) {
     const arr = Array.isArray(list) ? list : []
     if (!arr.length) return null
-    const live = arr.filter((t) => t.state === 'queued' || t.state === 'running')
+    // 已中断（幽灵 running）也要留在上面：它占着「进行中」的位置，但写的是已中断。
+    // 早先把它丢进 done 堆里，按 doneAt 排序又没有时间，直接被截掉看不见。
+    const live = arr.filter((t) => t.state === 'queued' || t.state === 'running' || t.state === 'stale')
     const done = arr
-      .filter((t) => t.state !== 'queued' && t.state !== 'running')
+      .filter((t) => t.state !== 'queued' && t.state !== 'running' && t.state !== 'stale')
       .sort((a, b) => String(b.doneAt || '').localeCompare(String(a.doneAt || '')))
       .slice(0, 2)
     const show = [...live, ...done]
@@ -133,22 +238,61 @@ export function mountCapSide(ctx) {
     return card
   }
 
-  /** 清单：只显示没做完的，最多三条，多的折成一句。 */
+  /** 清单：只列没做完的（最多三条），已完成折成一行可点开；点方框翻状态。 */
   function todoCard(list) {
-    const arr = Array.isArray(list) ? list : []
-    const live = arr.filter((t) => t.state !== 'done')
-    if (!live.length) return null
+    // null = 读不到（包没开 / 没开项目）→ 不画空壳（用户 2026-12-06：没有的东西别画成「空的」）
+    if (!Array.isArray(list)) return null
+    const arr = list
     const card = el('div', 'cap-side-card cap-side-todo')
-    card.appendChild(el('span', 'cap-side-k', '清单'))
+    const head = el('div', 'cap-side-head')
+    head.appendChild(el('span', 'cap-side-k', '清单'))
+    const acts = el('div', 'cap-side-acts')
+    const add = el('button', 'cap-side-act', '加一条')
+    add.type = 'button'
+    add.onclick = async () => {
+      const pid0 = pid()
+      if (!pid0) return toast('先打开一本书', 'warn')
+      const ask = ctx.askText
+      if (!ask) return toast('这个界面没有输入框，让 Agent 自己写清单', 'warn')
+      const t = await ask({ title: '加一条任务', desc: '一行一件事；做完点这一行前面的方框。', placeholder: '要做什么？' })
+      if (!t) return
+      await call('tool-todo', 'add', pid0, String(t))
+      refresh()
+    }
+    acts.appendChild(add)
+    head.appendChild(acts)
+    card.appendChild(head)
+
+    const live = arr.filter((t) => t.state !== 'done')
+    const done = arr.filter((t) => t.state === 'done')
+    if (!arr.length) {
+      card.appendChild(el('span', 'cap-side-meta', '清单是空的 —— 点「加一条」，或者让它自己列'))
+      return card
+    }
     const ul = el('div', 'cap-side-list')
-    for (const t of live.slice(0, 3)) {
-      const row = el('div', 'cap-side-todorow')
-      row.appendChild(el('span', 'cap-side-box', t.state === 'doing' ? '◐' : '☐'))
+    const rows = doneOpen && done.length ? arr : live.slice(0, 3)
+    for (const t of rows) {
+      // 用 div 不用 button：里面还有文案节点，读屏和复制文本时更像清单而不是按钮
+      const row = el('div', `cap-side-todorow${t.state === 'done' ? ' done' : ''}`)
+      row.title = '点一下：待做 ↔ 做完'
+      row.appendChild(el('span', 'cap-side-box', t.state === 'done' ? '☑' : t.state === 'doing' ? '◐' : '☐'))
       row.appendChild(el('span', 'cap-side-v', String(t.text || '')))
+      row.onclick = async () => {
+        const pid0 = pid()
+        if (!pid0) return
+        await call('tool-todo', 'toggle', pid0, t.id)
+        refresh()
+      }
       ul.appendChild(row)
     }
     card.appendChild(ul)
-    if (live.length > 3) card.appendChild(el('span', 'cap-side-more', `还有 ${live.length - 3} 条`))
+    if (live.length > 3 && !doneOpen) card.appendChild(el('span', 'cap-side-more', `还有 ${live.length - 3} 条`))
+    if (done.length) {
+      const t = el('button', 'cap-side-more cap-side-donebtn', doneOpen ? `收起已完成的 ${done.length} 条` : `已完成 ${done.length} 条`)
+      t.type = 'button'
+      t.onclick = () => { doneOpen = !doneOpen; refresh() }
+      card.appendChild(t)
+    }
     return card
   }
 
@@ -244,7 +388,15 @@ export function mountCapSide(ctx) {
 
     const cur = pid()
     const [g, rl, sub, td, rec, badge] = await Promise.all([
-      call('goal', 'current').catch(() => null),
+      call('goal', 'current')
+        .then(async (v) => {
+          if (v && v.objective && cur && !String(v.projectId || '')) {
+            await call('goal', 'adopt', cur).catch(() => null)
+            v.projectId = cur
+          }
+          return v
+        })
+        .catch(() => null),
       call('ralph', 'status').catch(() => null),
       call('subagent', 'list').catch(() => null),
       cur ? call('tool-todo', 'read', cur).catch(() => null) : null,
@@ -262,7 +414,12 @@ export function mountCapSide(ctx) {
      * projectId 过滤：本项目的照旧显示；没记 projectId 的老数据算「不归属」，
      * 开项目时不画，只留还在跑的（那是当前真的在干的活）。
      */
-    const goalMine = g && g.objective && (cur ? String(g.projectId || '') === cur : !g.projectId)
+    // 2026-12-09（m41470）：没设过目标也画一张空卡 —— DSH 的目标是「能在界面上建」的，
+    // 只有模型自己能建的话，人想问「目标呢」就没地方点。
+    // 有 projectId 且不是这本 → 不画（新书里别出现上一本的目标）；
+    // 没 projectId 的老目标照样画，卡上给一个「归到这本」。
+    // 空卡永远画（要能「定一个」）；有目标时只认这本的 —— 上面刚把没归属的老目标认领了。
+    const goalMine = Boolean(g) && (!g.objective || !cur || String(g.projectId || '') === cur)
     if (goalMine) nodes.push(goalCard(g))
     const rc = ralphCard(rl)
     // 换人重跑同样是全局状态：开项目时只认本项目的那一次

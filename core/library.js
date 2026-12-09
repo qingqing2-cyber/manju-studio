@@ -100,6 +100,30 @@ export function addText(projectId, { title = '', text = '', source = '' } = {}) 
   return doc
 }
 
+/**
+ * 改写一份资料（保留 id，不换条目）。
+ *
+ * 为什么需要：Agent 要能改项目里的任何东西（用户 m37339）。原来资料库只有
+ * 「加一份 / 删一份」，改一个字都得先删再加 —— id 变了，引用它的地方就全断。
+ */
+export function updateText(projectId, id, { title = '', text = '' } = {}) {
+  const key = String(id || '').trim()
+  if (!key) throw new Error('要给资料 id')
+  const all = readIndex(projectId)
+  const at = all.docs.findIndex((d) => d.id === key)
+  if (at < 0) throw new Error('这份资料已经不在了')
+  const f = path.join(dir(projectId), `${key}.md`)
+  let body = String(text ?? '')
+  if (!body.trim()) body = String(fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '')
+  if (text !== undefined && text !== null && String(text).length) {
+    fs.writeFileSync(f, body, 'utf8')
+  }
+  if (title) all.docs[at].title = String(title).slice(0, 200)
+  all.docs[at].chars = body.length
+  writeIndex(projectId, all)
+  return all.docs[at]
+}
+
 /** 从磁盘导入。只收纯文本类，二进制（pdf/图片）给一句明确的话，不假装能读。 */
 export function importPath(projectId, absPath) {
   const p = String(absPath || '')

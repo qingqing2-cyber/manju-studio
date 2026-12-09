@@ -25,6 +25,9 @@ import { reviewFilm, saveReview, latestReview, transitionMarks } from '../concat
 import { trimToVoiceEdl } from '../concat/auto-edit.js'
 import { rankPlan, rankSummary } from '../concat/rank.js'
 import { edlFromPlan } from '../concat/plan-edl.js'
+import { removeDraftWithRecord } from '../jianying/index.js'
+import { deleteFilm } from '../film.js'
+import { NET_TOOLS } from '../agent/tools-net.js'
 // 2026-12-05 用户明确：ffmpeg 直出 mp4 那条路他自己不要了，统一走剪映。
 // 原 `import { concatStatus } from '../concat/engine.js'` 已删（engine.js 整文件删除）。
 
@@ -178,6 +181,44 @@ const READ_TOOLS = [
       })
     },
   },
+  /* 项目清单类 —— 用户 m37418：剪辑师也得能看清/收拾项目里的东西，
+     不然「这一章有几镜、导过几份草稿」它只能靠猜。 */
+  {
+    name: 'list_chapters',
+    kind: 'read',
+    label: '看章节与镜头数',
+    desc: '列出这个项目的每一章：章号、章名、有几镜、多少秒、有没有出过视频。剪之前先看清在哪一章。',
+    params: {},
+    run: async (ctx) => {
+      const p = await readProject(ctx.projectId)
+      const chs = p.chapters || []
+      if (!chs.length) return ok('这个项目还没有章节')
+      const rows = chs.map((c) => {
+        const shots = chapterShots(p, c.id)
+        const out = shots.filter((s) => String(s.video || '').trim()).length
+        const sec = shots.reduce((n, s) => n + (Number(s.seconds) || 0), 0)
+        return `${c.id}「${c.name || '未命名'}」${shots.length} 镜 · ${sec.toFixed(1)}s · 已出片 ${out} 镜`
+      })
+      return ok(rows.join('\n'), { chapters: chs.map((c) => ({ id: c.id, name: c.name })) })
+    },
+  },
+  {
+    name: 'list_drafts',
+    kind: 'read',
+    label: '看剪映草稿',
+    desc: '列出这个项目导出过哪些剪映草稿（名字、章节、时长、镜数、文件夹路径）。要删哪份先在这里拿 dir。',
+    params: {},
+    run: async (ctx) => {
+      const p = await readProject(ctx.projectId)
+      const list = p.jianyingDrafts || []
+      if (!list.length) return ok('还没导出过剪映草稿')
+      return ok(
+        `剪映草稿 ${list.length} 份：\n` +
+          list.map((d) => `${d.name || '（没名字）'} · ${d.chapterId || ''} · ${Number(d.seconds || 0).toFixed(1)}s\n  ${d.dir || ''}`).join('\n'),
+        { drafts: list },
+      )
+    },
+  },
 ]
 
 // =================================================================== 决定书
@@ -261,6 +302,38 @@ const PLAN_TOOLS = [
           .join('\n'),
         { totalSeconds: Number(secsFromBgm.toFixed(2)), shots: rows },
       )
+    },
+  },
+  /* 改一镜的时长 —— 剪辑最常需要的那一个落库动作（用户 m37418：剪辑师也要能改项目里的东西）。
+     为什么单独一个工具而不是让它走 maker：剪到一半发现「这镜 4 秒太长，3 秒正好」是剪辑判断，
+     不该把人踢回制作 Agent 改。 */
+  {
+    name: 'set_shot_duration',
+    kind: 'plan',
+    label: '改一镜的时长',
+    desc:
+      '把某一镜的时长改成指定秒数（写进 project.json，之后的决定书按新时长算）。' +
+      '改之前先 edit_timeline 看清现在多长；只改时长，不动图、不动视频、不动台词。',
+    params: { shotId: '镜号，如 C02-S03', seconds: '新时长（秒，0.5–30）' },
+    run: async (ctx, a) => {
+      const id = String(a.shotId || '').trim()
+      const sec = Number(a.seconds)
+      if (!id) return bad('要给 shotId')
+      if (!Number.isFinite(sec) || sec < 0.5 || sec > 30) return bad('seconds 要在 0.5–30 之间')
+      const p = await readProject(ctx.projectId)
+      let hit = null
+      for (const ch of p.chapters || []) {
+        const s = (ch.shots || []).find((x) => x.id === id)
+        if (s) {
+          hit = { ch, s }
+          break
+        }
+      }
+      if (!hit) return bad(`找不到镜头 ${id}`)
+      const before = Number(hit.s.seconds) || 0
+      hit.s.seconds = Number(sec.toFixed(2))
+      await writeProject(p)
+      return ok(`${id} 的时长：${before}s → ${hit.s.seconds}s`, { shotId: id, before, after: hit.s.seconds })
     },
   },
 ]
@@ -715,9 +788,48 @@ const GEN_TOOLS = [
       })
     },
   },
+  /* 收拾项目：删草稿 / 删成片记录（用户 m37418）。都是掉了回不来的，删之前跟人确认。 */
+  {
+    name: 'delete_draft',
+    kind: 'gen',
+    label: '删剪映草稿',
+    desc: '删掉一份剪映草稿（草稿文件夹整个删掉）。**删之前先跟用户确认是哪一份**；原视频、分镜、配音都不动。dir 从 list_drafts 拿。',
+    params: { dir: '草稿文件夹完整路径' },
+    run: async (ctx, a) => {
+      const dir = String(a.dir || '').trim()
+      if (!dir) return bad('要给 dir（先 list_drafts）')
+      try {
+        const r = await removeDraftWithRecord(ctx.projectId, dir)
+        return ok(`草稿删了（还剩 ${r?.left ?? '?'} 份）`, r)
+      } catch (e) {
+        return bad(`删不了：${e?.message || e}`)
+      }
+    },
+  },
+  {
+    name: 'delete_film',
+    kind: 'gen',
+    label: '删成片记录',
+    desc: '删掉一条成片记录（连带磁盘上的 mp4）。按 file 精确删或按 index（0 开始）。删之前跟人确认。',
+    params: { file: '成片的 file 字段（优先）', index: '或者第几条（0 开始）' },
+    run: async (ctx, a) => {
+      const p = await readProject(ctx.projectId)
+      const list = p.films || []
+      let idx = a.index !== undefined && a.index !== '' && Number.isInteger(Number(a.index)) ? Number(a.index) : -1
+      const file = String(a.file || '').trim()
+      if (file) idx = list.findIndex((f) => String(f.file || '') === file)
+      if (idx < 0) return bad(file ? `没有这条成片：${file}` : '要给 file 或 index')
+      try {
+        const r = await deleteFilm(ctx.projectId, idx)
+        return ok(`成片删了（还剩 ${r.left} 条）`, r)
+      } catch (e) {
+        return bad(`删不了：${e?.message || e}`)
+      }
+    },
+  },
 ]
 
-export const EDITOR_TOOLS = [...READ_TOOLS, ...PLAN_TOOLS, ...GEN_TOOLS]
+export const EDITOR_TOOLS = [...READ_TOOLS, ...PLAN_TOOLS, ...GEN_TOOLS, ...NET_TOOLS]
 
 const BY_NAME = new Map(EDITOR_TOOLS.map((t) => [t.name, t]))
 

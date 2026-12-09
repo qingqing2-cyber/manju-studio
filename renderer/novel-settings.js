@@ -22,6 +22,7 @@ import { friendly } from './friendly.js'
 import { esc, svgAsImg } from './esc.js'
 import { renderSkillPanes } from './skill-panes.js'
 import { createMarketView } from './market-ui.js'
+import { initModelPicker, mountModelPickers, syncModelPickers } from './model-picker.js'
 
 const api = window.manju
 
@@ -45,6 +46,42 @@ function unwrap(res) {
   }
   return res.data
 }
+
+/* ---------------------------------------------------------------- 模型下拉 */
+/**
+ * 把「模型」那个原生 select 换成带搜索的下拉（和短剧模式同一套控件）。
+ *
+ * 为什么必须自己画：原生 select 的选项列表是操作系统画的，页面里塞不进搜索框。
+ * renderer/model-picker.js 保留原生 select 当唯一数据源、只是把它藏起来，
+ * 所以 fillModelSelect / saveLlmField 那些读写全都不用改。
+ *
+ * 依赖为什么这么简陋：小说页没有短剧页那份 state（liveModels / mergeModelSources /
+ * modelLabelOf 一堆）。这里只做「搜索 + 选中」两件事 ——
+ *   · labelOf 给空串，让 model-picker 退回用 option 自己的文字
+ *     （小说页的 option 是「DS4.1F · 路由组」这种带服务商的人话标签，比 id 好看）；
+ *   · mergeSources / refreshModelList / patchCfg 是「模型管理」面板才用的，
+ *     小说页没有那个入口，给空实现即可。
+ */
+let pickerReady = false
+export function mountNovelModelPicker() {
+  if (pickerReady) {
+    mountModelPickers()
+    return
+  }
+  pickerReady = true
+  initModelPicker({
+    api,
+    getConfig: () => cfgCache || {},
+    patchCfg: async () => false,
+    refreshModelList: async () => {},
+    toast,
+    mergeSources: () => [],
+    labelOf: () => '',
+    orderModels: (_pid, list) => list,
+  })
+  mountModelPickers()
+}
+
 
 let toastFn = () => {}
 /** 由 novel-mode.js 注入，免得两个文件各写一份 toast。 */
@@ -1686,6 +1723,25 @@ function paintUi(ui) {
   bindSwitch('#cfg-launch-anim', 'launchAnimation')
   bindSwitch('#cfg-agent-notify', 'agentNotify')
 
+  // Agent 单轮工具调用预算（0 = 不限）。
+  // 和短剧模式「续跑设置」弹窗写的是同一个 config.agent.maxToolCalls ——
+  // 两个模式读同一份配置，在哪边改都立刻对两边生效。
+  const toolCalls = $('#cfg-agent-max-tool-calls')
+  if (toolCalls) {
+    paintAgentLimits()
+    toolCalls.onchange = () => {
+      const n = Number(toolCalls.value)
+      // 空 / 负数 / 非数字都当 0（不限），不偷偷回退成某个默认值。
+      const v = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+      toolCalls.value = String(v)
+      cfgCache = { ...(cfgCache || {}), agent: { ...(cfgCache?.agent || {}), maxToolCalls: v } }
+      api.patchConfig({ agent: { maxToolCalls: v } }).then(
+        () => toast(v > 0 ? `单轮最多 ${v} 次工具调用` : '单轮不限制工具调用数'),
+        (e) => toast(`没存上：${e.message}`, 'error'),
+      )
+    }
+  }
+
   // 正文字号与行距：小说模式自己的两个值，存在 ui 里跟其它界面偏好放一起
   const font = Number(ui?.novelFontSize) || 15
   const fontEl = $('#set-font')
@@ -2192,6 +2248,9 @@ async function paintLlm() {
       msel.appendChild(o)
     }
     msel.onchange = () => saveLlmField('model', msel.value)
+    // 原生 select 是数据源，浮层只是它的视图：这里重填完 options 要让它重读一次。
+    // （MutationObserver 也能兜住，但那个是异步的，切分类时按钮文字会闪一下旧的。）
+    syncModelPickers()
   }
 
   // ---- 思考强度：档位表从主进程取，这里只画。
@@ -4060,6 +4119,11 @@ function collectSettingsPatch() {
   // 键必须是 wordsPerChapter（core/store.js:238 的唯一正主）。早先这里写
   // writing.words，滑杆 onchange 明明存好了，一点「保存界面」又多了个没人读的键。
   if (words) patch.writing = { wordsPerChapter: Number(words.value) }
+  const mtc = $('#cfg-agent-max-tool-calls')
+  if (mtc) {
+    const n = Number(mtc.value)
+    patch.agent = { maxToolCalls: Number.isFinite(n) && n > 0 ? Math.floor(n) : 0 }
+  }
   return patch
 }
 
@@ -4111,10 +4175,19 @@ function bindFooter() {
   }
 }
 
+/** 把 config.agent.maxToolCalls 回填到设置面板（0/缺省 = 不限）。 */
+function paintAgentLimits() {
+  const el = $('#cfg-agent-max-tool-calls')
+  if (!el) return
+  const n = Number(cfgCache?.agent?.maxToolCalls)
+  el.value = String(Number.isFinite(n) && n > 0 ? Math.floor(n) : 0)
+}
+
 async function loadAll() {
   cfgCache = unwrap(await api.getConfig())
   paintUi(cfgCache?.ui || {})
   paintWriting(cfgCache?.writing || {})
+  paintAgentLimits()
   // paintLlm 自己会再取一次（它还要 llmList / 实时清单 / 免费标记），
   // 所以这里不传参数 —— 传了也会被它覆盖掉
   paintLlm().catch((e) => {

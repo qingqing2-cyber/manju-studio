@@ -64,6 +64,9 @@ export function registerBundle(def) {
     tools: Array.isArray(def.tools) ? def.tools : [],
     hooks: def.hooks && typeof def.hooks === 'object' ? def.hooks : {},
     api: def.api && typeof def.api === 'object' ? def.api : {},
+    // 参数声明：api 方法名 → 参数 schema（形状同 core/agent/protocol.js 的 paramSchema）。
+    // callApi 用它校验界面传来的参数（2026-12-08 审计）；没声明的放行。
+    paramSchema: def.paramSchema && typeof def.paramSchema === 'object' ? def.paramSchema : {},
     // 工具名 → 本包，供 capEnabled 快速判归属
     _toolNames: (Array.isArray(def.tools) ? def.tools : []).map((t) => t.name).filter(Boolean),
   }
@@ -377,7 +380,37 @@ export async function callApi(dataRoot, bundleId, method, ...args) {
   if (!isOn(dataRoot, b.id)) throw new Error(`能力包没开：${b.name}`)
   const fn = b.api[method]
   if (typeof fn !== 'function') throw new Error(`${b.name} 没有这个方法：${method}`)
+  // 2026-12-08 审计（外部审查报告「动态能力调用缺少主进程方法级授权」）：
+  // 上面三道只保证「这个方法确实属于这个包」，不保证**参数**是它收得住的。
+  // 界面是从 preload 的 capCall 过来的，一旦渲染层被注入脚本，等于能带任意参数调任意
+  // 已注册方法（比如给 record() 塞一个巨对象，或给 attachRunner() 传错 projectId）。
+  // 声明了 paramSchema 就校验，没声明就放行 —— 不替包作者猜一份 schema。
+  const spec = b.paramSchema?.[method]
+  // 没传参数就不校验：有些方法「不传 = 切换/返回当前值」（比如 approval.setLevel()），
+  // 把 undefined 当 {} 去校验会把合法的无参调用拦死。
+  if (spec && args[0] !== undefined) {
+    checkArgs(spec, args[0])
+  }
   return fn(...args)
+}
+
+/**
+ * 按声明式 schema 校验参数（与 core/agent/protocol.js 的 schema 形状一致，
+ * 但这里是**校验**而不是「转成给模型看的 JSON Schema」）。
+ *
+ * 只认 protocol.js 里那几种：type / enum / default / items。没写的不校验 ——
+ * 一个 schema 写不全不等于方法不安全，但猜出来校验反而可能把合法调用拦死。
+ */
+function checkArgs(spec, value) {
+  const type = ['string', 'number', 'integer', 'boolean', 'array', 'object'].includes(spec.type) ? spec.type : 'string'
+  const want = type === 'integer' ? Number.isInteger(value) : type === 'number' ? typeof value === 'number' : Array.isArray(value) ? type === 'array' : type === 'object' ? typeof value === 'object' && value !== null && !Array.isArray(value) : type === 'boolean' ? typeof value === 'boolean' : typeof value === 'string'
+  if (!want) throw new Error(`类型应为 ${type}`)
+  if (Array.isArray(spec.enum) && spec.enum.length && !spec.enum.map(String).includes(String(value))) {
+    throw new Error(`必须是其中之一：${spec.enum.join(' / ')}`)
+  }
+  if (type === 'array' && spec.items && typeof spec.items === 'object' && Array.isArray(value)) {
+    for (const v of value) checkArgs(spec.items, v)
+  }
 }
 
 export function bundleOfTool(toolName) {
