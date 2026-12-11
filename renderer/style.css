@@ -928,6 +928,28 @@ input, textarea, select, button, optgroup, option {
   font-size: 12px; line-height: 1; padding: 2px 4px; border-radius: 4px; cursor: pointer;
 }
 .queue-del:hover { color: var(--err); background: var(--err-soft); }
+/* 每条排队消息右边的动作组：立即发送 / 修改 / 撤掉（m43207）。 */
+.queue-acts {
+  flex: none; display: flex; align-items: flex-start; justify-content: flex-end;
+  gap: 2px; flex-wrap: wrap; max-width: 46%;
+}
+.queue-act {
+  border: 0; background: transparent; color: var(--fg-3);
+  font: inherit; font-size: 11px; line-height: 1.2; padding: 3px 5px;
+  border-radius: 4px; cursor: pointer; white-space: nowrap;
+}
+.queue-act:hover { color: var(--accent); background: var(--bg-2); }
+.queue-act:disabled { opacity: .4; cursor: default; }
+/* 修改态：整行变成「输入框 + 保存/取消」，高度跟着内容走。 */
+.queue-item.editing { align-items: stretch; }
+.queue-edit {
+  flex: 1; min-width: 0; width: 100%; resize: vertical;
+  min-height: 46px; max-height: 160px;
+  font: inherit; font-size: 12px; line-height: 1.6;
+  padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg);
+}
+.queue-edit:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-line); }
 /* 正在发出去的那条：淡一点，别让人以为还排着 */
 .queue-item.sending { opacity: .55; }
 
@@ -7475,7 +7497,13 @@ label[id$="-key-row"] { display: block; }
 }
 .compact-more:hover { color: var(--fg); border-color: var(--accent-line); }
 .compact-more:disabled { opacity: .6; cursor: default; }
-/* 展开后先列当时的对话与动作（m41136），摘要单独收尾。 */
+/* 存档里原文已被保留上限清掉时，明说「只剩摘要」，不给一个点了也没用的按钮。 */
+.compact-more-note {
+  margin: 8px 0 2px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  opacity: .8;
+}
 .compact-rows { display: flex; flex-direction: column; gap: 3px; }
 .compact-sum-sep {
   margin: 10px 0 4px;

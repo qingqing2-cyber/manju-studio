@@ -179,6 +179,32 @@ test('清单：只显示没做完的，最多三条，多的折成「还有 N �
   m.dispose()
 })
 
+test('清单全部做完 → 自动清空，不把一列 ☑ 一直挂在侧栏', async () => {
+  const root = store.dataRoot()
+  capIndex.setEnabled(root, 'tool-todo', true)
+  const p = store.createProject({ title: '清单清空用例', mode: 'novel' })
+  const todo = registry.getBundle('tool-todo')
+  const run = (args) => todo.tools.find((t) => t.name === 'dsh_todo_write').run({ projectId: p.id }, args)
+  await run({ action: 'set', items: ['补角色卡', '补设定条目', '补资料库'] })
+  for (const id of ['t1', 't2', 't3']) await run({ action: 'update', id, state: 'done' })
+
+  const dom = makeDom()
+  const api = makeApi(dom)
+  const box = dom.mount('cap-side')
+  const m = capSide.mountCapSide({
+    api,
+    el: dom.el,
+    toast: () => {},
+    root: box,
+    projectId: () => p.id,
+    project: () => store.readProject(p.id),
+  })
+  await settle()
+  assert.match(dom.text(box), /清单是空的/, '全部做完后不该再显示那几条已完成')
+  assert.deepEqual(todo.api.read(p.id), [], '盘上也要真的清掉，不只是界面不画')
+  m.dispose()
+})
+
 test('下一步建议：最多三条，点一下填进输入框而不是直接发', async () => {
   const root = store.dataRoot()
   capIndex.setEnabled(root, 'recommendations', true)

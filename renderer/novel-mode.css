@@ -1,4 +1,4 @@
-﻿/* 小说模式 —— 只写这一屏独有的东西。
+/* 小说模式 —— 只写这一屏独有的东西。
  *
  * 原则：
  *   · 颜色一律用 style.css 里的变量，深色模式自动跟随，不在这里写死色值；
@@ -1728,6 +1728,13 @@ body.nm-body { font-family: var(--novel-ui-font, var(--font-ui)); }
 }
 .compact-more:hover { color: var(--fg); border-color: var(--accent-line); }
 .compact-more:disabled { opacity: .6; cursor: default; }
+/* 存档里原文已被保留上限清掉时，明说「只剩摘要」，不给一个点了也没用的按钮。 */
+.compact-more-note {
+  margin: 8px 0 2px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  opacity: .8;
+}
 /* 展开后先列当时的对话与动作（m41136），摘要单独收尾。 */
 .compact-rows { display: flex; flex-direction: column; gap: 3px; }
 .compact-sum-sep {

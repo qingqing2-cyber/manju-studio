@@ -26,12 +26,13 @@ import { existsSync as fsSyncExists, readdirSync as fsReaddirSync,
 import { get as httpGet } from 'node:http'
 import { connect as netConnect } from 'node:net'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { format as formatLog } from 'node:util'
 
 import * as store from './core/store.js'
 import * as updater from './core/main-updater.js'
 import { withLocalService as runLocalService, LOCAL_SERVICE_CHANNELS } from './core/main-local-service.js'
 import { installFileHandlers, safeName } from './core/main-files.js'
-import { installSettingsHandlers, mcpSync, mcpPort, mcpStop, applyNetProxy } from './core/main-settings.js'
+import { installSettingsHandlers, mcpSync, mcpPort, mcpStop, applyNetProxy, bindSessionWindow } from './core/main-settings.js'
 import { redactAll } from './core/redact.js'
 import * as cards from './core/cards.js'
 import * as modes from './core/modes.js'
@@ -131,6 +132,41 @@ import { friendly } from './core/errors.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const isDev = !app.isPackaged
+
+/**
+ * 打包版没有控制台，但 Node 的 console 仍然默认往 stdout/stderr 的管道里写。
+ * 用快捷方式/安装器拉起 exe 时那条管道可能是坏的：一次 console.error 就触发
+ * EPIPE: broken pipe, write；uncaughtException 里又 console.error，递归 3048 次，
+ * 最后进程自己退出。日志实证：%APPDATA%/许愿台/crash.log 在 2026-12-08 15:10:26
+ * 一秒内写了 3048 条同一条 EPIPE。
+ * 打包版统一写 manju.log；开发版保留控制台，但吞掉管道 EPIPE，不让它冒成未捕获异常。
+ */
+function installSafeConsole() {
+  const onPipeError = (e) => {
+    if (String(e?.code || '') !== 'EPIPE') writeCrash('stdio-error', e)
+  }
+  try { process.stdout?.on('error', onPipeError) } catch { /* 没有 stdout */ }
+  try { process.stderr?.on('error', onPipeError) } catch { /* 没有 stderr */ }
+  if (isDev) return
+  try {
+    const file = path.join(store.homeRoot(), 'manju.log')
+    try {
+      if (fsSyncExists(file) && fsSyncStatSync(file).size > 5 * 1024 * 1024) {
+        try { fsSyncUnlinkSync(`${file}.1`) } catch { /* 还没有 */ }
+        fsSyncRenameSync(file, `${file}.1`)
+      }
+    } catch { /* 轮转失败不影响写当前日志 */ }
+    for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+      console[level] = (...args) => {
+        try {
+          const line = args.map((a) => typeof a === 'string' ? a : formatLog(a)).join(' ')
+          fsSyncAppendFileSync(file, `${new Date().toISOString()} [${level}] ${line}\n`, 'utf8')
+        } catch { /* 日志磁盘满也不能把软件带崩 */ }
+      }
+    }
+  } catch { /* 装不上就继续用原 console */ }
+}
+installSafeConsole()
 
 // 验收/排查用：只在本机开发时通过环境变量打开远程调试端口，打包后不生效。
 if (isDev && process.env.MANJU_CDP_PORT) {
@@ -673,15 +709,60 @@ function writeCrash(kind, err) {
   }
 }
 
+function writeLifecycle(kind, detail = '') {
+  try {
+    const file = path.join(store.homeRoot(), 'lifecycle.log')
+    fsSyncMkdirSync(path.dirname(file), { recursive: true })
+    try {
+      if (fsSyncExists(file) && fsSyncStatSync(file).size > 2 * 1024 * 1024) {
+        try { fsSyncUnlinkSync(`${file}.1`) } catch { /* 还没有 */ }
+        fsSyncRenameSync(file, `${file}.1`)
+      }
+    } catch { /* 轮转失败不影响当前记录 */ }
+    const wins = (() => {
+      try { return BrowserWindow.getAllWindows().map((w) => ({ id: w.id, title: w.getTitle(), destroyed: w.isDestroyed() })) } catch { return [] }
+    })()
+    const line = {
+      at: new Date().toISOString(), pid: process.pid, ppid: process.ppid,
+      kind, detail, windows: wins,
+      rss: process.memoryUsage?.().rss,
+    }
+    fsSyncAppendFileSync(file, `${JSON.stringify(line)}\n`, 'utf8')
+  } catch { /* 日志失败不能影响软件 */ }
+}
+
 process.on('uncaughtException', (err) => {
+  writeLifecycle('uncaughtException', err?.stack || String(err))
   console.error('[main] uncaughtException', err)
   writeCrash('uncaughtException', err)
 })
 
 process.on('unhandledRejection', (reason) => {
+  writeLifecycle('unhandledRejection', reason?.stack || String(reason))
   console.error('[main] unhandledRejection', reason)
   writeCrash('unhandledRejection', reason)
 })
+
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
+  try { process.on(sig, () => writeLifecycle('signal', sig)) } catch { /* 某些信号在 Windows 上不可用 */ }
+}
+process.on('exit', (code) => writeLifecycle('process-exit', `code=${code}`))
+app.on('ready', () => writeLifecycle('app-ready'))
+app.on('before-quit', () => writeLifecycle('before-quit'))
+app.on('will-quit', () => writeLifecycle('will-quit'))
+app.on('quit', (_e, exitCode) => writeLifecycle('quit', `exitCode=${exitCode}`))
+app.on('window-all-closed', () => writeLifecycle('window-all-closed'))
+app.on('second-instance', () => writeLifecycle('second-instance'))
+app.on('browser-window-created', (_e, w) => {
+  writeLifecycle('window-created', `id=${w.id} title=${w.getTitle()}`)
+  w.on('close', () => writeLifecycle('window-close', `id=${w.id} title=${w.getTitle()}`))
+  w.on('closed', () => writeLifecycle('window-closed', `id=${w.id}`))
+  w.on('render-process-gone', (_ev, details) => writeLifecycle('window-render-gone', `id=${w.id} ${JSON.stringify(details)}`))
+})
+
+// 心跳：进程被外部杀掉时，最后一条心跳就是死亡时间；正常 app.quit 则前面会有 quit 日志。
+const lifecycleHeartbeat = setInterval(() => writeLifecycle('heartbeat'), 30000)
+lifecycleHeartbeat.unref?.()
 
 // 渲染进程崩了（白屏）时，主进程这边能收到；把原因也记下来。
 app.on('render-process-gone', (_e, _wc, details) => {
@@ -827,6 +908,9 @@ app.whenReady().then(async () => {
   } catch (e) {
     console.warn('[cap] 执行器接线失败（软件继续启动）：', e?.message || e)
   }
+
+  // session 代理要拿窗口引用：把 getWin 绑进 settings 模块（窗口可能被关掉重建，所以绑函数）。
+  bindSessionWindow(() => (win && !win.isDestroyed() ? win : null))
 
   // 代理必须在建窗口之前装：窗口一出来 modelLive.probeModels 就开始打网络了，
   // 那时候再装已经有一批请求直连出去了。
@@ -3259,17 +3343,21 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     runOnce(id, async (signal) =>
       (await getAgent()).agentSkip(id, { signal, pendingId: String(pendingId || ''), onEvent: (o) => agentEmit(id, o) })))
   // 暂停：断掉当前这轮。没在跑就什么都不做（不是错误 —— 按钮点慢了很正常）。
-  handle('flow:agentAbort', async (id) => {
+  handle('flow:agentAbort', async (id, opts) => {
     const ac = agentRuns.get(String(id || ''))
     if (!ac) return { stopped: false, note: '这个项目现在没有在跑的活' }
     ac.abort()
     // 这一轮里如果有出图/出片/配音的调用，也一起断（用户 2026-12-07：点暂停就要当场停）。
     // 只断这个项目的：另一个模式的 Agent 还在跑（用户 m39805）。
     abortRunning(id)
-    try {
-      agentEmit(id, { type: 'aborted', text: '已暂停', at: Date.now() })
-    } catch {
-      /* 窗口没了 */
+    // 队列里的「立即发送」也会走这里，但它不是用户按暂停：
+    // silent=true 时不推 aborted 事件，免得对话里多出一张「人按了暂停」的卡。
+    if (!opts?.silent) {
+      try {
+        agentEmit(id, { type: 'aborted', text: '已暂停', at: Date.now() })
+      } catch {
+        /* 窗口没了 */
+      }
     }
     return { stopped: true }
   })
@@ -3503,15 +3591,17 @@ handle('flow:clearChat', async (id) => flow.clearChat(id))
     runEditorOnce(id, async (signal) => (await getEditor()).editorApprove(id, { signal, onEvent: (o) => emitEditor(id, o) })))
   handle('edit:editorSkip', async (id) =>
     runEditorOnce(id, async (signal) => (await getEditor()).editorSkip(id, { signal, onEvent: (o) => emitEditor(id, o) })))
-  handle('edit:editorAbort', async (id) => {
+  handle('edit:editorAbort', async (id, opts) => {
     if (!busyAbort || !busy) return { stopped: false, note: '现在没有在跑的活' }
     busyAbort.abort()
     // 只断这个项目的生成任务（另一个模式可能正跑着出图，用户 m39805）
     abortRunning(id)
-    try {
-      emitEditor(id, { type: 'aborted', text: '已暂停', at: Date.now() })
-    } catch {
-      /* 窗口没了 */
+    if (!opts?.silent) {
+      try {
+        emitEditor(id, { type: 'aborted', text: '已暂停', at: Date.now() })
+      } catch {
+        /* 窗口没了 */
+      }
     }
     return { stopped: true }
   })

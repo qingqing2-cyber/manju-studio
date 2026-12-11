@@ -220,6 +220,71 @@ export function withLane(lane, fn) {
 
 const laneOf = () => String(laneStore.getStore() || '')
 
+/**
+ * 把压缩存档里的摘要块还原成对话里的「折叠卡」。
+ *
+ * 2026-12-10 用户 m42895：对话里看不到最开始的历史。查下来不是存档丢了 ——
+ * `.agent-compact.json` 里有 83 块、原文也都在；是 `saveAgentStateNow` 每轮只留
+ * 最后 240 条，把位于 history 开头的 compact 摘要头一起截掉了，界面失去了入口。
+ *
+ * 这里只补回摘要头，不把原文塞回 history（原文留在存档，点卡片时再取）。
+ * 老摘要头标记 wireSkip：界面要看全部，模型只拿最新一份摘要 + 最近对话，
+ * 不能把 83 份摘要全发上去把上下文再次撑爆。
+ */
+function compactHeadOf(b) {
+  const items = Number(b?.items) || (Array.isArray(b?.original) ? b.original.length : 0)
+  const note = b?.originalDropped
+    ? '原文已超出保留上限，只剩摘要'
+    : `原文可用 context_expand({id:"${b?.id || ''}"}) 调回来`
+  return {
+    role: 'compact',
+    blockId: b?.id || '',
+    foldFrom: b?.foldFrom || '',
+    foldTo: b?.foldTo || '',
+    folded: `${items} 条`,
+    items,
+    text: `（前面 ${items} 条历史已压缩成摘要，${note}）\n${b?.summary || ''}`,
+    at: Number(b?.at) || 0,
+    originalDropped: Boolean(b?.originalDropped),
+  }
+}
+
+function withCompactHeads(projectId, history) {
+  const list = Array.isArray(history) ? history : []
+  let archived = []
+  try { archived = compact.blocks(projectId) } catch { /* 存档坏了不拦 Agent */ }
+  if (!archived.length) return list
+
+  const byId = new Map()
+  for (const m of list) {
+    if (m?.role === 'compact' && m.blockId) byId.set(m.blockId, m)
+  }
+  for (const b of archived) {
+    if (!b?.id) continue
+    const old = byId.get(b.id)
+    // 存档里的 originalDropped / summary 是权威的：老 history 里的摘要头可能还写着
+    // 「原文可用 context_expand 调回来」，但原文其实已经被旧的 40 块上限清掉了。
+    byId.set(b.id, old ? { ...compactHeadOf(b), ref: old.ref || '', wireSkip: old.wireSkip } : compactHeadOf(b))
+  }
+  const heads = [...byId.values()].sort((a, b) => Number(a.at || 0) - Number(b.at || 0))
+  if (heads.length > 1) {
+    for (let i = 0; i < heads.length - 1; i += 1) heads[i] = { ...heads[i], wireSkip: true }
+    heads[heads.length - 1] = { ...heads[heads.length - 1], wireSkip: false }
+  }
+  const rest = list.filter((m) => m?.role !== 'compact')
+  return [...heads, ...rest]
+}
+
+/** bili 在场时把完整历史交给它压；不在场时才在本地压到 85%，给消息头留余量。 */
+function wireBudgetFor(llm, delegated) {
+  if (delegated) return WIRE_HARD_CHARS
+  return Math.min(budgetChars(llm), WIRE_HARD_CHARS)
+}
+function localCompactBudgetFor(llm, delegated) {
+  const wire = wireBudgetFor(llm, delegated)
+  return Math.max(20000, Math.floor(wire * 0.85))
+}
+
 export async function readAgentState(projectId) {
   const p = await readProject(projectId)
   const lane = laneOf()
@@ -234,7 +299,7 @@ export async function readAgentState(projectId) {
       draftTarget: p.agent?.draftTarget === 'candidate' ? 'candidate' : 'commit',
     }
   }
-  return { ...EMPTY, ...(p.agent ?? {}) }
+  return { ...EMPTY, ...(p.agent ?? {}), history: withCompactHeads(projectId, p.agent?.history ?? []) }
 }
 
 /** 每条消息一个稳定 ref（m00012）：折叠区间、界面定位都靠它，写盘前统一补。 */
@@ -322,9 +387,13 @@ async function saveAgentStateNow(projectId, state) {
     await writeProject(p)
     return lanes[lane]
   }
+  const hist = Array.isArray(state.history) ? state.history : []
+  // 摘要头是「历史存档」的入口，不能被 240 条尾巴截掉；原文仍留在 .agent-compact.json。
+  const heads = hist.filter((m) => m?.role === 'compact')
+  const rest = hist.filter((m) => m?.role !== 'compact')
   p.agent = {
     ...state,
-    history: (state.history ?? []).slice(-HISTORY_KEEP),
+    history: [...heads, ...rest.slice(-HISTORY_KEEP)],
     updatedAt: Date.now(),
   }
   await writeProject(p)
@@ -366,8 +435,12 @@ export async function agentState(projectId) {
     progressText: prog ? progressTextForStatus(prog) : '',
     limits,
     history: (st.history ?? []).map((m) => ({
-      role: m.role, text: m.text ?? '', at: m.at, tool: m.tool ?? '',
+      role: m.role, text: m.text ?? '', feed: m.feed ?? '', at: m.at, tool: m.tool ?? '',
       kind: m.kind ?? '', ok: m.ok, media: m.media ?? null,
+      // 压缩卡要用：blockId 取存档，foldFrom/foldTo 显示折叠区间，wireSkip 决定发不发。
+      blockId: m.blockId ?? '', foldFrom: m.foldFrom ?? '', foldTo: m.foldTo ?? '',
+      folded: m.folded ?? '', items: m.items ?? 0, wireSkip: Boolean(m.wireSkip), ref: m.ref ?? '',
+      originalDropped: Boolean(m.originalDropped),
       // 界面上「点开看这一步」要用的三样：它为什么这么做、做了什么、干的是不是同一件事
       thought: m.thought ?? '', args: m.args ?? null, key: m.key ?? '',
       // 它当时给过的选项。重开界面时照着画按钮，不用模型再说一遍。
@@ -771,7 +844,7 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
         // 末尾多一串 placeholder_ignore 键）。旧代码把这种当成「它回了一句话」
         // 直接收工 —— 用户看到的就是 Agent 莫名其妙停在一个奇怪的 JSON 上。
         // 这种要打回去让它重说，最多三次。
-        const looksLikeAction = /"tool"\s*:|"thought"\s*:|"args"\s*:/.test(raw)
+        const looksLikeAction = looksLikeActionText(raw)
         if (looksLikeAction && badJson < 3) {
           badJson += 1
           const st2 = await readAgentState(projectId)
@@ -789,14 +862,8 @@ async function runOneLoop(projectId, { providerId, onEvent, signal, limits, roun
         const st2 = await readAgentState(projectId)
         // 2026-12-09（用户 m41468 截图：气泡里直接是一段 {"thought":"…"} 原文）：
         // 重说三次仍是坏 JSON 时，别把原始 JSON 甩给人看 —— 那不是「它说的话」。
-        // 能抠出 thought 就只显示想法，抠不出就给一句人话，原文只留在历史里。
-        let shown = clipText(raw, 1200)
-        if (looksLikeAction) {
-          const th = /"thought"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw)
-          shown = th
-            ? `（它这一步没给出能执行的动作，只写了想法）${clipText(th[1].replace(/\\n/g, ' '), 400)}`
-            : '（它这一步没给出能执行的动作。我让它接着说清楚下一步；你也可以直接告诉它做什么。）'
-        }
+        // 能抠出 thought 就只显示想法，抠不出就给一句人话，原文只留在日志里。
+        const shown = badActionReplyText(raw)
         st2.history.push({ role: 'assistant', text: shown, at: Date.now() })
         await saveAgentState(projectId, st2)
         onEvent?.({ type: 'reply', text: shown })
@@ -1384,7 +1451,7 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
   // 平时仍由 bili 按它自己的规则折叠。既有保底，也不抢 bili 的活。
   try {
     const cr = await compact.maybeCompact(projectId, st.history ?? [], {
-      budget: delegated ? budgetChars(llm) * 2 : budgetChars(llm),
+      budget: delegated ? localCompactBudgetFor(llm, true) * 2 : localCompactBudgetFor(llm, false),
       growth: delegated ? growthChars(llm) * 3 : growthChars(llm),
       llm,
       signal,
@@ -1429,12 +1496,11 @@ async function askModel(projectId, st, providerId, signal, capNote = '', onEvent
   // 永远 `Total compressible content too small`，压缩一次都没发生。
   // 逐条发之后同样的 16 轮能出 2 个区间、net 省 2.8 万 token。
   //
-  // 体积：**整份历史都发**（2026-12-08，m37917）。上限交给 compact 摘要和窗口预算，
-  // 这里只在超过 WIRE_HARD_CHARS 这条极端线时才从最早的开始截 —— 那部分本该已经被摘要替代。
-  // 预算按模型窗口算（context-window.js 已封顶 6 万字符）。
-  // 以前这里用 Math.max(..., WIRE_HARD_CHARS/2) 兜底到 12 万字符 —— 小窗口模型
-  // 会收到远超它上下文的历史，直接 400。WIRE_HARD_CHARS 只当绝对上限。
-  const wire = buildWireMessages(st.history ?? [], { budget: Math.min(budgetChars(llm), WIRE_HARD_CHARS) })
+  // 体积：bili 在场时把完整历史交给它压，这里只守 WIRE_HARD_CHARS 极端上限；
+  // bili 不在场时本地先压到 85%，wire 再用模型预算，给消息头留余量。
+  // 以前两边都用同一个 6 万预算，正文刚好卡线时消息头会把两条旧历史挤出去，
+  // 于是出现「有 2 条放不进上下文」—— bili 根本没看到那两条，也就无从压缩。
+  const wire = buildWireMessages(st.history ?? [], { budget: wireBudgetFor(llm, delegated) })
 
   // 真正发出去的条数 vs 本可以发的条数：差额就是这一轮被裁掉的历史。
   // 只在真裁了的时候报，且同样的数字不重复报（每步都会走这里）。
@@ -1787,6 +1853,45 @@ const JUDGE_RULES = `【怎么拿主意】
    不要为稳妥堆一串；后者换角度、换关键词、读原始出处，并说清哪条证据支持哪个结论。
    一条路走不通就换一条，别重复同一个动作。`
 
+/**
+ * 判断一段输出像不像「工具调用 JSON」。
+ *
+ * 2026-12-10（用户 m43744 截图）：模型吐出单引号键的坏 JSON
+ * `{"thought':'…','tool':'read_doc_entry',…}`，旧正则只认双引号，
+ * 没识别成坏动作，整段原文被当成人话存进 history、铺进对话框。
+ * 这里同时认单/双引号，并且允许 ```json 围栏。
+ */
+export function looksLikeActionText(text) {
+  let s = String(text ?? '').trim()
+  const fence = s.match(/^```(?:json)?\s*([\s\S]*?)```$/i)
+  if (fence) s = fence[1].trim()
+  if (!s.startsWith('{')) return false
+  return /["']?(?:thought|tool|args)["']?\s*:/.test(s)
+}
+
+/**
+ * 坏动作给人看的那一句话：只保留抠得出来的 thought，绝不把原文甩进气泡。
+ * 抠不出就让人话收尾，原文只进 console 日志。
+ */
+export function badActionReplyText(text) {
+  const raw = String(text ?? '')
+  if (!looksLikeActionText(raw)) return clipText(raw, 1200)
+  let s = raw.trim()
+  const fence = s.match(/^```(?:json)?\s*([\s\S]*?)```$/i)
+  if (fence) s = fence[1].trim()
+  const m = /["']thought["']\s*:\s*["']((?:[^"'\\]|\\.)*)["']/.exec(s)
+  if (!m) return '（它这一步没给出能执行的动作。我让它接着说清楚下一步；你也可以直接告诉它做什么。）'
+  const th = m[1]
+    .replace(/\\n/g, ' ')
+    .replace(/\\r/g, ' ')
+    .replace(/\\t/g, ' ')
+    .replace(/\\"/g, '"')
+    .replace(/\\'/g, "'")
+    .replace(/\\\\/g, '\\')
+    .trim()
+  return `（它这一步没给出能执行的动作，只写了想法）${clipText(th, 400)}`
+}
+
 /** 解析统一走 continuation.parseAgentAction()：兼容围栏 JSON、progress、set_progress。 */
 function parseAction(text) {
   return parseAgentAction(text)
@@ -1844,4 +1949,8 @@ export function attachCapRunners() {
 
 // 只给测试用：把 history 渲染成真正发给模型的消息（DSH 对齐后一条都不截断）。
 export const buildWireMessagesForTest = buildWireMessages
+export const withCompactHeadsForTest = withCompactHeads
+export const wireBudgetForTest = wireBudgetFor
+export const localCompactBudgetForTest = localCompactBudgetFor
+export const saveAgentStateForTest = saveAgentState
 

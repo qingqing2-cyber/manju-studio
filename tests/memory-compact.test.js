@@ -157,9 +157,9 @@ test('压缩：块数超上限时旧块降级留摘要，而不是整块丢掉',
   try {
     const proj = 'p-cap'
     fs.mkdirSync(path.join(home, 'projects', proj), { recursive: true })
-    // 直接塞 45 个带原文的块，模拟「压了 45 次」
+    // 直接塞 170 个带原文的块，模拟「压了 170 次」（2026-12-10 上限从 40 放宽到 160）
     const blocks = []
-    for (let i = 0; i < 45; i++) {
+    for (let i = 0; i < 170; i++) {
       blocks.push({
         id: `c${i}`,
         at: i,

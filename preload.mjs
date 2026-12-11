@@ -439,7 +439,7 @@ const api = {
   agentSkip: (id, pendingId) => call('flow:agentSkip', id, pendingId || ''),
   // 暂停 / 现在忙不忙。名字叫 abort 是因为底下就是 AbortController：
   // 掐的是「正在等的那次模型请求」，不是把已经做完的事撤回去。
-  agentAbort: (id) => call('flow:agentAbort', id),
+  agentAbort: (id, opts) => call('flow:agentAbort', id, opts),
   agentBusy: () => call('flow:agentBusy'),
   agentSetMode: (id, mode) => call('flow:agentSetMode', id, mode),
   agentSetDraftTarget: (id, v) => call('flow:agentSetDraftTarget', id, v),
@@ -500,7 +500,7 @@ const api = {
   editorSend: (id, text) => call('edit:editorSend', id, text),
   editorApprove: (id) => call('edit:editorApprove', id),
   editorSkip: (id) => call('edit:editorSkip', id),
-  editorAbort: (id) => call('edit:editorAbort', id),
+  editorAbort: (id, opts) => call('edit:editorAbort', id, opts),
   editorBusy: () => call('edit:editorBusy'),
   editorSetMode: (id, mode) => call('edit:editorSetMode', id, mode),
   editorSetChapter: (id, chapterId) => call('edit:editorSetChapter', id, chapterId),

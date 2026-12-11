@@ -19,6 +19,7 @@ import { mountBoard } from './board.js'
 import { createMarketView } from './market-ui.js'
 import { HOTKEY_DEFAULTS, resolveBindings } from './hotkeys.js'
 import { renderRich } from './rich.js'
+import { sanitizeAssistantText } from './safe-text.js'
 import { bindMemoryCat } from './memory-ui.js'
 import { bindBillionCat } from './billion-ui.js'
 import { bindCapabilityCat } from './capability-ui.js'
@@ -2044,14 +2045,53 @@ function queueRender() {
   if (!mine.length) {
     boxEl.hidden = true
     list.innerHTML = ''
+    count.textContent = '0 条排队消息'
     return
   }
   boxEl.hidden = false
   count.textContent = `${mine.length} 条排队消息${agentBusy ? '（这一轮跑完就发）' : ''}`
   list.innerHTML = ''
   for (const q of mine) {
-    const row = el('div', `queue-item${q.sending ? ' sending' : ''}`)
+    const row = el('div', `queue-item${q.sending ? ' sending' : ''}${q.editing ? ' editing' : ''}`)
+    if (q.editing) {
+      const ta = el('textarea', 'queue-edit')
+      ta.value = String(q.draft ?? q.text ?? '')
+      ta.rows = Math.min(6, Math.max(2, Math.ceil(ta.value.length / 42)))
+      ta.oninput = () => { q.draft = ta.value }
+      ta.onkeydown = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); queueEditCancel(q) }
+        else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); queueEditSave(q) }
+      }
+      row.appendChild(ta)
+      const acts = el('div', 'queue-acts')
+      const save = el('button', 'queue-act', '保存')
+      save.title = '保存修改（Ctrl+Enter）'
+      save.onclick = (e) => { e.stopPropagation(); queueEditSave(q) }
+      const cancel = el('button', 'queue-act', '取消')
+      cancel.title = '不改了（Esc）'
+      cancel.onclick = (e) => { e.stopPropagation(); queueEditCancel(q) }
+      acts.append(save, cancel)
+      row.appendChild(acts)
+      list.appendChild(row)
+      setTimeout(() => {
+        try { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length) } catch { /* 面板可能已重画 */ }
+      }, 0)
+      continue
+    }
     row.appendChild(el('span', null, q.text))
+    const acts = el('div', 'queue-acts')
+    const now = el('button', 'queue-act', '立即发送')
+    now.title = '打断当前这一轮，马上发这条'
+    now.disabled = Boolean(q.sending)
+    now.onclick = (e) => { e.stopPropagation(); void queueSendNow(q) }
+    const edit = el('button', 'queue-act', '修改')
+    edit.title = '改完再发'
+    edit.onclick = (e) => {
+      e.stopPropagation()
+      q.editing = true
+      q.draft = q.text
+      queueRender()
+    }
     const del = el('button', 'queue-del', '✕')
     del.title = '撤掉这条，不发出去'
     del.onclick = (e) => {
@@ -2060,8 +2100,99 @@ function queueRender() {
       if (at >= 0) AGENT_QUEUE.splice(at, 1)
       queueRender()
     }
-    row.appendChild(del)
+    acts.append(now, edit, del)
+    row.appendChild(acts)
     list.appendChild(row)
+  }
+}
+
+function queueEditSave(q) {
+  const t = String(q.draft ?? '').trim()
+  if (!t) return toast('这条不能是空的', 'error')
+  q.text = t
+  q.editing = false
+  delete q.draft
+  queueRender()
+}
+
+function queueEditCancel(q) {
+  q.editing = false
+  delete q.draft
+  queueRender()
+}
+
+/** `flow:agentBusy` / `edit:editorBusy` 回的是 `{ busy: true }`，不是布尔值。 */
+function agentBusyOf(r) {
+  const d = r && typeof r === 'object' && Object.prototype.hasOwnProperty.call(r, 'ok') ? r.data : r
+  if (d && typeof d === 'object') return Boolean(d.busy)
+  return Boolean(d)
+}
+
+/**
+ * 用户气泡是不是已经在屏幕上了。
+ * abort / refreshAfterRun 重画可能把乐观气泡擦掉，发之前补一次，避免重复。
+ */
+function userEchoExists(text) {
+  const box = $('#messages')
+  if (!box) return false
+  const last = [...box.querySelectorAll('.bubble.user')].pop()
+  return Boolean(last && last.textContent.trim() === String(text || '').trim())
+}
+
+function ensureUserEcho(text) {
+  if (!userEchoExists(text)) appendMessage('user', text)
+}
+
+/**
+ * 立即发送：从队列里拿出来，当场铺成用户气泡并直接发。
+ * 不再「先 pause 再发」——abort 走 silent，不往对话里塞「人按了暂停」；
+ * 这条已经出队，发完不会还挂在「1 条排队消息」里。
+ */
+async function queueSendNow(q) {
+  const at = AGENT_QUEUE.indexOf(q)
+  if (at < 0 || q.sending) return
+  AGENT_QUEUE.splice(at, 1)
+  q.editing = false
+  delete q.draft
+  q.sending = true
+  appendMessage('user', q.text)
+  queueRender()
+  let busy = agentBusy
+  if (!busy) {
+    try {
+      busy = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy()))
+    } catch { /* 问不到就按本地状态 */ }
+  }
+  if (busy) {
+    toast('打断当前这一轮，马上发…')
+    try {
+      const a = apiFor()
+      await (a.abort ? a.abort(state.project?.id, { silent: true }) : Promise.resolve({ ok: true }))
+    } catch (e) {
+      toast(String(e?.message || e), 'error')
+    }
+    // 等主进程真的空闲：abort 只是「请求停了」，工具收尾还要一会儿。
+    for (let i = 0; i < 50; i += 1) {
+      let b = false
+      try {
+        b = agentBusyOf(await (isEditor() ? api.editorBusy() : api.agentBusy()))
+      } catch { /* 问不到就继续等本地 pump */ }
+      if (!b) break
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    agentBusy = false
+    setAgentStatus('待命', false)
+    queueRender()
+    for (let i = 0; i < 80 && queuePumping; i += 1) await new Promise((r) => setTimeout(r, 100))
+  }
+  // abort / 重画可能把刚才那条乐观气泡擦掉；发之前补一次。
+  ensureUserEcho(q.text)
+  const ok = await sendNow(q.text, false)
+  if (!ok) {
+    q.sending = false
+    const first = AGENT_QUEUE.findIndex((x) => x.who === q.who)
+    AGENT_QUEUE.splice(first < 0 ? AGENT_QUEUE.length : first, 0, q)
+    queueRender()
   }
 }
 
@@ -2090,14 +2221,18 @@ async function queuePump() {
       if (ag?.pending) break
       const at = AGENT_QUEUE.findIndex((q) => q.who === state.who)
       if (at < 0) break
-      const item = AGENT_QUEUE[at]
+      // 先出队再发：sendNow 会等到这一轮跑完，期间留在队列里会显示成「还在排队」，
+      // 而 Agent 其实已经在处理它了。
+      const [item] = AGENT_QUEUE.splice(at, 1)
+      if (!item) break
       item.sending = true
       queueRender()
-      // 出队之前先发：发送过程中抛错也不至于把这条话弄丢
       const ok = await sendNow(item.text)
-      if (ok) AGENT_QUEUE.splice(AGENT_QUEUE.indexOf(item), 1)
-      else {
+      if (!ok) {
+        // 发失败就放回原位，别悄悄吞掉用户的话
         item.sending = false
+        AGENT_QUEUE.splice(at, 0, item)
+        queueRender()
         break
       }
       queueRender()
@@ -2211,6 +2346,10 @@ function appendCompactRow(box, m) {
 /** 存档按钮：更早那几轮的原文不在 history 里，去 .agent-compact.json 取回来。 */
 function compactMoreButton(body, rows, it, projectId) {
   if (!it.blockId || it.originalsInline) return
+  if (it.originalDropped) {
+    body.appendChild(el('div', 'compact-more-note', '原文已超出保留上限，只剩上面的摘要'))
+    return
+  }
   const more = el('button', 'compact-more', '看更早的原文（存档）')
   more.onclick = async () => {
     more.disabled = true
@@ -2248,9 +2387,10 @@ function compactCard(it) {
   // 取三者最大，别让标题说 27 条、点开却有一百多条（2026-12-09 m41136 顺手修）。
   const total = Math.max(Number(it.items) || 0, mm ? Number(mm[1]) : 0, n) || 0
   // 有折叠区间就按区间说话（对齐 DSH 的 m00150–m00220）
+  const hint = n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : it.originalDropped ? ' · 只剩摘要' : it.blockId ? ' · 点开看原文' : ''
   s.textContent = it.foldFrom && it.foldTo
-    ? `【折叠】${it.foldFrom}–${it.foldTo}（${total} 条）${n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : ''}`
-    : `前面 ${total} 条历史已压缩成摘要${n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : ''}`
+    ? `【折叠】${it.foldFrom}–${it.foldTo}（${total} 条）${hint}`
+    : `前面 ${total} 条历史已压缩成摘要${hint}`
   d.appendChild(s)
   // 展开后先看到的是**当时的对话与动作**，摘要放最后（用户 m41136：点开只想看之前聊了什么）。
   const body = el('div', 'compact-body')
@@ -2655,11 +2795,12 @@ function bubble(role, text, thought, options, used = false) {
   const body = el('div', 'bubble-text')
   // 助手说的是 Markdown（**重点**、- 并列、### 小标题），排一下才读得下去；
   // 用户自己打的字原样显示 —— 他不一定按 Markdown 说话，替他排反而会改掉他想表达的
-  if (role === 'assistant') body.appendChild(renderRich(text))
-  else body.textContent = String(text ?? '')
+  const shown = role === 'assistant' ? sanitizeAssistantText(text) : String(text ?? '')
+  if (role === 'assistant') body.appendChild(renderRich(shown))
+  else body.textContent = shown
   b.appendChild(body)
-  const t = String(thought || '').trim()
-  if (role === 'assistant' && t && t !== String(text || '').trim()) {
+  const t = role === 'assistant' ? sanitizeAssistantText(thought).trim() : String(thought || '').trim()
+  if (role === 'assistant' && t && t !== shown.trim()) {
     const line = el('div', 'bubble-thought')
     line.appendChild(el('span', 'bubble-thought-t', '它的想法：'))
     line.appendChild(el('span', null, t))
@@ -2733,8 +2874,19 @@ async function loadAgentTools() {
   agentToolsLoaded = true
   try {
     const r = await api.agentState(state.project.id)
-    if (r.ok && Array.isArray(r.data?.tools)) {
-      TOOL_LABEL = Object.fromEntries(r.data.tools.map((t) => [t.name, t.label || t.name]))
+    if (r.ok && r.data) {
+      // 历史存档：主进程会把 .agent-compact.json 里的摘要头补回 history。
+      // 打开项目时用的是 project.json 的原始 history（没有这些头），这里合并一次。
+      if (Array.isArray(r.data.history) && state.project) {
+        state.project.agent = {
+          ...(state.project.agent || {}),
+          history: r.data.history,
+          pending: r.data.pending ?? state.project.agent?.pending ?? null,
+        }
+      }
+      if (Array.isArray(r.data.tools)) {
+        TOOL_LABEL = Object.fromEntries(r.data.tools.map((t) => [t.name, t.label || t.name]))
+      }
       if (state.project?.agent?.history?.length) renderMessages()
     }
   } catch {
@@ -12579,12 +12731,19 @@ async function send() {
  * 拆出来的原因：排队消息要能复用它（queuePump），而且返回 true/false
  * 让队列知道这条发出去了没有 —— 发失败了就留在队列里，不能悄悄吞掉。
  */
-async function sendNow(text) {
+async function sendNow(text, echo = true) {
+  // 队列里发出来的话也要有用户气泡；直接 submit 的那条已经在外面画过了，
+  // 传 echo=false 避免出现两条一模一样的消息。
+  if (echo) appendMessage('user', text)
+  // 新一句话就是新的一步活：上一段已经做完的清单先收走，
+  // 别让旧任务的 ☑ 一直挂在侧栏上。
+  if (state.project?.id) {
+    try { await api.capCall('tool-todo', 'clearDone', state.project.id) } catch { /* 清单包没开就算了 */ }
+  }
   // 新一轮开始了：上一轮留下的过程标签清掉，从这一轮重新记
   const who = isEditor() ? 'editor' : 'maker'
   AGENT_TRACE_DONE[who].length = 0
   AGENT_TRACE.length = 0
-  appendMessage('user', text)
 
   // 总梗概刚出来、章节卡还没出：这时候说话就是在对梗概提意见，直接改梗概。
   const cur = state.project
@@ -21582,6 +21741,9 @@ window.__manjuTestHooks = {
   queueRender,
   queuePush,
   queuePump,
+  queueSendNow,
+  queueEditSave,
+  queueEditCancel,
   queueOf,
   agentAct,
   lastReply,

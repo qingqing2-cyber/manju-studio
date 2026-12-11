@@ -54,6 +54,8 @@ export function mountCapSide(ctx) {
   let tokOpen = false
   /** 清单卡「已完成」是否摊开（默认收起，点一下展开）。 */
   let doneOpen = false
+  /** 上一次画清单时的内容指纹：清单变了就自动收起「已完成」，别让旧任务摊在那里。 */
+  let doneSig = ''
   let timer = null
 
   const pid = () => (ctx.projectId ? String(ctx.projectId() || '') : '')
@@ -243,6 +245,13 @@ export function mountCapSide(ctx) {
     // null = 读不到（包没开 / 没开项目）→ 不画空壳（用户 2026-12-06：没有的东西别画成「空的」）
     if (!Array.isArray(list)) return null
     const arr = list
+    // 清单内容变了（换了任务、agent 重列、人点了完成）就自动收起「已完成」。
+    // 不这么做的话，doneOpen 是模块级变量，上一份清单摊开的状态会一直带下去。
+    const sig = arr.map((t) => `${t.id}:${t.state}`).join('|')
+    if (sig !== doneSig) {
+      doneSig = sig
+      doneOpen = false
+    }
     const card = el('div', 'cap-side-card cap-side-todo')
     const head = el('div', 'cap-side-head')
     head.appendChild(el('span', 'cap-side-k', '清单'))
@@ -387,7 +396,7 @@ export function mountCapSide(ctx) {
     }
 
     const cur = pid()
-    const [g, rl, sub, td, rec, badge] = await Promise.all([
+    let [g, rl, sub, td, rec, badge] = await Promise.all([
       call('goal', 'current')
         .then(async (v) => {
           if (v && v.objective && cur && !String(v.projectId || '')) {
@@ -404,6 +413,14 @@ export function mountCapSide(ctx) {
       // 用量只算这一本：不传 id 就是全库总量，新项目会显示别的书花掉的数
       call('token-meter', 'badge', cur).catch(() => null),
     ])
+
+    // 全部做完了就把清单收走：旧任务不会一直挂在侧栏上，换任务时也不会
+    // 留一串「☑」占地方。只清 done，不动还没做的。
+    if (cur && Array.isArray(td) && td.length && td.every((t) => t.state === 'done')) {
+      const cleared = await call('tool-todo', 'clearDone', cur).catch(() => null)
+      td = Array.isArray(cleared?.todo) ? cleared.todo : []
+      doneOpen = false
+    }
 
     const nodes = []
     /**

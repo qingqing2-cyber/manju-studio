@@ -170,6 +170,15 @@ registerBundle({
       writeTodo(projectId, next)
       return ok(`${id} → ${next[i].state === 'done' ? '做完了' : '待做'}`, { todo: next, text: render(next) })
     },
+    /** 界面用：清掉所有已完成的条目（全部做完时自动收走，别让旧清单一直挂着）。 */
+    clearDone(projectId) {
+      const list = readTodo(projectId)
+      if (list === null) return bad('项目不存在')
+      const next = list.filter((x) => x.state !== 'done')
+      const removed = list.length - next.length
+      if (removed) writeTodo(projectId, next)
+      return ok(removed ? `清掉 ${removed} 条已完成` : '没有已完成的条目', { todo: next, text: render(next) })
+    },
     /** 界面用：加一条。 */
     add(projectId, text) {
       const list = readTodo(projectId)

@@ -19,7 +19,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import { existsSync as fsSyncExists } from 'node:fs'
-import { app, dialog, shell, nativeTheme } from 'electron'
+import { app, dialog, shell, nativeTheme, BrowserWindow } from 'electron'
 
 import * as store from './store.js'
 import * as memory from './memory.js'
@@ -121,6 +121,25 @@ export function mcpStop() {
   const old = mcpHttp
   mcpHttp = null; mcpHttpPort = 0; mcpHttpProject = ''
   try { return old?.stop() } catch { return null }
+}
+
+let sessionWinRef = null
+/** main.js 启动时把窗口引用绑进来（窗口可能被关掉重建，所以存函数不存对象）。 */
+export function bindSessionWindow(getWin) { sessionWinRef = getWin }
+/** 渲染进程的 session（只管页面里的图片/视频/页面 fetch）。 */
+export function applySessionProxy({ mode, proxy }) {
+  try {
+    const w = sessionWinRef ? sessionWinRef() : null
+    const ses = w && !w.isDestroyed() ? w.webContents.session : null
+    if (!ses) return { ok: false, error: '窗口还没建好' }
+    if (mode === 'custom' && proxy) ses.setProxy({ proxyRules: proxy })
+    else if (mode === 'system') ses.setProxy({ mode: 'system' })
+    else ses.setProxy({ mode: 'direct' })
+    return { ok: true }
+  } catch (e) {
+    console.warn('[manju net] 应用 session 代理失败：', e?.message || e)
+    return { ok: false, error: e?.message || String(e) }
+  }
 }
 
 export function installSettingsHandlers({ handle, getWin, appRoot, assertSafeOpenPath, safeExternalUrl, safeName }) {
@@ -279,6 +298,7 @@ handle('nebula:stop', async (mode) => nebula.nebulaStop(mode || 'drama'))
  * 只开一个：再点就聚焦已有窗口，地址变了（换模式/换端口）才重载。
  */
 let nebulaWindow = null
+const nebulaIcon = path.join(appRoot, 'build', 'icon.png')
 
 function openNebulaWindow(url) {
   if (nebulaWindow && !nebulaWindow.isDestroyed()) {
@@ -294,7 +314,7 @@ function openNebulaWindow(url) {
     minHeight: 600,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#1A1614' : '#FBF6EF',
     title: '记忆星图',
-    ...(fsSyncExists(APP_ICON) ? { icon: APP_ICON } : {}),
+    ...(fsSyncExists(nebulaIcon) ? { icon: nebulaIcon } : {}),
     autoHideMenuBar: true,
     webPreferences: {
       // 星图页面不认我们的 IPC，别给它挂 preload —— 挂了只是多一层没人用的桥。
@@ -1093,21 +1113,6 @@ handle('net:save', async (patch) => {
  *   2. Node 全局 dispatcher —— core/* 的所有 AI / 媒体请求走它
  * 只做第 1 步的话，设置页看着生效了，实际发请求的全是直连（这就是以前的 bug）。
  */
-/** 渲染进程的 session（只管页面里的图片/视频/页面 fetch）。 */
-function applySessionProxy({ mode, proxy }) {
-  try {
-    const w = getWin()
-    const ses = w && !w.isDestroyed() ? w.webContents.session : null
-    if (!ses) return { ok: false, error: '窗口还没建好' }
-    if (mode === 'custom' && proxy) ses.setProxy({ proxyRules: proxy })
-    else if (mode === 'system') ses.setProxy({ mode: 'system' })
-    else ses.setProxy({ mode: 'direct' })
-    return { ok: true }
-  } catch (e) {
-    console.warn('[manju net] 应用 session 代理失败：', e?.message || e)
-    return { ok: false, error: e?.message || String(e) }
-  }
-}
 /** 测试：发一个真实请求，并回报这个地址实际是被代理了还是直连。 */
 handle('net:test', async (patch) => {
   const src = patch && typeof patch === 'object' ? patch : {}

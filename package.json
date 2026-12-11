@@ -1,6 +1,6 @@
 {
   "name": "manju-studio",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "description": "许愿台 - 从小说到短剧的一体化创作台",
   "author": "wishloom",
@@ -17,7 +17,7 @@
   "type": "module",
   "main": "main.js",
   "scripts": {
-    "start": "electron .",
+    "start": "node scripts/dev-launch.mjs",
     "test": "node --import ./tests/loader.mjs --test tests/",
     "mcp": "node mcp-server.mjs",
     "dist": "npm run prepack:check && electron-builder --win portable",

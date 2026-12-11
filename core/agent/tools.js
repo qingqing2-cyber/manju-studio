@@ -1434,7 +1434,7 @@ const NOVEL_TOOLS = [
             group: d.key,
             name: d.name,
             count: list.length,
-            entries: list.map((x) => ({ id: x.id, title: x.title || '（没标题）', chars: String(x.body || '').length })),
+            entries: list.map((x) => ({ id: x.id, title: x.title || '（没标题）', chars: String(x.body || '').length, file: x._file || '' })),
           })
         }
       }
@@ -1444,7 +1444,70 @@ const NOVEL_TOOLS = [
       const lines = boxes.map(
         (b) => `${b.name}（${b.section}/${b.group}）${b.count} 条：${b.entries.map((e) => `${e.id}「${e.title}」${e.chars}字`).join('；') || '（空）'}`,
       )
+      // 2026-12-09（用户 m41832）：Agent 去读 `大纲\卷纲\第一卷.md`，那个目录是空的 ——
+      // 卷纲其实是按卷住在 `第N卷\卷纲\`。这里直接把落点写清楚，省得它按路径瞎猜。
+      lines.push(
+        '（大纲三段不在同一个目录：总纲 大纲/01-总纲.md；卷纲 第N卷/卷纲/…（还没归卷的才在 大纲/卷纲/）；' +
+          '章纲 大纲/章纲/…。要看某一条的正文用 read_doc_entry，别自己拼路径去 read_file。）',
+      )
       return ok(lines.join('\n'), { groups: boxes })
+    },
+  },
+  {
+    name: 'read_doc_entry',
+    kind: 'read',
+    label: '读一条设定/大纲',
+    desc:
+      '读「大纲」或「设定」里某一条的正文（总纲、卷纲、章纲、世界观、势力、地点、物品都能读）。' +
+      '给 id 最稳；也可以给标题（如「第一卷」，模糊匹配）。这是读这些内容的正路 —— ' +
+      '不要用 read_file 去拼路径：卷纲其实在 第N卷/卷纲/ 下，大纲/卷纲/ 只放还没归卷的孤儿条目，拼错就白跑一趟。',
+    params: {
+      section: 'outline 或 settings（不传 = 两边都找）',
+      group: '组键：master/volume/chapter 或 world/faction/place/item（不传 = 这一段所有组）',
+      id: '条目 id（如 VOL882560）',
+      title: '或者给标题（模糊匹配）',
+      maxChars: '最多返回多少字（默认 12000）',
+    },
+    run: async (ctx, a) => {
+      const want = String(a.id || '').trim()
+      const kw = String(a.title || '').trim()
+      if (!want && !kw) return bad('给个 id 或标题 —— 不知道有哪些就用 list_doc_entries 先看一遍。')
+      const doc = novelDoc.readDoc(ctx.projectId)
+      const which = String(a.section || '').trim()
+      const only = String(a.group || '').trim()
+      const pool = []
+      const take = (section, defs, box) => {
+        for (const d of defs) {
+          if (only && d.key !== only) continue
+          for (const x of Array.isArray(box?.[d.key]) ? box[d.key] : []) {
+            pool.push({ section, group: d.key, groupName: d.name, entry: x })
+          }
+        }
+      }
+      if (!which || which === 'outline') take('outline', novelDoc.OUTLINE_SEGS, doc.outline)
+      if (!which || which === 'settings') take('settings', novelDoc.SETTING_GROUPS, doc.settings)
+      let hits = want ? pool.filter((h) => String(h.entry.id) === want) : []
+      if (!hits.length && kw) hits = pool.filter((h) => String(h.entry.title || '').includes(kw))
+      if (!hits.length) {
+        const sample = pool.slice(0, 12).map((h) => `${h.entry.id}「${h.entry.title || '（没标题）'}」`).join('；')
+        return bad(`没找到${want ? ` id=${want}` : ` 标题含「${kw}」`}的条目。现有（部分）：${sample || '（这一段还没有条目）'}`)
+      }
+      if (hits.length > 1) {
+        return ok(
+          `命中 ${hits.length} 条，指定其中一条（给 id）再看：\n` +
+            hits.map((h) => `${h.entry.id}「${h.entry.title || '（没标题）'}」（${h.groupName}，${String(h.entry.body || '').length}字）`).join('\n'),
+          { hits: hits.map((h) => ({ id: h.entry.id, title: h.entry.title, group: h.group })) },
+        )
+      }
+      const h = hits[0]
+      const body = String(h.entry.body || '')
+      const cap = Math.max(500, Number(a.maxChars) || 12000)
+      const cut = body.length > cap
+      return ok(
+        `${h.groupName}｜「${h.entry.title || '（没标题）'}」（${h.entry.id}，${body.length}字${h.entry._file ? `，文件 ${h.entry._file}` : ''}）\n` +
+          (cut ? body.slice(0, cap) + `\n……（后面还有 ${body.length - cap} 字没显示，要看全就把 maxChars 调大）` : body),
+        { id: h.entry.id, title: h.entry.title, group: h.group, section: h.section, chars: body.length, truncated: cut },
+      )
     },
   },
   {
@@ -1547,6 +1610,30 @@ const NOVEL_TOOLS = [
         `资料库 ${r.docs.length} 份，共 ${r.chars} 字：\n` +
           r.docs.map((d) => `${d.id}「${d.title}」${d.chars}字${d.source ? ` · ${d.source}` : ''}`).join('\n'),
         { docs: r.docs },
+      )
+    },
+  },
+  {
+    name: 'read_library_doc',
+    kind: 'read',
+    label: '读一份资料',
+    desc: '读资料库里某一份资料的正文。给 id（先用 list_library 看有哪些）。',
+    params: { id: '资料 id', maxChars: '最多返回多少字（默认 12000）' },
+    run: async (ctx, a) => {
+      const id = String(a.id || '').trim()
+      if (!id) return bad('给个资料 id —— 先用 list_library 看一遍。')
+      const r = library.listDocs(ctx.projectId)
+      const meta = (r.docs || []).find((d) => String(d.id) === id)
+      if (!meta) {
+        return bad(`资料库里没有 ${id}。现有：${(r.docs || []).slice(0, 12).map((d) => `${d.id}「${d.title}」`).join('；') || '（空）'}`)
+      }
+      const text = String(library.readDoc(ctx.projectId, id) || '')
+      const cap = Math.max(500, Number(a.maxChars) || 12000)
+      const cut = text.length > cap
+      return ok(
+        `「${meta.title || '（没标题）'}」（${id}，${text.length}字${meta.source ? `，来源 ${meta.source}` : ''}）\n` +
+          (cut ? text.slice(0, cap) + `\n……（后面还有 ${text.length - cap} 字没显示，要看全就把 maxChars 调大）` : text),
+        { id, title: meta.title, chars: text.length, truncated: cut },
       )
     },
   },

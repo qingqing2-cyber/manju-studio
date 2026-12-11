@@ -12,6 +12,7 @@
  *     （agent:event / flow:agentSend / .atrace / .queue-box），不另起一套。
  */
 import { renderRich } from './rich.js'
+import { sanitizeAssistantText } from './safe-text.js'
 import { mountCapSide } from './cap-side.js'
 import { installSubagents } from './subagent-ui.js'
 import { bindSettings, openSettings, attachToast, attachProject, applyNovelType, applyAppearance, applyNovelFonts, applyZoom, mountNovelModelPicker } from './novel-settings.js'
@@ -19,6 +20,9 @@ import { bindWritingTools } from './novel-writing.js'
 import { bindTextLine } from './novel-line.js'
 
 const api = window.manju
+// 只给离屏自测：真跑一轮要等模型；测试要验「立即发送」的出队/气泡，
+// 用一个假 send 就够，不花钱也不往 history 里写东西。
+let agentSendOverride = null
 
 // ------------------------------------------------------------------ 小工具
 
@@ -3286,6 +3290,14 @@ async function loadDocView(view) {
     return
   }
   await docSchema()
+  // 每次切进来都重读一次（用户 m41917：agent 在后台补了几十章章纲，切回大纲却还是旧样子
+  // —— 以前这里只认缓存）。先把还没落盘的改动刷掉，再丢掉缓存重新读，顺序不能反。
+  try {
+    await flushAll()
+  } catch {
+    /* 没有待存的改动 */
+  }
+  state.doc = null
   await ensureDoc()
   if (view === 'detail') {
     $('#detail-nav').innerHTML = ''
@@ -4123,19 +4135,21 @@ function appendMessage(role, text, thought, options, used = false) {
   box.querySelector('.welcome')?.remove()
   const b = el('div', `bubble ${role === 'user' ? 'user' : 'assistant'}`)
   const t = el('div', 'bubble-text')
-  if (role === 'user') t.textContent = String(text || '')
+  const shown = role === 'user' ? String(text || '') : sanitizeAssistantText(text)
+  if (role === 'user') t.textContent = shown
   else {
     try {
-      t.appendChild(renderRich(String(text || '')))
+      t.appendChild(renderRich(shown))
     } catch {
-      t.textContent = String(text || '')
+      t.textContent = shown
     }
   }
   b.appendChild(t)
-  if (thought) {
+  const shownThought = role === 'user' ? String(thought || '') : sanitizeAssistantText(thought)
+  if (shownThought) {
     const th = el('div', 'bubble-thought')
     th.appendChild(el('span', 'bubble-thought-t', '它的想法'))
-    th.appendChild(document.createTextNode(String(thought)))
+    th.appendChild(document.createTextNode(shownThought))
     b.appendChild(th)
   }
   // 它给了选项就画成按钮。没给就什么都不多画 —— 不是每条回复都该有选项。
@@ -4270,7 +4284,7 @@ async function pickOption(o, bubbleNode) {
     return
   }
   appendMessage('user', text)
-  await sendNow(text)
+  await sendNow(text, false)
   await queuePump()
 }
 
@@ -4472,6 +4486,10 @@ function appendCompactRow(box, m) {
 /** 存档按钮：更早那几轮的原文不在 history 里，去 .agent-compact.json 取回来。 */
 function compactMoreButton(body, rows, it, projectId) {
   if (!it.blockId || it.originalsInline) return
+  if (it.originalDropped) {
+    body.appendChild(el('div', 'compact-more-note', '原文已超出保留上限，只剩上面的摘要'))
+    return
+  }
   const more = el('button', 'compact-more', '看更早的原文（存档）')
   more.onclick = async () => {
     more.disabled = true
@@ -4509,9 +4527,10 @@ function compactCard(it) {
   // 取三者最大，别让标题说 27 条、点开却有一百多条（2026-12-09 m41136 顺手修）。
   const total = Math.max(Number(it.items) || 0, mm ? Number(mm[1]) : 0, n) || 0
   // 有折叠区间就按区间说话（对齐 DSH 的 m00150–m00220）
+  const hint = n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : it.originalDropped ? ' · 只剩摘要' : it.blockId ? ' · 点开看原文' : ''
   s.textContent = it.foldFrom && it.foldTo
-    ? `【折叠】${it.foldFrom}–${it.foldTo}（${total} 条）${n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : ''}`
-    : `前面 ${total} 条历史已压缩成摘要${n ? ' · 点开看原文' : it.originalsInline ? ' · 原文就在下面' : ''}`
+    ? `【折叠】${it.foldFrom}–${it.foldTo}（${total} 条）${hint}`
+    : `前面 ${total} 条历史已压缩成摘要${hint}`
   d.appendChild(s)
   // 展开后先看到的是**当时的对话与动作**，摘要放最后（用户 m41136：点开只想看之前聊了什么）。
   const body = el('div', 'compact-body')
@@ -4589,6 +4608,11 @@ function renderMessages() {
       // 后面已经有人说过话 → 这条回复的选项早就选过了，画成禁用态
       appendMessage('assistant', it.text || '', it.thought, it.options, optionsUsed(seq, i))
   }
+  // 刚发出去、还没写进 history 的那句话：主进程推 tool-done 时 refreshAfterRun
+  // 会按 history 重画，乐观气泡会被擦掉。这里补一次，让它在这一轮跑完前一直看得见。
+  if (pendingUserEcho && !hist.some((m) => m?.role === 'user' && String(m.text || '').trim() === pendingUserEcho)) {
+    appendMessage('user', pendingUserEcho)
+  }
   // 历史里如果有 pending（上一轮停下等人点头，人关了软件又打开），
   // 必须把它画成可点的卡，否则这轮永远停在「等你点头」而没有任何按钮。
   if (state.project?.agent?.pending) box.appendChild(askCard(state.project.agent.pending))
@@ -4635,14 +4659,53 @@ function renderQueue() {
   if (!QUEUE.length) {
     boxEl.hidden = true
     list.innerHTML = ''
+    count.textContent = '0 条排队消息'
     return
   }
   boxEl.hidden = false
   count.textContent = `${QUEUE.length} 条排队消息${state.agentBusy ? '（这一轮跑完就发）' : ''}`
   list.innerHTML = ''
   for (const q of QUEUE) {
-    const row = el('div', `queue-item${q.sending ? ' sending' : ''}`)
+    const row = el('div', `queue-item${q.sending ? ' sending' : ''}${q.editing ? ' editing' : ''}`)
+    if (q.editing) {
+      const ta = el('textarea', 'queue-edit')
+      ta.value = String(q.draft ?? q.text ?? '')
+      ta.rows = Math.min(6, Math.max(2, Math.ceil(ta.value.length / 42)))
+      ta.oninput = () => { q.draft = ta.value }
+      ta.onkeydown = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); queueEditCancel(q) }
+        else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); queueEditSave(q) }
+      }
+      row.appendChild(ta)
+      const acts = el('div', 'queue-acts')
+      const save = el('button', 'queue-act', '保存')
+      save.title = '保存修改（Ctrl+Enter）'
+      save.onclick = (e) => { e.stopPropagation(); queueEditSave(q) }
+      const cancel = el('button', 'queue-act', '取消')
+      cancel.title = '不改了（Esc）'
+      cancel.onclick = (e) => { e.stopPropagation(); queueEditCancel(q) }
+      acts.append(save, cancel)
+      row.appendChild(acts)
+      list.appendChild(row)
+      setTimeout(() => {
+        try { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length) } catch { /* 面板可能已重画 */ }
+      }, 0)
+      continue
+    }
     row.appendChild(el('span', null, q.text))
+    const acts = el('div', 'queue-acts')
+    const now = el('button', 'queue-act', '立即发送')
+    now.title = '打断当前这一轮，马上发这条'
+    now.disabled = Boolean(q.sending)
+    now.onclick = (e) => { e.stopPropagation(); void queueSendNow(q) }
+    const edit = el('button', 'queue-act', '修改')
+    edit.title = '改完再发'
+    edit.onclick = (e) => {
+      e.stopPropagation()
+      q.editing = true
+      q.draft = q.text
+      renderQueue()
+    }
     const del = el('button', 'queue-del', '✕')
     del.title = '撤掉这条，不发出去'
     del.onclick = (e) => {
@@ -4651,16 +4714,131 @@ function renderQueue() {
       if (at >= 0) QUEUE.splice(at, 1)
       renderQueue()
     }
-    row.appendChild(del)
+    acts.append(now, edit, del)
+    row.appendChild(acts)
     list.appendChild(row)
+  }
+}
+
+/**
+ * 用户气泡是不是已经在屏幕上了。
+ *
+ * 为什么需要它：`sendNow` / `queueSendNow` 会乐观地先铺气泡，但主进程推
+ * `tool-done` 时 `refreshAfterRun()` 会按 history 重画一次；如果这条消息
+ * 还没进 history（刚 abort、刚发出），乐观气泡就被擦掉了。发之前补一次，
+ * 已经在了就不重复铺。
+ */
+function userEchoExists(text) {
+  const box = $('#nm-messages')
+  if (!box) return false
+  const last = [...box.querySelectorAll('.bubble.user')].pop()
+  return Boolean(last && last.textContent.trim() === String(text || '').trim())
+}
+
+function ensureUserEcho(text) {
+  if (!userEchoExists(text)) appendMessage('user', text)
+}
+
+function queueEditSave(q) {
+  const t = String(q.draft ?? '').trim()
+  if (!t) return toast('这条不能是空的', 'error')
+  q.text = t
+  q.editing = false
+  delete q.draft
+  renderQueue()
+}
+
+function queueEditCancel(q) {
+  q.editing = false
+  delete q.draft
+  renderQueue()
+}
+
+/**
+ * `flow:agentBusy` 回的是 `{ busy: true }`，不是布尔值。
+ * 早先这里直接 Boolean(r.data)，对象永远为真 —— 点「立即发送」就会先走一遍
+ * abort，界面上出现「人按了暂停」。这里统一拆一层。
+ */
+function agentBusyOf(r) {
+  const d = r && typeof r === 'object' && Object.prototype.hasOwnProperty.call(r, 'ok') ? r.data : r
+  if (d && typeof d === 'object') return Boolean(d.busy)
+  return Boolean(d)
+}
+
+/**
+ * 立即发送：把这条从队列里拿出来，当场铺成用户气泡并直接发。
+ *
+ * 关键差别（用户 2026-12-10 的现场）：
+ *   · 不再「先 pause 再发」——abort 走 silent，不往对话里塞「人按了暂停」；
+ *   · 发出去之前就 appendMessage，对话框里立刻能看到这句话；
+ *   · 这条已经出队，不会发完还挂在「1 条排队消息」里。
+ * 如果主进程正忙，abort 后等它真的空闲再发；发失败才把这条放回队首。
+ */
+async function queueSendNow(q) {
+  const at = QUEUE.indexOf(q)
+  if (at < 0 || q.sending) return
+  QUEUE.splice(at, 1)
+  q.editing = false
+  delete q.draft
+  q.sending = true
+  // 先把话铺进对话：不要等主进程、更不要等一轮跑完。
+  appendMessage('user', q.text)
+  renderQueue()
+  let busy = state.agentBusy
+  if (!busy) {
+    try {
+      busy = agentBusyOf(await api.agentBusy())
+    } catch { /* 问不到就按本地状态 */ }
+  }
+  if (busy) {
+    toast('打断当前这一轮，马上发…')
+    try {
+      await api.agentAbort(state.projectId, { silent: true })
+    } catch (e) {
+      toast(String(e?.message || e), 'error')
+    }
+    // 等主进程真的空闲：abort 只是「请求停了」，工具收尾还要一会儿。
+    for (let i = 0; i < 50; i += 1) {
+      let b = false
+      try {
+        b = agentBusyOf(await api.agentBusy())
+      } catch { /* 问不到就继续等本地 pump */ }
+      if (!b) break
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    state.agentBusy = false
+    setStatus('待命', false)
+    renderQueue()
+    for (let i = 0; i < 80 && queuePumping; i += 1) await new Promise((r) => setTimeout(r, 100))
+  }
+  // abort / 重画可能把刚才那条乐观气泡擦掉；发之前补一次，别让「已经发出去了」
+  // 在界面上看起来像没发。
+  ensureUserEcho(q.text)
+  const ok = await sendNow(q.text, false)
+  if (!ok) {
+    q.sending = false
+    QUEUE.unshift(q)
+    renderQueue()
   }
 }
 
 // 小说模式只有一个 Agent，不需要按 who 分拣（主界面那份要，因为有制作 + 剪辑师）。
 const QUEUE = []
 let queuePumping = false
+// 刚发出去、还没进 history 的用户原话。refreshAfterRun 重画时用它把乐观气泡补回来。
+let pendingUserEcho = ''
 
-async function sendNow(text) {
+async function sendNow(text, echo = true) {
+  // 这句话还没进 history 之前，refreshAfterRun 重画时要靠它把气泡补回来。
+  pendingUserEcho = String(text || '').trim()
+  // 队列里发出来的话也要有用户气泡；直接 submit 的那条已经在外面画过了，
+  // 传 echo=false 避免出现两条一模一样的消息。
+  if (echo) appendMessage('user', text)
+  // 新一句话就是新的一步活：上一段已经做完的清单先收走，
+  // 别让旧任务的 ☑ 一直挂在侧栏上（用户 2026-12-10 的现场）。
+  if (state.projectId) {
+    try { await api.capCall('tool-todo', 'clearDone', state.projectId) } catch { /* 清单包没开就算了 */ }
+  }
   // 新一轮开始了：上一轮的过程标签清掉，从这一轮重新记（跟 app.js 同一条规矩）。
   TRACE_DONE.length = 0
   TRACE.length = 0
@@ -4668,7 +4846,8 @@ async function sendNow(text) {
   setStatus('正在想…', true)
   renderQueue()
   try {
-    const r = await api.agentSend(state.projectId, text)
+    const send = agentSendOverride || api.agentSend
+    const r = await send(state.projectId, text)
     if (r && r.ok === false) throw new Error(r.error || '发送失败')
     return true
   } catch (e) {
@@ -4694,7 +4873,11 @@ async function sendNow(text) {
   } finally {
     state.agentBusy = false
     setStatus('待命', false)
-    await refreshAfterRun()
+    try {
+      await refreshAfterRun()
+    } finally {
+      pendingUserEcho = ''
+    }
     /*
      * 这一轮跑完，队列里可能还压着话 —— 必须在这里推一把。
      *
@@ -4737,6 +4920,20 @@ async function refreshAfterRun() {
   } catch {
     /* 忽略 */
   }
+  // 大纲/设定/资料库也是它在写的（2026-12-09 用户 m41917：它说把后面几十章章纲都补全了，
+  // 界面里却看不到 —— doc 是开书时读一次就缓存的，它写完盘这边从来没重读过）。
+  // 每轮跑完重读一次，导航和当前那一格一起重画；正在输入时不重画，免得把字冲掉。
+  try {
+    state.doc = null
+    await ensureDoc()
+    paintOutlineNav()
+    paintOtherNav()
+    const ae = document.activeElement
+    const typing = Boolean(ae && ae.closest && ae.closest('#outline-body, #other-body') && /^(INPUT|TEXTAREA)$/.test(ae.tagName))
+    if (!typing && (state.view === 'outline' || state.view === 'other')) renderDocPane()
+  } catch {
+    /* 读不到就保持现状 */
+  }
   renderMessages()
 }
 
@@ -4749,15 +4946,18 @@ async function queuePump() {
      * 真正的重入保护是上面那个 queuePumping，它保证同一时刻只有一条泵在跑。
      */
     while (QUEUE.length) {
-      const item = QUEUE[0]
+      // 先出队再发：sendNow 会一直等到这一轮跑完，期间如果还留在 QUEUE 里，
+      // 界面就会显示「这条还在排队」，而 Agent 其实已经在想它了。
+      const item = QUEUE.shift()
       if (!item) break
       item.sending = true
       renderQueue()
       const ok = await sendNow(item.text)
-      if (ok) QUEUE.splice(QUEUE.indexOf(item), 1)
-      else {
-        // 发失败就把它留在队里，别悄悄吞掉用户的话
+      if (!ok) {
+        // 发失败就放回原位，别悄悄吞掉用户的话
         item.sending = false
+        QUEUE.unshift(item)
+        renderQueue()
         break
       }
       renderQueue()
@@ -4787,7 +4987,7 @@ async function submit() {
     return
   }
   appendMessage('user', text)
-  await sendNow(text)
+  await sendNow(text, false)
   await queuePump()
 }
 
@@ -4936,6 +5136,16 @@ async function loadAgentState() {
     syncDraftTarget()
     if (Array.isArray(st?.tools)) {
       for (const t of st.tools) TOOL_LABEL[t.name] = t.label || t.name
+    }
+    // 历史存档：主进程会把 .agent-compact.json 里的摘要头补回 history。
+    // 打开书时用的是 project.json 的原始 history（没有这些头），这里合并一次，
+    // 否则对话最上面永远看不到「最早那几段」的入口。
+    if (Array.isArray(st?.history) && state.project) {
+      state.project.agent = {
+        ...(state.project.agent || {}),
+        history: st.history,
+        pending: st.pending ?? state.project.agent?.pending ?? null,
+      }
     }
     setStatus(st?.pending ? '等你点头' : '待命', false)
   } catch {
@@ -5974,7 +6184,11 @@ window.__nmHooks = {
   repaintTrace,
   queuePush,
   queuePump,
+  queueSendNow,
+  queueEditSave,
+  queueEditCancel,
   renderQueue,
+  _setSendOverride(fn) { agentSendOverride = typeof fn === 'function' ? fn : null },
   flushSave,
   // 选项按钮的测试入口：造一条带 options 的回复，不经过模型。
   // 这是唯一能验证「点了之后到底发出去什么」的办法 —— 真跑一轮要等模型。

@@ -208,11 +208,60 @@ export function docDir(projectId) {
  */
 export function readDoc(projectId) {
   try {
-    return normalizeDoc(novelFs.readDocFiles(projectId))
+    const doc = normalizeDoc(novelFs.readDocFiles(projectId))
+    // 章纲按「第几章」的数字排，不按文件名排（用户 m41917 的现场：
+    // 磁盘上叫 19-第八十六章 / 20-第八十七章 / 21-第九十章 / 22-第八十八章，
+    // 字符串排序把第九十章夹在 87 和 88 中间，人翻不到、还以为是没写）。
+    if (Array.isArray(doc.outline?.chapter)) doc.outline.chapter = sortByChapterNo(doc.outline.chapter)
+    return doc
   } catch (e) {
     console.error('[novel-doc] 读不出来，按空文档处理', projectId, e?.message || e)
     return emptyDoc()
   }
+}
+
+/** 中文数字（一、二十三、一百零九）→ 整数；认不出返回 NaN。 */
+const CN_DIGIT = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }
+function cnNum(text) {
+  const s0 = String(text || '').trim()
+  // 也认阿拉伯数字（第300章）—— 有些书是手写数字，不认就会全排到最后。
+  const mAr = /第\s*(\d{1,6})\s*[章回话节]/.exec(s0)
+  if (mAr) return Number(mAr[1])
+  const m = /第\s*([零〇一二两三四五六七八九十百千]+)\s*[章回话节]/.exec(s0)
+  const s = m ? m[1] : /^[零〇一二两三四五六七八九十百千]+$/.test(s0) ? s0 : ''
+  if (!s) return Number.NaN
+  let total = 0
+  let number = 0
+  for (const ch of s) {
+    if (ch === '百') {
+      // 关键：前面的数字要乘进去。「一百章」是 100，不是 100+1=101；
+      // 旧写法把 1 留在 number 里，结果「第一百章」和「第一百零一章」都算成 101。
+      total += (number || 1) * 100
+      number = 0
+    } else if (ch === '千') {
+      total += (number || 1) * 1000
+      number = 0
+    } else if (ch === '十') {
+      total += (number || 1) * 10
+      number = 0
+    } else number = CN_DIGIT[ch] ?? 0
+  }
+  const v = total + number
+  return v > 0 ? v : Number.NaN
+}
+
+/** 章纲排序：能认出章号就按号排，认不出的排最后（JS 的 sort 是稳定的，彼此顺序不变）。 */
+function sortByChapterNo(list) {
+  return list
+    .map((it, i) => ({ it, i, no: cnNum(it.title) }))
+    .sort((a, b) => {
+      const an = Number.isFinite(a.no)
+      const bn = Number.isFinite(b.no)
+      if (an && bn && a.no !== b.no) return a.no - b.no
+      if (an !== bn) return an ? -1 : 1
+      return a.i - b.i
+    })
+    .map((x) => x.it)
 }
 
 export function writeDoc(projectId, raw) {
@@ -335,3 +384,6 @@ export function docDigest(projectId) {
     },
   }
 }
+
+// 只给测试用：章号解析/排序是纯函数，单独钉住「第一百章 = 100」这类边界。
+export { cnNum as cnNumForTest, sortByChapterNo as sortByChapterNoForTest }
