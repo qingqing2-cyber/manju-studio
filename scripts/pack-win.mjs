@@ -125,11 +125,67 @@ if (!fs.existsSync(eb)) {
 }
 
 console.log(`\n[打包] node ${eb} ${targetArgs.join(' ')}\n`)
+
+// 开发版为了让别的清理脚本杀不到，把 electron.exe 复制成了 electron-manju.exe 放在同一个 dist 目录里。
+// electron-builder 会把整个 electron/dist 拷进 win-unpacked —— 包里就多出一个 250MB 的重复可执行文件，
+// 安装包从 247MB 涨到 325MB。开发版正在跑时该文件被锁住（改名/删除都会失败），
+// 所以另做一个「不含它的」electronDist（文件用硬链接，秒级完成、不占额外空间），打包时指过去。
+function makeCleanElectronDist(srcDist) {
+  const dst = path.join(root, '_wk', 'electronDist-pkg')
+  fs.rmSync(dst, { recursive: true, force: true })
+  fs.mkdirSync(dst, { recursive: true })
+  let linked = 0
+  let copied = 0
+  const walk = (rel) => {
+    const from = path.join(srcDist, rel)
+    const to = path.join(dst, rel)
+    fs.mkdirSync(to, { recursive: true })
+    for (const ent of fs.readdirSync(from, { withFileTypes: true })) {
+      const r = path.join(rel, ent.name)
+      const toFile = path.join(dst, r)
+      if (ent.isDirectory()) {
+        walk(r)
+        continue
+      }
+      if (ent.name === 'electron-manju.exe') continue
+      fs.mkdirSync(path.dirname(toFile), { recursive: true })
+      try {
+        fs.linkSync(path.join(srcDist, r), toFile)
+        linked++
+      } catch {
+        fs.copyFileSync(path.join(srcDist, r), toFile)
+        copied++
+      }
+    }
+  }
+  walk('')
+  return { dst, linked, copied }
+}
+
+let cleanDist = null
+const distOfElectron = path.join(root, 'node_modules', 'electron', 'dist')
+if (fs.existsSync(path.join(distOfElectron, 'electron-manju.exe'))) {
+  try {
+    cleanDist = makeCleanElectronDist(distOfElectron)
+    console.log(`[打包] 用干净的 electronDist（硬链接 ${cleanDist.linked}、复制 ${cleanDist.copied}，已排除 electron-manju.exe）`)
+    targetArgs.push(`-c.electronDist=${cleanDist.dst}`)
+  } catch (e) {
+    cleanDist = null
+    console.log(`[打包] 准备干净的 electronDist 失败（继续，安装包会偏大）：${e.message}`)
+  }
+}
+
 const r = spawnSync(process.execPath, [eb, ...targetArgs], {
   cwd: root,
   env,
   stdio: 'inherit',
 })
+
+if (cleanDist) {
+  try {
+    fs.rmSync(cleanDist.dst, { recursive: true, force: true })
+  } catch { /* 留着也无害 */ }
+}
 
 if (r.status !== 0) {
   console.error(`\n[打包] 失败，退出码 ${r.status}${r.signal ? `（信号 ${r.signal}）` : ''}`)
