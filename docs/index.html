@@ -5443,7 +5443,7 @@ body.menu-open { overflow: hidden; }
 
 
 
-      <a class="button-sm btn btn--primary" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.5.exe" data-event="download">下载 Windows 版</a>
+      <a class="button-sm btn btn--primary" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.6.exe" data-event="download">下载 Windows 版</a>
 
 
 
@@ -5501,7 +5501,7 @@ body.menu-open { overflow: hidden; }
 
 
 
-  <a class="button-md btn btn--primary" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.5.exe" data-event="download">下载 Windows 版</a>
+  <a class="button-md btn btn--primary" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.6.exe" data-event="download">下载 Windows 版</a>
 
 
 
@@ -5557,7 +5557,7 @@ body.menu-open { overflow: hidden; }
 
 
 
-      <a class="button-md btn btn--primary" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.5.exe" data-event="download">下载 Windows 版 EXE</a>
+      <a class="button-md btn btn--primary" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.6.exe" data-event="download">下载 Windows 版 EXE</a>
 
 
 
@@ -5657,7 +5657,7 @@ body.menu-open { overflow: hidden; }
 
 
 
-          <span class="dl-card__version caption-2">版本 v0.1.5</span>
+          <span class="dl-card__version caption-2">版本 v0.1.6</span>
 
 
 
@@ -5697,7 +5697,7 @@ body.menu-open { overflow: hidden; }
 
 
 
-            <span class="body-5"><span>247.3 MB（259,356,952 字节）</span></span>
+            <span class="body-5"><span>325.8 MB（341,586,488 字节）</span></span>
 
 
 
@@ -5713,7 +5713,7 @@ body.menu-open { overflow: hidden; }
 
 
 
-            <span class="body-5"><code style="font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.7;word-break:break-all">5f959bdaac5214ea12c4cd713f3d4bc5f5715fd919e38528ae2df577701a9578</code></span>
+            <span class="body-5"><code style="font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.7;word-break:break-all">658469420D045101B7B085A1CB49A6FE36AAB9AA8C243FD3C552F10B87C5B6DD</code></span>
 
 
 
@@ -5733,7 +5733,7 @@ body.menu-open { overflow: hidden; }
 
 
 
-          <a class="button-lg btn btn--primary" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.5.exe" data-event="download">下载 Windows 版 EXE</a>
+          <a class="button-lg btn btn--primary" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.6.exe" data-event="download">下载 Windows 版 EXE</a>
 
 
 
@@ -6320,6 +6320,34 @@ body.menu-open { overflow: hidden; }
 
         <div class="log-card__head">
 
+          <span class="title-2">v0.1.6</span>
+
+          <span class="caption-2"><span>2026-12-11</span></span>
+
+        </div>
+
+        <ul class="log-card__list">
+
+          <li class="body-6"><span>压缩过的对话能翻回去了：折叠卡把被折的原文按原顺序铺在摘要下面，往上滑能看到最开始说了什么；历史存档入口不再被「只留最近 240 条」截掉，存档里有多少块界面上就有多少张卡。</span></li>
+
+          <li class="body-6"><span>上下文预算放宽到 24 万字符：有外部压缩在场时，发给模型的历史上限从 6 万提到 24 万；以前正文一超线，最老的两条整条不出门，客户端只能提示「有 2 条较早的历史放不进上下文」。</span></li>
+
+          <li class="body-6"><span>输出去掉默认长度上限：设置里的「最大输出」默认改成不设限，模型不会写到一半被 token 额度切断；真被服务端截断会明确提示「这一步要写的东西太长，拆成两三次」并自动重试，坏 JSON 也会退回重写而不是当成做完了。</span></li>
+
+          <li class="body-6"><span>目标与清单能自己建：右侧栏的目标卡可以直接改 / 暂停 / 完成 / 清，清单卡可以直接加一条、点一下勾掉，空的时候也有入口。</span></li>
+
+          <li class="body-6"><span>章纲按真实章号排序：以前「第九十章」会夹在第八十七章和第八十八章中间，现在认中文数字按章号升序；Agent 写完切回视图立刻重读，不用重开项目。</span></li>
+
+          <li class="body-6"><span>不会再自己去关：开发版是被别的程序按进程名一并结束的，现在启动用改名的 electron-manju.exe；打包版没有控制台时日志落文件、坏管道直接忽略，不再一次刷三千条错误。</span></li>
+
+        </ul>
+
+      </div>
+
+      <div class="log-card reveal">
+
+        <div class="log-card__head">
+
           <span class="title-2">v0.1.5</span>
 
           <span class="caption-2"><span>2026-12-09</span></span>
@@ -6678,7 +6706,7 @@ body.menu-open { overflow: hidden; }
 
 
 
-        <a class="button-lg btn btn--light" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.5.exe" data-event="download">下载 Windows 版 EXE</a>
+        <a class="button-lg btn btn--light" href="https://github.com/qingqing2-cyber/wishloom/releases/latest/download/manju-studio-setup-0.1.6.exe" data-event="download">下载 Windows 版 EXE</a>
 
 
 
